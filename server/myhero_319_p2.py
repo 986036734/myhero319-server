@@ -754,6 +754,7 @@ class P2Service319:
         self.catalog = catalog or P2Catalog319()
         self.protos = protos or default_proto_registry319()
         self.online_lookup = online_lookup
+        self.b2: Any = None
 
     # ---- Wire encoders ([原版已验证] against 3.19 spec & .proto files) ----
 
@@ -783,10 +784,13 @@ class P2Service319:
         pb = msg.SerializeToString()
         return struct.pack("<BBH", 6, 2, len(pb)) + pb
 
-    def encode_package_capacities(self, is_vip: bool) -> bytes:
-        vip_cap = DEFAULT_VIP_CAPACITY if is_vip else 0
+    def encode_package_capacities(self, is_vip: bool, char_id: int | None = None) -> bytes:
+        bonus = self.b2.package_capacity_bonus(char_id) if (self.b2 is not None and char_id is not None) else {}
+        main_cap = min(255, DEFAULT_MAIN_CAPACITY + bonus.get(PKG_MAIN, 0))
+        vip_cap = min(255, (DEFAULT_VIP_CAPACITY + bonus.get(PKG_VIP, 0)) if is_vip else 0)
+        main2_cap = min(255, DEFAULT_MAIN2_CAPACITY + bonus.get(PKG_MAIN_2, 0))
         return struct.pack(
-            "<BBBBIBB", 6, 0x1F, DEFAULT_MAIN_CAPACITY, 0, 0, vip_cap, DEFAULT_MAIN2_CAPACITY
+            "<BBBBIBB", 6, 0x1F, main_cap, 0, 0, vip_cap, main2_cap
         )
 
     def encode_scene_equips(self, char_id: int, items: list[BagItem319]) -> bytes:
@@ -800,7 +804,13 @@ class P2Service319:
             7, 0x49, vip.vip_type, vip.vip_level, vip.grow_value, vip.end_time_sec, vip.is_vip,
         )
 
-    def encode_signin_data(self, state: dict[str, Any]) -> bytes:
+    def encode_signin_data(
+        self,
+        state: dict[str, Any],
+        *,
+        normal_claims: list[int] | None = None,
+        vip_claims: list[int] | None = None,
+    ) -> bytes:
         today_ymd = _today_ymd()
         today_day = _today_day()
         is_today = state["last_sign_date"] == today_ymd
@@ -808,8 +818,8 @@ class P2Service319:
         msg = pb_cls(today=today_day)
         msg.signDayVec.extend(state["signed_days"])
         msg.repairSignDayVec.extend(state["repair_days"])
-        msg.signMonthRewardDay.extend(state["month_rewards"])
-        msg.signVipMonthRewardDay.extend(state["vip_month_rewards"])
+        msg.signMonthRewardDay.extend(normal_claims if normal_claims is not None else state["month_rewards"])
+        msg.signVipMonthRewardDay.extend(vip_claims if vip_claims is not None else state["vip_month_rewards"])
         pb = msg.SerializeToString()
         return struct.pack(
             "<BBBBBBH",
@@ -887,7 +897,7 @@ class P2Service319:
     def login_bootstrap_frames(self, char_id: int) -> list[bytes]:
         vip = self.store.get_vip(char_id, self.catalog)
         items = self.store.list_items(char_id)
-        frames = [self.encode_package_capacities(vip.is_vip)]
+        frames = [self.encode_package_capacities(vip.is_vip, char_id)]
         if items:
             frames.append(self.encode_batch_items(items))
         frames.append(self.encode_scene_equips(char_id, items))
@@ -919,7 +929,7 @@ class P2Service319:
         fam, sub = key[0], key[1]
         if fam == 0x06 and sub in (0x04, 0x07, 0x08, 0x1B, 0x1E, 0x21, 0x24, 0x27, 0x2D):
             return True
-        if fam == 0x07 and sub in (0x0A, 0x30, 0x31, 0x48, 0x60, 0x64, 0x65, 0x6A, 0x73, 0x79, 0x9C, 0x9D):
+        if fam == 0x07 and sub in (0x0A, 0x30, 0x31, 0x48, 0x60, 0x64, 0x65, 0x6A, 0x73, 0x79, 0x9D):
             return True
         if fam == 0x12 and sub in (0x01, 0x02, 0x03, 0x04, 0x05, 0x09, 0x0D):
             return True
@@ -1002,14 +1012,19 @@ class P2Service319:
             return frames
         if sub == 0x08 and len(payload) >= 12:  # C2S_RequestUseItemUserCommand
             serial_id, _use_type, num = struct.unpack_from("<IIH", payload, 2)
+            use_cnt = max(1, num)
             try:
-                item, rem = self.store.consume_item(char_id, serial_id, max(1, num))
+                item, rem = self.store.consume_item(char_id, serial_id, use_cnt)
             except ValueError:
                 return [struct.pack("<BBI", 6, 0x16, serial_id)]
             frames = [struct.pack("<BBI", 6, 0x33, serial_id)]
             frames.append(
                 struct.pack("<BBI", 6, 3, serial_id) if rem == 0 else struct.pack("<BBIH", 6, 0x0A, serial_id, rem)
             )
+            if self.b2 is not None:
+                opened = self.b2.open_gift_or_fudai(account, char_id, item.base_id, use_cnt)
+                if opened:
+                    frames.extend(opened)
             return frames
         if sub == 0x24:  # C2S_FetchTempPackageAllItemsCommand
             frames: list[bytes] = []
@@ -1025,7 +1040,7 @@ class P2Service319:
             return frames
         if sub == 0x27 and len(payload) == 3:  # C2S_SyncOpenPackageCommand
             vip = self.store.get_vip(char_id, self.catalog)
-            return [self.encode_package_capacities(vip.is_vip)]
+            return [self.encode_package_capacities(vip.is_vip, char_id)]
         return []
 
     def _buy_shop_items(self, session: Any, account: str, char_id: int, payload: bytes, *, is_gift: bool) -> list[bytes]:

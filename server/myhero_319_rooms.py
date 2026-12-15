@@ -115,6 +115,7 @@ class Rooms319:
         *,
         maya_trial=False,
         p2_service=None,
+        b2_service=None,
         offline_protect_sec: float = OFFLINE_PROTECT_SECONDS,
         full_p5_world: bool = False,
         layout_store: MapLayoutStore319 | None = None,
@@ -127,6 +128,7 @@ class Rooms319:
     ):
         self.maya_trial = maya_trial
         self.p2 = p2_service
+        self.b2 = b2_service
         self.offline_protect_sec = offline_protect_sec
         self.full_p5_world = full_p5_world
         self.layout_store = layout_store or MapLayoutStore319()
@@ -599,6 +601,13 @@ class Rooms319:
         bc, priv = self.settlement.settle_match(
             world, win_camp, self.members, self.level_store, self.wallet_store, self.p2,
         )
+        if self.b2 is not None and settings.current is not None:
+            elapsed = max(1.0, (time.time_ns() // 1_000_000 - settings.current.started_ms) / 1000.0)
+            for cid, cstate in world.combat.combatants.items():
+                won = (win_camp == cstate.camp)
+                tf = self.b2.evaluate_warrior_target(cid, room.game_mode, elapsed, won)
+                if tf is not None:
+                    priv.setdefault(cid, []).append(tf)
         world.return_prepare_at = t + 12.0
         if self.on_match_settled is not None:
             try:

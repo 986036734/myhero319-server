@@ -15,6 +15,7 @@ from server import myhero_gateway as gw
 from server import myhero_accounts as accounts
 from server import myhero_postauth_codec as post
 from server import myhero_characters as chars
+from server.myhero_319_b2_progression import B2ProgressionService319
 from server.myhero_319_p2 import P2Service319
 from server.myhero_319_p3 import P3Service319
 from server.myhero_319_p6_quests import P6QuestActivityService319
@@ -242,7 +243,7 @@ class Launcher319(gw.LauncherSession):
 class Game319(gw.GameHandshakeSession):
     """Reuse v3's account store, character store, tickets, TCP lifecycle and common codecs."""
 
-    def __init__(self, *args, rooms319, wallet319, p2_service=None, p3_service=None,
+    def __init__(self, *args, rooms319, wallet319, p2_service=None, b2_service=None, p3_service=None,
                  p6_service=None, invite_whitelist=None, protocol319=None,
                  quiet_movement_logs=False, push_p2_on_login=False, **kwargs):
         super().__init__(*args, **kwargs)
@@ -250,6 +251,7 @@ class Game319(gw.GameHandshakeSession):
         self.wallet_store = wallet319
         self.rooms319 = rooms319
         self.p2 = p2_service
+        self.b2 = b2_service
         self.p3 = p3_service
         self.p6 = p6_service
         self.invite_whitelist = invite_whitelist
@@ -474,8 +476,9 @@ class Game319(gw.GameHandshakeSession):
             sq = self._square()
             if self.push_p2_on_login and self.p2 is not None:
                 p2_frames = self.p2.login_bootstrap_frames(role.char_id)
+                b2_frames = self.b2.login_bootstrap_frames(role.char_id, char_level=role.level) if self.b2 is not None else []
                 p6_frames = self.p6.login_bootstrap_frames(role.char_id) if self.p6 is not None else []
-                return [*head, *sq[:-1], *p2_frames, *p6_frames, sq[-1]]
+                return [*head, *sq[:-1], *p2_frames, *b2_frames, *p6_frames, sq[-1]]
             return [*head, *sq]
         if self.selected_character_id is None:
             return []
@@ -516,6 +519,8 @@ class Game319(gw.GameHandshakeSession):
             return self.rooms319.handle_world(self, payload)
         if self.p2 is not None and self.p2.handles(key):
             return self.p2.handle(self, payload)
+        if self.b2 is not None and self.b2.handles(key):
+            return self.b2.handle(self, payload)
         if self.p3 is not None and self.p3.handles(key):
             return self.p3.handle(self, payload)
         if self.p6 is not None and self.p6.handles(key):
@@ -596,12 +601,15 @@ class Gateway319(gw.MyHeroGateway):
         self.wallet319 = WalletStore(database)
         self.protocol319 = default_protocol319()
         self.p2 = P2Service319(database, self.wallet319, online_lookup=self._session_by_char_id)
+        self.b2 = B2ProgressionService319(database, self.wallet319, self.p2)
+        self.p2.b2 = self.b2
         self.p6 = P6QuestActivityService319(
             database, self.wallet319, self.p2, session_by_char=self._session_by_char_id,
         )
         self.rooms319 = Rooms319(
             maya_trial=acceptance,
             p2_service=self.p2,
+            b2_service=self.b2,
             full_p5_world=push_p2_on_login,
             level_store=self.level_store,
             wallet_store=self.wallet319,
@@ -643,7 +651,7 @@ class Gateway319(gw.MyHeroGateway):
                           self.config, self.logger, account_store=self.account_store,
                           auth_tickets=self.auth_tickets, character_store=self.character_store,
                           level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
-                          p2_service=self.p2, p3_service=self.p3, p6_service=self.p6,
+                          p2_service=self.p2, b2_service=self.b2, p3_service=self.p3, p6_service=self.p6,
                           invite_whitelist=self.invite_whitelist, protocol319=self.protocol319,
                           sessions_registry=self._sessions,
                           quiet_movement_logs=self.quiet_movement_logs,
