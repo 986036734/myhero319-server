@@ -237,12 +237,13 @@ class Launcher319(gw.LauncherSession):
 class Game319(gw.GameHandshakeSession):
     """Reuse v3's account store, character store, tickets, TCP lifecycle and common codecs."""
 
-    def __init__(self, *args, rooms319, wallet319, protocol319=None, **kwargs):
+    def __init__(self, *args, rooms319, wallet319, protocol319=None, quiet_movement_logs=False, **kwargs):
         super().__init__(*args, **kwargs)
         # Reuse the owner-checked wallet codec without initializing v3 shop/loot systems.
         self.wallet_store = wallet319
         self.rooms319 = rooms319
         self.protocol319 = protocol319 or default_protocol319()
+        self.quiet_movement_logs = quiet_movement_logs
         self._writer = None
         self._loop = None
         self.list_changed = False
@@ -264,7 +265,12 @@ class Game319(gw.GameHandshakeSession):
     def handle_packet(self, header, flags_byte, payload):
         machine = self.postauth_machine
         insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
-        self._log(logging.INFO, 'game_319', command=payload[:2].hex(), length=len(payload),
+        cmd_hex = payload[:2].hex()
+        is_noisy = self.quiet_movement_logs and cmd_hex in (
+            '0001', '0209', '0403', '0405', '0406', '0407', '0408', '0409', '042c', '0447',
+        )
+        self._log(logging.DEBUG if is_noisy else logging.INFO, 'game_319',
+                  command=cmd_hex, length=len(payload),
                   phase=machine.phase.name, command_name=insp.name,
                   expected_size=insp.base_size, size_ok=insp.size_ok, known=insp.known)
         if insp.blocked_reason:
@@ -413,7 +419,7 @@ class Game319(gw.GameHandshakeSession):
             self.rooms319.leave(self)
             return self._square()
         if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x11', b'\x0e\x1b', b'\x0e\x20',
-                                   b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
+                                   b'\x0e\x26', b'\x0e\x27', b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
             return self.rooms319.handle(self, payload)
         insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
         self._log(logging.INFO, 'unmapped_319', command=key.hex(), length=len(payload),
@@ -457,12 +463,14 @@ class Game319(gw.GameHandshakeSession):
 class Gateway319(gw.MyHeroGateway):
     def __init__(self, database: Path, login_port=LOGIN_PORT, game_port=GAME_PORT, logger=None,
                  *, acceptance=False, bind_host=HOST, public_host=HOST,
-                 initial_level: int | None = None, initial_unbind: int = 0):
+                 initial_level: int | None = None, initial_unbind: int = 0,
+                 quiet_movement_logs: bool = False):
         super().__init__(
             local_config(database, login_port, game_port, bind_host=bind_host, public_host=public_host),
             logger,
         )
         self.public_host = public_host
+        self.quiet_movement_logs = quiet_movement_logs
         self.account_store = Accounts319(database)
         self.character_store = Characters319(
             database, acceptance=acceptance,
@@ -497,7 +505,8 @@ class Gateway319(gw.MyHeroGateway):
                           self.config, self.logger, account_store=self.account_store,
                           auth_tickets=self.auth_tickets, character_store=self.character_store,
                           level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
-                          protocol319=self.protocol319, sessions_registry=self._sessions)
+                          protocol319=self.protocol319, sessions_registry=self._sessions,
+                          quiet_movement_logs=self.quiet_movement_logs)
         session._writer = writer
         session._loop = asyncio.get_running_loop()
         self.last_game_session = session

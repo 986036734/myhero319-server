@@ -10,6 +10,7 @@ import asyncio
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import secrets
 import signal
@@ -181,6 +182,7 @@ async def run_server(args) -> None:
         public_host=args.public_host,
         initial_level=args.initial_level,
         initial_unbind=args.initial_diamonds,
+        quiet_movement_logs=not args.verbose_movement_logs,
     )
     for spec in args.seed_account:
         if ":" not in spec:
@@ -232,9 +234,22 @@ def main() -> None:
     parser.add_argument("--acceptance", action="store_true", default=True)
     parser.add_argument("--initial-level", type=int, default=None)
     parser.add_argument("--initial-diamonds", type=int, default=0)
+    parser.add_argument("--log-file", default="")
+    parser.add_argument("--verbose-movement-logs", action="store_true", default=False)
     parser.add_argument("--seed-account", action="append", default=[])
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    handlers: list[logging.Handler] = []
+    if args.log_file:
+        lp = Path(args.log_file)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(RotatingFileHandler(lp, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"))
+    else:
+        handlers.append(logging.StreamHandler(sys.stdout))
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=handlers,
+    )
     asyncio.run(run_server(args))
 
 

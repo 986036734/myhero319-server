@@ -4922,15 +4922,21 @@ class MyHeroGateway:
                     frame = encode_frame(resp)
                     writer.write(frame)
                     await writer.drain()
-                    self.logger.info(
+                    fam = resp[0] if len(resp) >= 1 else None
+                    cmd = resp[1] if len(resp) >= 2 else None
+                    quiet_tx = getattr(self, "quiet_movement_logs", False) and (fam, cmd) in (
+                        (0, 1), (2, 10), (4, 4), (4, 5), (4, 6), (4, 7), (4, 8), (4, 9), (4, 0x2D), (4, 0x48),
+                    )
+                    log_fn = self.logger.debug if quiet_tx else self.logger.info
+                    log_fn(
                         format_structured_log(
                             "tx_frame",
                             role=role,
                             conn_id=session.conn_id,
                             peer=str(peer),
                             length=len(resp),
-                            family=resp[0] if len(resp) >= 1 else None,
-                            command=resp[1] if len(resp) >= 2 else None,
+                            family=fam,
+                            command=cmd,
                             payload_hex=logged_payload(resp),
                         )
                     )

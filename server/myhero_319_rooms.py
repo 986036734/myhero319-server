@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import secrets
 import struct
@@ -304,7 +305,8 @@ class Rooms319:
                 capacity=options['capacity'],
                 game_mode=options['game_mode'],
             )
-        except (ValueError, RoomStateError, struct.error):
+        except (ValueError, RoomStateError, struct.error) as exc:
+            session._log(logging.INFO, 'set_map_319_rejected', raw_hex=raw.hex(), reason=str(exc))
             return []
         settings.raw = raw
         notices = [b'\x0e\x12' + raw]
@@ -318,6 +320,44 @@ class Rooms319:
                 self.members[peer.char_id].pending_frames.extend(notices)
         self.refresh()
         return notices
+
+    def _set_camp(self, session, room, settings, payload):
+        """Handle C2S 0e/27 (3B C2S_RequestSetCampCommand) -> broadcast S2C 0e/28 (7B S2C_NotifySetCampCommand)."""
+        cid = session.selected_character_id
+        if (settings.current is not None or len(payload) != 3
+                or session.postauth_machine.phase != PHASE.PREPARE_ROOM):
+            return []
+        camp = payload[2]
+        if room.game_mode not in (1, 8) or camp not in (1, 2):
+            return []
+        if settings.camps.get(cid) == camp:
+            return []
+        settings.camps[cid] = camp
+        notices = [struct.pack('<BBIB', 14, 0x28, cid, camp)]
+        if any(p.char_id == cid and p.ready for p in room.players):
+            self.registry.set_ready(cid, False)
+            notices.append(struct.pack('<BBI', 14, 33, cid))
+        for peer in room.players:
+            if peer.char_id != cid:
+                self.members[peer.char_id].pending_frames.extend(notices)
+        return notices
+
+    def _kick(self, session, room, settings, payload):
+        """Handle C2S 0e/26 (6B C2S_RequestKickUserCommand): host removes target and returns them to Hall."""
+        cid = session.selected_character_id
+        if (cid != room.host_char_id or settings.current is not None or len(payload) != 6
+                or session.postauth_machine.phase != PHASE.PREPARE_ROOM):
+            return []
+        target_id, = struct.unpack_from('<I', payload, 2)
+        if target_id == cid or target_id not in self.members:
+            return []
+        if not any(p.char_id == target_id for p in room.players):
+            return []
+        target_session = self.members[target_id]
+        # Remove from room (broadcasts 0e/2e to remaining members including host) and return kicked player to Hall.
+        self.leave(target_session)
+        target_session.pending_frames.extend(self.hall(target_session))
+        return []
 
     def handle(self, session, payload):
         with self.lock:
@@ -341,6 +381,10 @@ class Rooms319:
                     return []
                 if payload[:2] == b'\x0e\x11':
                     return self._set_map(session, room, settings, payload)
+                if payload[:2] == b'\x0e\x27':
+                    return self._set_camp(session, room, settings, payload)
+                if payload[:2] == b'\x0e\x26':
+                    return self._kick(session, room, settings, payload)
                 if payload not in (b'\x0e\x1b', b'\x0e\x20'):
                     return []
                 ready = payload[1] == 27

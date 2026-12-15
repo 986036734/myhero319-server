@@ -418,6 +418,61 @@ class P1LobbyRoom319Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lst_after, b"\x0e\x06\x02\x00\x00\x00")
         self._assert_zero_tx_protocol_violations()
 
+    async def test_p1_05_set_camp_kick_and_setmap_rejection_log(self):
+        """P1 closure: 0e/27 set camp -> 0e/28 broadcast, 0e/26 host kick -> 0e/2e + Hall return, bad 0e/11 logs reason."""
+        self._register("p1camp_a")
+        self._register("p1camp_b")
+        a_cli, a_id = await self._login_to_square("p1camp_a", "阵营甲")
+        b_cli, b_id = await self._login_to_square("p1camp_b", "阵营乙")
+        await self._enter_hall(a_cli)
+        await self._enter_hall(b_cli)
+
+        # Create team-mode room (503, mode=8 -> camps 1 & 2 valid)
+        raw503 = struct.pack("<HIIBBHB", 503, 1200, 12, 8, 0, 50, 0)
+        create = (
+            struct.pack("<BBB", 14, 0, 2)
+            + post.encode_fixed_cstring("阵营房", 32, encoding="utf8")
+            + post.encode_fixed_cstring("", 32, encoding="ascii")
+            + raw503
+        )
+        await a_cli.send(create)
+        rid, _ = await self._read_prepare_snapshot(a_cli)
+        await b_cli.receive()  # hall 0e/06 refresh
+
+        await b_cli.send(b"\x0e\x02" + rid + b"\x00")
+        await self._read_prepare_snapshot(b_cli)
+        self.assertEqual((await a_cli.receive())[:2], b"\x0e\x29")
+
+        # Guest B starts on camp 2, switches to camp 1 (0e/27 01) -> both receive 0e/28 + b_id + 01
+        await b_cli.send(b"\x0e\x1b")  # ready first to verify camp switch clears ready
+        self.assertEqual(await b_cli.receive(), b"\x0e\x1f" + b_id)
+        self.assertEqual(await a_cli.receive(), b"\x0e\x1f" + b_id)
+
+        await b_cli.send(b"\x0e\x27\x01")
+        self.assertEqual(await b_cli.receive(), b"\x0e\x28" + b_id + b"\x01")
+        self.assertEqual(await b_cli.receive(), b"\x0e\x21" + b_id)
+        self.assertEqual(await a_cli.receive(), b"\x0e\x28" + b_id + b"\x01")
+        self.assertEqual(await a_cli.receive(), b"\x0e\x21" + b_id)
+
+        # Guest B tries to kick Host A (0e/26) -> ignored (non-host)
+        await b_cli.send(b"\x0e\x26" + a_id)
+        self.assertEqual(await b_cli.ask(b"\x00\x01"), b"\x00\x01")
+
+        # Invalid 0e/11 map change by Host A logs set_map_319_rejected instead of failing silently
+        bad_raw = struct.pack("<HIIBBHB", 9999, 1200, 12, 8, 0, 50, 0)
+        await a_cli.send(b"\x0e\x11" + bad_raw)
+        self.assertEqual(await a_cli.ask(b"\x00\x01"), b"\x00\x01")
+        self.assertIn("set_map_319_rejected", self.log_buf.getvalue())
+
+        # Host A kicks Guest B (0e/26 + b_id) -> A gets 0e/2e(b_id), B returns to Hall (02/07 + 0e/06)
+        await a_cli.send(b"\x0e\x26" + b_id)
+        self.assertEqual(await a_cli.receive(), b"\x0e\x2e" + b_id)
+        self.assertEqual(await b_cli.receive(), b"\x02\x07\x01")
+        b_hall_list = await b_cli.receive()
+        self.assertEqual(b_hall_list[:2], b"\x0e\x06")
+        self.assertNotIn(struct.unpack("<I", b_id)[0], self.gateway.rooms319.members)
+        self._assert_zero_tx_protocol_violations()
+
 
 if __name__ == "__main__":
     unittest.main()
