@@ -371,6 +371,7 @@ class Game319(gw.GameHandshakeSession):
             role = machine.character
             if role is None or role.char_id != select.char_id:
                 return []
+            self._evict_stale_sessions(self.authenticated_account, role.char_id)
             self.selected_character_id = role.char_id
             need = self.rooms319.catalog.levels.get(role.level, {}).get("expNeeded", 0)
             total = sum(row['expNeeded'] for level, row in self.rooms319.catalog.levels.items()
@@ -389,13 +390,29 @@ class Game319(gw.GameHandshakeSession):
         if payload == b'\x02\x04' and machine.phase in (PHASE.HALL, PHASE.PREPARE_ROOM, PHASE.BATTLE_LOADING, PHASE.BATTLE):
             self.rooms319.leave(self)
             return self._square()
-        if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x1b', b'\x0e\x20',
+        if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x11', b'\x0e\x1b', b'\x0e\x20',
                                    b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
             return self.rooms319.handle(self, payload)
         insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
         self._log(logging.INFO, 'unmapped_319', command=key.hex(), length=len(payload),
                   command_name=insp.name, expected_size=insp.base_size, size_ok=insp.size_ok)
         return []
+
+    def _evict_stale_sessions(self, account: str, char_id: int) -> None:
+        """Stability policy (reconstructed): evict stale half-open sessions so reconnect leaves no ghost member."""
+        if not self.sessions_registry:
+            return
+        for other in tuple(self.sessions_registry.values()):
+            if other is self:
+                continue
+            if getattr(other, 'authenticated_account', None) == account or getattr(other, 'selected_character_id', None) == char_id:
+                self.rooms319.leave(other)
+                other.pending_name = None
+                other.selected_character_id = None
+                other.authenticated_account = None
+                other.postauth_machine.phase = PHASE.DISCONNECTED
+                other.postauth_machine.scene_sync_acked = False
+                self._log(logging.INFO, 'evicted_stale_session_319', evicted_conn_id=other.conn_id, char_id=char_id)
 
     def _square(self):
         self.postauth_machine.phase = PHASE.SQUARE

@@ -289,6 +289,36 @@ class Rooms319:
                 peer.pending_frames.append(frame)
         return [] if turn else [frame]
 
+    def _set_map(self, session, room, settings, payload):
+        """Handle C2S 0e/11 (17B C2S_RequestSetMapCommand) -> broadcast S2C 0e/12 (17B S2C_NotifySetMapCommand)."""
+        cid = session.selected_character_id
+        if (cid != room.host_char_id or settings.current is not None or len(payload) != 17
+                or session.postauth_machine.phase != PHASE.PREPARE_ROOM):
+            return []
+        raw = payload[2:]
+        try:
+            options = self.catalog.validate_map(raw, settings.levels[cid])
+            updated = self.registry.configure(
+                cid,
+                map_id=options['map_id'],
+                capacity=options['capacity'],
+                game_mode=options['game_mode'],
+            )
+        except (ValueError, RoomStateError, struct.error):
+            return []
+        settings.raw = raw
+        notices = [b'\x0e\x12' + raw]
+        # Clear non-host ready flags when map/mode changes so guests re-confirm on the new map.
+        for player in updated.players:
+            if player.char_id != cid and player.ready:
+                updated = self.registry.set_ready(player.char_id, False)
+                notices.append(struct.pack('<BBI', 14, 33, player.char_id))
+        for peer in updated.players:
+            if peer.char_id != cid:
+                self.members[peer.char_id].pending_frames.extend(notices)
+        self.refresh()
+        return notices
+
     def handle(self, session, payload):
         with self.lock:
             cid = session.selected_character_id
@@ -309,6 +339,8 @@ class Rooms319:
                             settings.current.loaded.add(cid)
                             self._finish_loading(room,settings)
                     return []
+                if payload[:2] == b'\x0e\x11':
+                    return self._set_map(session, room, settings, payload)
                 if payload not in (b'\x0e\x1b', b'\x0e\x20'):
                     return []
                 ready = payload[1] == 27

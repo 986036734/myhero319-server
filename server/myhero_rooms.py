@@ -159,15 +159,22 @@ class RoomRegistry:
             self._rooms[room.room_id] = updated
             return updated
 
-    def configure(self,host_id:int,*,map_id:int,capacity:int)->RoomSnapshot:
+    def configure(self,host_id:int,*,map_id:int,capacity:int,game_mode:int|None=None)->RoomSnapshot:
         _integer(map_id,'map_id',0,65535)
         _integer(capacity,'capacity',1,255)
+        if game_mode is not None:
+            _integer(game_mode,'game_mode',0,255)
         with self._lock:
             room=self.room_for_character(host_id)
             if room is None or room.host_char_id!=host_id:
                 raise RoomStateError('only the room owner can change room configuration')
             if capacity<len(room.players):raise RoomStateError('capacity is below current membership')
-            updated=replace(room,map_id=map_id,capacity=capacity)
+            updated=replace(
+                room,
+                map_id=map_id,
+                capacity=capacity,
+                game_mode=room.game_mode if game_mode is None else game_mode,
+            )
             self._rooms[room.room_id]=updated
             return updated
 
