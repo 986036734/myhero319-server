@@ -17,6 +17,7 @@ from server import myhero_postauth_codec as post
 from server import myhero_characters as chars
 from server.myhero_319_b2_progression import B2ProgressionService319
 from server.myhero_319_b3_social_ladder import B3SocialLadderService319
+from server.myhero_319_b4_mechanics import B4MechanicsService319
 from server.myhero_319_p2 import P2Service319
 from server.myhero_319_p3 import P3Service319
 from server.myhero_319_p6_quests import P6QuestActivityService319
@@ -245,7 +246,7 @@ class Game319(gw.GameHandshakeSession):
     """Reuse v3's account store, character store, tickets, TCP lifecycle and common codecs."""
 
     def __init__(self, *args, rooms319, wallet319, p2_service=None, b2_service=None, p3_service=None,
-                 b3_service=None, p6_service=None, invite_whitelist=None, protocol319=None,
+                 b3_service=None, b4_service=None, p6_service=None, invite_whitelist=None, protocol319=None,
                  quiet_movement_logs=False, push_p2_on_login=False, **kwargs):
         super().__init__(*args, **kwargs)
         # Reuse the owner-checked wallet codec without initializing v3 shop/loot systems.
@@ -255,6 +256,7 @@ class Game319(gw.GameHandshakeSession):
         self.b2 = b2_service
         self.p3 = p3_service
         self.b3 = b3_service
+        self.b4 = b4_service
         self.p6 = p6_service
         self.invite_whitelist = invite_whitelist
         self.protocol319 = protocol319 or default_protocol319()
@@ -479,8 +481,9 @@ class Game319(gw.GameHandshakeSession):
             if self.push_p2_on_login and self.p2 is not None:
                 p2_frames = self.p2.login_bootstrap_frames(role.char_id)
                 b2_frames = self.b2.login_bootstrap_frames(role.char_id, char_level=role.level) if self.b2 is not None else []
+                b4_frames = self.b4.login_bootstrap_frames(role.char_id) if self.b4 is not None else []
                 p6_frames = self.p6.login_bootstrap_frames(role.char_id) if self.p6 is not None else []
-                return [*head, *sq[:-1], *p2_frames, *b2_frames, *p6_frames, sq[-1]]
+                return [*head, *sq[:-1], *p2_frames, *b2_frames, *b4_frames, *p6_frames, sq[-1]]
             return [*head, *sq]
         if self.selected_character_id is None:
             return []
@@ -527,6 +530,8 @@ class Game319(gw.GameHandshakeSession):
             return self.p3.handle(self, payload)
         if self.b3 is not None and self.b3.handles(key):
             return self.b3.handle(self, payload)
+        if self.b4 is not None and self.b4.handles(key):
+            return self.b4.handle(self, payload)
         if self.p6 is not None and self.p6.handles(key):
             return self.p6.handle(self, payload)
         insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
@@ -625,6 +630,10 @@ class Gateway319(gw.MyHeroGateway):
             session_by_char=self._session_by_char_id,
         )
         self.b3 = B3SocialLadderService319(database, self.p2, self.p3)
+        self.b4 = B4MechanicsService319(
+            database, self.rooms319,
+            sessions_provider=lambda: list(self._sessions.values()),
+        )
         self.p2.b3 = self.b3
         self.p3.b2 = self.b2
         self.p3.b3 = self.b3
@@ -663,7 +672,7 @@ class Gateway319(gw.MyHeroGateway):
                           self.config, self.logger, account_store=self.account_store,
                           auth_tickets=self.auth_tickets, character_store=self.character_store,
                           level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
-                          p2_service=self.p2, b2_service=self.b2, p3_service=self.p3, b3_service=self.b3, p6_service=self.p6,
+                          p2_service=self.p2, b2_service=self.b2, p3_service=self.p3, b3_service=self.b3, b4_service=self.b4, p6_service=self.p6,
                           invite_whitelist=self.invite_whitelist, protocol319=self.protocol319,
                           sessions_registry=self._sessions,
                           quiet_movement_logs=self.quiet_movement_logs,
