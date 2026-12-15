@@ -1,0 +1,23 @@
+# Python caches & runtime state
+__pycache__/
+*.py[cod]
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+
+# Large binary tools & launchers
+tools/innoextract-1.9/
+tools/innoextract-1.9-windows.zip
+*.exe
+*.lnk
+
+# Ignore bulky client baselines/runtime artifacts; track only frozen 3.19 audit & specs
+artifacts/*
+!artifacts/reports/
+artifacts/reports/*
+!artifacts/reports/myhero_baseline_audit_20261215/
+!artifacts/reports/myhero_319_protocol_spec.json
+!artifacts/reports/myhero_319_protocol_summary.md
+!artifacts/reports/myhero_319_protos/
+!artifacts/reports/myhero_p0_*

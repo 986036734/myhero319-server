@@ -1,0 +1,23 @@
+// Extracted verbatim from 3.19 EngineCore.dll @ 0x108f9290 (376 bytes)
+syntax = "proto2";
+package command.item;
+
+message ItemAttribute {
+  required uint32 num = 1;
+  optional bool bind = 2;
+  optional uint32 overdueTimeInSec = 3;
+  optional bool overdue = 4;
+  optional bool received = 5;
+  optional bool used = 6;
+  optional bool viewed = 7;
+  optional uint32 validtimes = 8;
+  optional uint32 realprofessionlevel = 9;
+  optional uint32 initTimeInDay = 10;
+  optional uint32 overdueTimeInSecOnReceive = 11;
+}
+
+message UseItemData {
+  optional string destUserName = 1;
+  optional uint32 destUserID = 2;
+  optional bool destUserOnline = 3;
+}

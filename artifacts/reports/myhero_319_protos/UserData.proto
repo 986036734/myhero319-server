@@ -1,0 +1,203 @@
+// Extracted verbatim from 3.19 EngineCore.dll @ 0x108fa390 (3527 bytes)
+syntax = "proto2";
+package command.userdata;
+
+enum eUserDataVersionNum {
+  eUserDataVersionNum_0 = 2012100901;
+  eUserDataCurrVersionNum = 2012100901;
+}
+
+message SkillData {
+}
+
+message AllSkillBinaryData {
+  repeated .command.userdata.SkillData data = 1;
+}
+
+message AllItemData {
+  repeated bytes itemData = 1;
+}
+
+message ItemData {
+}
+
+message BoxData {
+  optional uint32 star = 1;
+  optional uint32 exp = 2;
+  optional bytes itemData = 3;
+  optional uint32 level = 4;
+}
+
+message LotteryGridData {
+  optional uint32 gridIndex = 1;
+  optional uint32 star = 2;
+  optional bool empty = 3;
+  optional bool freeOpenChance = 4;
+  optional bytes itemData = 5;
+  optional uint32 exp = 6;
+  optional uint32 bluestone = 7;
+}
+
+message LotteryAllGridData {
+  required uint32 quality = 1;
+  required uint32 gridNum = 2;
+  repeated bytes openedGridData = 3;
+  repeated .command.userdata.LotteryGridData allGridData = 4;
+  repeated bytes minPercentItemData = 5;
+  required uint32 openGridCost = 6;
+}
+
+message PassiveSkillSeriaData {
+  required uint32 skillID = 1;
+  required uint32 talentPoint = 2;
+}
+
+message PassiveSkillPlan {
+  repeated .command.userdata.PassiveSkillSeriaData passiveSkillData = 1;
+}
+
+message PassiveSkillBinary {
+  optional uint32 levelAddTalentPointNum = 1;
+  optional uint32 vipAddTalentPointNum = 2;
+  optional uint32 boughtTalentPointNum = 3;
+  optional uint32 selectPlanIndex = 4;
+  repeated .command.userdata.PassiveSkillPlan passiveSkillPlan = 5;
+  optional .command.userdata.eUserDataVersionNum versionNum = 6 [default = eUserDataCurrVersionNum];
+}
+
+message EquipPackageData {
+  repeated bytes itemData = 1;
+}
+
+message WatchedUserData {
+  optional .command.userdata.EquipPackageData equipPackageData = 1;
+  optional .command.userdata.eUserDataVersionNum versionNum = 2 [default = eUserDataCurrVersionNum];
+}
+
+message FirstSequenceWatchData {
+  required uint32 charID = 1;
+  required bytes watchUserData = 2;
+  optional int32 popularity = 3;
+  optional uint32 followerNum = 4;
+  optional uint32 eggNum = 5;
+  optional uint32 winTimes = 6;
+  optional uint32 pvpAllTimes = 7;
+  optional uint32 runOffTimes = 8;
+  optional uint32 gender = 9;
+  optional uint32 loseTimes = 10;
+  optional bool isBlueYear = 11;
+  optional uint32 blueVipLevel = 12;
+  optional uint32 vipLevel = 13;
+  optional uint32 vipType = 14;
+  optional uint32 nickNameColor = 15;
+  optional uint32 level = 16;
+  optional bool isHighBlue = 17;
+  optional uint32 talkID = 18 [default = 1];
+  optional uint32 drawTimes = 19;
+}
+
+message RoomBaseUserData {
+  optional string name = 1;
+  optional uint32 level = 2;
+  optional uint32 label = 3;
+  optional uint32 vipLevel = 4;
+  optional uint32 vipType = 5;
+  optional uint32 state = 6;
+  optional uint32 nickNameColor = 7;
+  optional uint32 blueLevel = 8;
+  optional uint32 clubID = 9;
+  optional string clubName = 10;
+  optional uint32 clubFlag = 11;
+  optional uint32 clubTitle = 12;
+}
+
+message DailyItemData {
+  repeated uint32 itemList = 1;
+}
+
+message UserDailyData {
+  optional uint32 initLevel = 1;
+  optional uint32 exp = 2;
+  optional uint32 star = 3;
+  optional uint32 blueStone = 4;
+  optional uint32 killNum = 5;
+  optional uint32 killedNum = 6;
+  optional uint32 firstBloodTimes = 7;
+  optional uint32 maxSerialKillNum = 8;
+  optional uint32 revengeTimes = 9;
+  optional uint32 gameShareTimes = 10;
+  optional uint32 completeWarTimes = 11;
+  optional uint32 handoverDayQuestNum = 12;
+  optional uint32 freshLotteryTimes = 13;
+  optional uint32 useCreamNum = 14;
+  optional .command.userdata.DailyItemData itemData = 15;
+  optional uint32 limitSerialKillNum = 16;
+}
+
+message ClientSysInfo {
+  optional string userName = 1;
+  optional string versionNum = 2;
+  optional string macAddr = 3;
+  optional string ip = 4;
+  optional uint32 ping = 5;
+  optional uint32 memTotalSize = 6;
+  optional uint32 maxUsedMemSize = 7;
+  optional uint32 virtualMemSize = 8;
+  optional string cpuType = 9;
+  optional uint32 frame = 10;
+  optional string gpuType = 11;
+  optional uint32 gpuMemSize = 12;
+  optional uint32 maxMemTimeStamp = 13;
+  optional uint32 virtualMemTimeStamp = 14;
+  optional string accountName = 15;
+  optional uint32 openChargePageTime = 16;
+}
+
+message FuctionUsedFlag {
+  required uint32 type = 1;
+  required uint32 id = 2;
+}
+
+message FuctionUseData {
+  repeated .command.userdata.FuctionUsedFlag fuctionVec = 1;
+}
+
+message CommonEloGroupData {
+  required uint32 groupID = 1;
+  required uint32 userNum = 2;
+}
+
+message CommonMatchUserData {
+  required string name = 1;
+  required uint32 commonEloValue = 2;
+  required uint32 commonEloGroup = 3;
+  required uint32 commonEloRank = 4;
+  optional uint32 winTimes = 5;
+  optional uint32 drawTimes = 6;
+  optional uint32 loseTimes = 7;
+  optional uint32 runOffTimes = 8;
+  repeated uint32 elohistory = 9;
+  repeated .command.userdata.CommonEloGroupData groupDataList = 10;
+  optional uint32 maxCommonEloValue = 11;
+}
+
+message RankMatchUserData {
+  required string name = 1;
+  required uint32 rankEloValue = 2;
+  required uint32 rankEloGroup = 3;
+  required uint32 rankEloRank = 4;
+  optional uint32 winTimes = 5;
+  optional uint32 drawTimes = 6;
+  optional uint32 loseTimes = 7;
+  optional uint32 runOffTimes = 8;
+  repeated uint32 elohistory = 9;
+  optional uint32 maxRankEloValue = 10;
+}
+
+message SignRewardDayList {
+  required uint32 today = 1;
+  repeated uint32 signDayVec = 2;
+  repeated uint32 repairSignDayVec = 3;
+  repeated uint32 signMonthRewardDay = 4;
+  repeated uint32 signVipMonthRewardDay = 5;
+}

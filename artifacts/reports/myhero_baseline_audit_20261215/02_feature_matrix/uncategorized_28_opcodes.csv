@@ -1,0 +1,29 @@
+﻿opcode,family_hex,subcmd_hex,direction,base_size,name,p0_p1_relevance,audit_depth,fields,notes
+01/0c,0x01,0x0c,S2C,8,S2C_SendZoneListDataCommand,P1可选(登录选服),已查结构体,lastSelectZoneID:uint16@2; num:uint32@4; data:char[0]@8,LoginServer大区列表下发(lastSelectZoneID+变长区服数据)；当前本地单区由ServerList.html+01/09满足，P1多区扩展时按需补查Handler
+01/0d,0x01,0x0d,S2C,6,S2C_StartLoginWaitCommand,P1可选(登录排队),已查结构体,num:uint32@2; data:char[0]@6,LoginServer开始排队通知；本机及<100人怀旧服无排队场景，P0/P1不阻塞
+01/0e,0x01,0x0e,S2C,6,S2C_FreshLoginQueueDataCommand,P1可选(登录排队),已查结构体,num:uint32@2; data:char[0]@6,LoginServer排队进度刷新；同01/0d，P0/P1不阻塞
+04/8b,0x04,0x8b,S2C,12,S2C_NotifyShowDirectSignCommand,P4/P5(战斗指引),仅建索引,posX:float32@2; posZ:float32@6; facing:command::scene::ObjAngle@10; type:uint8@11,场景方向指引箭头提示(posX/posZ/facing/type)，不影响P0/P1
+06/15,0x06,0x15,S2C,4,RefreshItemCold,P2/P4(道具冷却),仅建索引,num:uint16@2; data:command::item::RefreshItemCold::<unnamed-type-data>[0]@4,物品冷却时间刷新(RefreshItemCold)，不影响P0/P1
+07/0b,0x07,0x0b,S2C,2,S2C_SendPKStateDataCommand,P4(战斗HP同步),已查MAP符号,,EngineCore.map实证绑定SceneObjectDataManager::HandleHpData(1033d8c0)，实为战斗HP同步，非P0/P1大厅阻塞
+07/3f,0x07,0x3f,C2S,4,C2S_RequestChallengeProfessionCommand,P5/P6(职业挑战),仅建索引,professionID:uint8@2; professionLevel:uint8@3,请求职业挑战模式(professionID/Level)，不影响P0/P1
+07/40,0x07,0x40,S2C,9,S2C_ChallengeProfessionSuccessCommand,P5/P6(职业挑战),仅建索引,professionID:uint8@2; professionLevel:uint8@3; star:uint8@4; leftChallengeProfessionTimes:uint32@5,职业挑战通关通知，不影响P0/P1
+07/42,0x07,0x42,S2C,6,S2C_SendCreamNumCommand,P5(蛋糕模式),仅建索引,creamNum:uint32@2,奶油数量同步(creamNum)，属蛋糕模式，不影响P0/P1
+07/44,0x07,0x44,S2C,3,S2C_SendUserMapListCommand,P1关注(用户解锁图),已查结构体,num:uint8@2; mapList:uint16[0]@3,S2C_SendUserMapListCommand(uint8 num + uint16[] mapList)；若客户端依此过滤建房可选图，P1需核验是否必须下发
+07/6f,0x07,0x6f,S2C,5,S2C_SendProfessionChallengeDataCommand,P5/P6(职业挑战),仅建索引,leftChallengeProfessionTimes:uint8@2; maxChallengeProfessionTimes:uint8@3; num:uint8@4; professionList:command::userdata::ProfessionChallengeData[0]@5,职业挑战列表与次数同步，不影响P0/P1
+07/70,0x07,0x70,S2C,4,S2C_SendLeftProfessionChallengeTimesCommand,P5/P6(职业挑战),仅建索引,leftChallengeProfessionTimes:uint8@2; maxChallengeProfessionTimes:uint8@3,职业挑战剩余次数同步，不影响P0/P1
+07/7d,0x07,0x7d,S2C,16,S2C_NotifyUserTargetResultCommand,P5/P6(目标奖励),仅建索引,userID:uint32@2; starLevel:uint8@6; moneyType:uint8@7; value:uint32@8; itemID:uint32@12,用户目标星级奖励通知，不影响P0/P1
+07/83,0x07,0x83,S2C,11,S2C_SendMonsterChallengeDataCommand,P5/P6(怪物挑战),仅建索引,leftMonsterChallengeTimes:uint32@2; maxMonsterChallengeTimes:uint32@6; num:uint8@10; data:command::userdata::MonsterChallengeDifficultyData[0]@11,怪物挑战次数与难度数据同步，不影响P0/P1
+07/84,0x07,0x84,S2C,4,S2C_SendMonsterChallengeDifficultyCommand,P5/P6(怪物挑战),仅建索引,mode:uint8@2; difficulty:uint8@3,怪物挑战难度同步，不影响P0/P1
+07/85,0x07,0x85,S2C,10,S2C_SendLeftMonsterChallengeTimesCommand,P5/P6(怪物挑战),仅建索引,times:uint32@2; maxTimes:uint32@6,怪物挑战剩余次数同步，不影响P0/P1
+07/8d,0x07,0x8d,S2C,6,S2C_CompleteRestCommand,P5/P6(休息室),仅建索引,restExpSum:uint32@2,休息室经验结算(restExpSum)，不影响P0/P1
+07/a5,0x07,0xa5,S2C,3,S2C_SendFirstChallengeUserWinCommand,P5/P6(首胜奖励),仅建索引,isCanReward:bool@2,首次挑战玩家胜利领奖标志，不影响P0/P1
+0e/1e,0x0e,0x1e,C2S,2,C2S_RequestSetItemCommand,P1可选(房间设置),已查结构体,,C2S_RequestSetItemCommand(2B)；准备房切换道具开关选项，P1核对房主改设置链路时一并检查
+0e/58,0x0e,0x58,C2S,2,C2S_RequestOpenPackageCommand,P1可选(准备房背包),已查结构体,,C2S_RequestOpenPackageCommand(2B)；准备房内打开背包状态上报，P1可回发0e/59广播
+0e/59,0x0e,0x59,S2C,6,S2C_SendUserOpenPackageCommand,P1可选(准备房背包),已查结构体,charID:uint32@2,S2C_SendUserOpenPackageCommand(charID)；与0e/58配对
+0e/5e,0x0e,0x5e,C2S,2,C2S_RequestClosePackageCommand,P1可选(准备房背包),已查结构体,,C2S_RequestClosePackageCommand(2B)；准备房内关闭背包状态上报，P1可回发0e/5f广播
+0e/5f,0x0e,0x5f,S2C,6,S2C_SendUserClosePackageCommand,P1可选(准备房背包),已查结构体,charID:uint32@2,S2C_SendUserClosePackageCommand(charID)；与0e/5e配对
+0e/67,0x0e,0x67,S2C,8,S2C_SendRoomUserStateDataCommand,P5(蛋糕房状态),已查MAP符号,charID:uint32@2; num:uint16@6; data:char[0]@8,EngineCore.map实证绑定CakeRoomManager::HandlePlayerData(100c1640)，属Mode 4蛋糕房，非P0/P1阻塞
+0e/75,0x0e,0x75,S2C,6,S2C_ChallengeOrderInToRoomCommand,P5/P6(挑战进房),仅建索引,roomID:uint32@2,挑战指令进入指定房间(roomID)，不影响P0/P1
+18/25,0x18,0x25,S2C,3,S2C_NotifyChargeStepCommand,永久禁用(真钱充值),已查结构体,step:uint8@2,S2C_NotifyChargeStepCommand(step)；真实充值引导步骤，免费怀旧服永久禁用
+1a/01,0x1a,0x01,C2S,6,C2S_RequestChargeCommand,永久禁用(真钱充值),已查结构体,money:uint32@2,C2S_RequestChargeCommand(money)；真实充值请求，服务端P0协议层永久拦截丢弃
+1a/02,0x1a,0x02,S2C,5,S2C_SendBuyGoodsDataCommand,永久禁用(真钱充值),已查结构体,result:bool@2; num:uint16@3; data:char[0]@5,S2C_SendBuyGoodsDataCommand(QQ Pay)；对应QQ.proto，服务端永久禁用

@@ -1,0 +1,66 @@
+// Extracted verbatim from 3.19 EngineCore.dll @ 0x108fd3e0 (1942 bytes)
+syntax = "proto2";
+package command.userdata;
+
+message SystemConfig_Audio {
+  required bool BGM_On = 1;
+  required float BGM_Volume = 2;
+  required bool gameSound_On = 3;
+  required float gameSound_Volume = 4;
+}
+
+message SystemConfig_Video {
+  required bool fullScreen = 1;
+  required uint32 shadowType = 2;
+  required uint32 anti_aliasing = 3;
+  required uint32 particleEffects = 4;
+  optional bool bloom = 5;
+}
+
+message SystemConfig_Function {
+  required bool nameAlwaysShow = 1;
+  required bool shieldBuildingTips = 2;
+  required bool declineBattle = 3;
+  required bool declineStrangerMail = 4;
+  required bool declineFactionInvite = 5;
+  required bool shieldStrangerPriChat = 6;
+  optional bool declinePrincessArrowhead = 7;
+  optional bool declineChallenge = 8;
+}
+
+message SystemCustomKeySettingData {
+  required int32 keyFirst = 1;
+  required int32 keySecond = 2;
+}
+
+message SystemCustomKeySetting {
+  required .command.userdata.SystemCustomKeySettingData keyMoveUp = 1;
+  required .command.userdata.SystemCustomKeySettingData keyMoveDown = 2;
+  required .command.userdata.SystemCustomKeySettingData keyMoveLeft = 3;
+  required .command.userdata.SystemCustomKeySettingData keyMoveRight = 4;
+  required .command.userdata.SystemCustomKeySettingData key1stOp = 5;
+  required .command.userdata.SystemCustomKeySettingData key2ndOp = 6;
+  required .command.userdata.SystemCustomKeySettingData key3rdOp = 7;
+  required .command.userdata.SystemCustomKeySettingData key4thOp = 8;
+  required .command.userdata.SystemCustomKeySettingData keyJump = 9;
+  required .command.userdata.SystemCustomKeySettingData keyUIMap = 10;
+  required .command.userdata.SystemCustomKeySettingData keyUIFightData = 11;
+  required .command.userdata.SystemCustomKeySettingData keyUIHelp = 12;
+  required .command.userdata.SystemCustomKeySettingData keyZombie = 13;
+}
+
+message ChatMotionAccelKeySetting {
+  required int32 key01_ChatMotionID = 1;
+  required int32 key02_ChatMotionID = 2;
+  required int32 key03_ChatMotionID = 3;
+  required int32 key04_ChatMotionID = 4;
+  required int32 key05_ChatMotionID = 5;
+}
+
+message SystemConfig {
+  required .command.userdata.SystemConfig_Audio audio = 1;
+  required .command.userdata.SystemConfig_Video video = 2;
+  required .command.userdata.SystemConfig_Function func = 3;
+  optional .command.userdata.SystemCustomKeySetting cks = 4;
+  optional .command.userdata.ChatMotionAccelKeySetting cmk = 5;
+}

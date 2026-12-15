@@ -1,0 +1,10 @@
+// Extracted verbatim from 3.19 EngineCore.dll @ 0x108fc628 (170 bytes)
+syntax = "proto2";
+package command.relation;
+
+message RequestReportUserData {
+  optional string reportedUserName = 1;
+  optional uint32 reportedUserID = 2;
+  optional uint32 reportType = 3;
+  optional string reportText = 4;
+}

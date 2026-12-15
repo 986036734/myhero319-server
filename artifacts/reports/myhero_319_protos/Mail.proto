@@ -1,0 +1,38 @@
+// Extracted verbatim from 3.19 EngineCore.dll @ 0x108fc840 (502 bytes)
+syntax = "proto2";
+package command.mail;
+
+message MailTitle {
+  required uint32 createTimeInSec = 1;
+  required uint32 mailType = 2;
+  required uint32 mailID = 3;
+  optional uint32 fromID = 4;
+  optional uint32 destID = 5;
+  required uint32 mailState = 6;
+  required string title = 7;
+  optional string fromUserName = 8;
+  optional string destUserName = 9;
+  optional bool haveAttachment = 10;
+}
+
+message MailTitleList {
+  repeated .command.mail.MailTitle mail = 1;
+}
+
+message AllItemData {
+  repeated bytes itemData = 4;
+}
+
+message MailDetail {
+  required uint32 mailID = 1;
+  required string mainText = 2;
+  optional uint32 money = 3;
+  required bytes allItemData = 4;
+  optional uint32 moneyType = 5;
+}
+
+message Suggestion {
+  required uint32 type = 1;
+  required string title = 2;
+  required string content = 3;
+}

@@ -1,0 +1,12 @@
+// Extracted verbatim from 3.19 EngineCore.dll @ 0x108ff8a8 (172 bytes)
+syntax = "proto2";
+package command.login;
+
+message CharacterData {
+  required uint32 charID = 1;
+}
+
+message AccountData {
+  repeated .command.login.CharacterData characterList = 1;
+  optional string initCharName = 2;
+}

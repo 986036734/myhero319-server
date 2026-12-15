@@ -1,0 +1,93 @@
+// Extracted verbatim from 3.19 EngineCore.dll @ 0x108fe7d8 (1894 bytes)
+syntax = "proto2";
+package command.quest;
+
+message LevelRewardData {
+  required uint32 levelNeedNum = 1;
+  required .command.quest.RewardData rewardData = 2;
+}
+
+message ElementBaseData {
+  required uint32 elementID = 1;
+  required uint32 needType = 2;
+  optional uint32 needNum = 3;
+  optional string desc = 4;
+  repeated .command.quest.LevelRewardData levelRewardData = 5;
+}
+
+message RewardItem {
+  required uint32 itemBaseID = 1;
+  required uint32 num = 2;
+  optional bool needBind = 3;
+  optional uint32 overdueTimeInSec = 4;
+}
+
+message RewardData {
+  required uint32 rewardType = 1;
+  optional uint32 rewardExp = 2;
+  optional uint32 moneyType = 3;
+  optional uint32 moneyNum = 4;
+  repeated .command.quest.RewardItem rewardItemList = 5;
+  repeated .command.quest.RewardItem optionalRewardItemList = 6;
+  optional uint32 activeValue = 7;
+}
+
+message QuestPriceData {
+  required uint32 moneyType = 1;
+  required uint32 moneyNum = 2;
+}
+
+message QuestBaseData {
+  required uint32 questID = 1;
+  required string title = 2;
+  required uint32 type = 3;
+  required string desc = 5;
+  repeated .command.quest.ElementBaseData elementBaseData = 6;
+  repeated .command.quest.RewardData rewardData = 7;
+  repeated .command.quest.QuestPriceData priceData = 8;
+  optional string clientScript = 9;
+  required uint32 needLevel = 10;
+  required uint32 maxLevel = 11;
+  optional uint32 subType = 12;
+  optional uint32 hard = 13;
+}
+
+message ElementData {
+  required uint32 elementID = 1;
+  required uint32 completedNum = 2;
+}
+
+message QuestData {
+  required uint32 questID = 1;
+  required uint32 state = 2;
+  optional uint32 rewardLevel = 3;
+  repeated .command.quest.ElementData elementData = 4;
+  optional bytes questBaseData = 5;
+  optional bool roomQuest = 6;
+  optional bool matchQuest = 7;
+}
+
+message AllQuestData {
+  enum eQuestDataVersionNum {
+    eCurrQuestDataCurrVersionNum_0 = 2012100901;
+    eCurrQuestDataCurrVersionNum = 2012100901;
+  }
+  repeated .command.quest.QuestData questData = 1;
+  optional uint32 freshDayChallengeQuestTimeInSec = 4;
+  optional uint32 freshWeekChallengePveQuestTimeInSec = 5;
+  optional .command.quest.AllQuestData.eQuestDataVersionNum versionNum = 6 [default = eCurrQuestDataCurrVersionNum];
+  optional uint32 freshWeekChallengePvpQuestTimeInSec = 7;
+  optional uint32 dayChallengeQuestLoop = 8;
+  optional uint32 dayChallengeQuestNumInLoop = 9;
+  repeated uint32 dayChallengeQuestCompleteQuestIDVec = 10;
+  optional uint32 blueVipFreshHardTimes = 11;
+}
+
+message WeekQuestData {
+  optional bytes questDataPVE = 1;
+  optional bytes questDataPVP = 2;
+  required uint32 buyPVEMoneyType = 3;
+  required uint32 buyPVEMoney = 4;
+  required uint32 buyPVPMoneyType = 5;
+  required uint32 buyPVPMoney = 6;
+}

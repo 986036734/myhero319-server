@@ -1,0 +1,279 @@
+{
+  "frozen_at_utc": "2026-12-15T03:06:42Z",
+  "primary_client": "319_baseline",
+  "indexed_vs_semantic_boundary": {
+    "tbl32_tables": {
+      "indexed": "76 tables / 579 fields / 8,639 records (100% parsed)",
+      "semantically_verified_for_p0_p1": "GameMap, GameMode, CharacterLevel, KeyCharacter, LoginSignReward(ID 0=9401), ItemBase, ShopItemBase, ItemSuiteBase, SkillBase, StatusBase (core FK & schema verified); remaining tables indexed only"
+    },
+    "lua_scripts": {
+      "indexed": "150 files / 55,132 lines / 2,779 blocks (100% line partition indexed)",
+      "semantically_verified_for_p0_p1": "Login/CreateRole/RoomList/PrepareRoom/Mall/VIP/Social/Maya sample chains traced; 100% line indexing DOES NOT equal 100% runtime behavioral verification"
+    },
+    "protocol_commands": {
+      "indexed": "725/725 unique (family, subcmd) commands (697 in feature_matrix + 28 in uncategorized_28_opcodes)",
+      "semantically_verified_for_p0_p1": "P0/P1 core auth/char/square/hall/room/move opcodes verified against EngineCore.dll & existing Gateway319 tests; non-P0/P1 opcodes indexed only"
+    },
+    "protobuf_schemas": {
+      "indexed": "11/11 .proto files / 66 messages extracted verbatim from EngineCore.dll",
+      "semantically_verified_for_p0_p1": "Wire round-trip verified in P0; per-field business rules verified only in corresponding phases (P1..P6)"
+    },
+    "osm_maps": {
+      "indexed": "34/34 3.19 .osm maps parsed for SceneCollision, water, static entities",
+      "semantically_verified_for_p0_p1": "Static collision geometry & static building origins (e.g. huangjincheng thrones/prisons) verified; dynamic NPC/building spawns remain UNOB-02 / GAP-0001 (NOT fabricated)"
+    }
+  },
+  "groups": {
+    "client_319_originals": [
+      {
+        "path": "artifacts/myhero_319_baseline/MyHeroes.exe",
+        "size": 2143232,
+        "sha256": "6150d1fa556aeff7dc1046fe8dbd8258241bbe2557b9e378a282fd44b8ee600e"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/EngineCore.dll",
+        "size": 12020736,
+        "sha256": "1421485781b65b3d53affdf58fddc8c6d76afbac83c21892bd744b25731bb9ac"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/launch.swf",
+        "size": 755101,
+        "sha256": "ac39989fcab4a53be081928b3a95d8d5c0def3c6b1c1b3bb86242ac1622a58a5"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/config.ini",
+        "size": 548,
+        "sha256": "ee1c064188efdc29e7aeb64cc3f6bbe3bdba30b6bf4499f249529fe8227e7b1f"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/core.ini",
+        "size": 307,
+        "sha256": "672f10e4e2306cdf17deba3e97df6ff80b13377301ec599f1f6f14676079cbfd"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/weiduan.ini",
+        "size": 657,
+        "sha256": "12b1729cd38a8416663a7f856abcf696533136449744212f4d524e49f02e5996"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/ServerList.html",
+        "size": 429,
+        "sha256": "a662d984a6f7159c1edddef4782883fdf6f2f1225b064cca31e76ceab152a649"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/myhero.ini",
+        "size": 37462,
+        "sha256": "432b46ee345d6c7bfc393fdef75c689633cd244c7a303d64ca1c95e550913e73"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/resource/core.dat",
+        "size": 157058,
+        "sha256": "55e68a5e6a404f52c6949755ac11f92e5649df911468a21d2af0417a48aaf403"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/resource/table/tbl32.7z",
+        "size": 103470,
+        "sha256": "8090964fe1d6df7b0c1042713e3ecb92928ba90b77a4274e76b73f266fdca683"
+      },
+      {
+        "path": "artifacts/myhero_319_baseline/exe_220307155609230.log",
+        "size": 2688895,
+        "sha256": "b9e7746b3fbc178a6a26b2749ccbcb6d3d5a583224e0068546e667b238c5fe91"
+      }
+    ],
+    "protocol_and_protos": [
+      {
+        "path": "artifacts/reports/myhero_319_protocol_spec.json",
+        "size": 806473,
+        "sha256": "dba7883a5a7858128d80979f904c476b5a69960a7044ed907d5774c6434d629e"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protocol_summary.md",
+        "size": 84537,
+        "sha256": "744872d860fbb36fe61d2ac2ffb3170e4ec96a152add585bb90157f8a2fbc772"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/Activity.proto",
+        "size": 1801,
+        "sha256": "5e0d19426dbb3fd958b7ec037fa3c394674b47c7cbc971654033523c9f744d21"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/Club.proto",
+        "size": 915,
+        "sha256": "4dbc5d6ef3c85d870311ae831f89bb2b3bfd0393227847a93066ce02c3ce234b"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/Item.proto",
+        "size": 532,
+        "sha256": "0f87b48550ba6782824ae79610094f2967cbe93a7da370b472e2172b6b96a174"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/ItemAttribute.proto",
+        "size": 665,
+        "sha256": "9490ad69b25b1a585389d7a1182d84cf624bbaef82a34abcfd7f5883b38ad86d"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/LoginData.proto",
+        "size": 303,
+        "sha256": "daab3bc499eb04c8b7e2febf0a27b71e4d116737fab1492cc4658c062a282ae6"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/Mail.proto",
+        "size": 928,
+        "sha256": "ad3e1bebebf141de00a86db2ac0bc28cd786a036f622d56d74870aa72fca14ef"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/QQ.proto",
+        "size": 206,
+        "sha256": "73e849c426339225555f2087d4cfb65f5c7af30c1f933132b2f50c1b7c95e4b2"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/Quest.proto",
+        "size": 2891,
+        "sha256": "5416d679603c433a6a782360a82baf496852ea8fd897dc575414abe4659f73d0"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/RelationData.proto",
+        "size": 308,
+        "sha256": "25319cc8a1b672105054a6538a3ae8eb7d0f1dd2d063a72276955fae2e294e2a"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/SystemConfig.proto",
+        "size": 2552,
+        "sha256": "e1799c6879d842beea30573307f32509dae4bfe1a17705a58515e32634cf36eb"
+      },
+      {
+        "path": "artifacts/reports/myhero_319_protos/UserData.proto",
+        "size": 5768,
+        "sha256": "cb7210655f39a01bda67071036bddcbb0bb7de4aeabb4ab3a645cd9b5602e847"
+      }
+    ],
+    "audit_deliverables": [
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/README.md",
+        "size": 5475,
+        "sha256": "0c71295c8e32efc7caa4fc12001b83eb810fe4e0c12b9d04910c81c75c82056b"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/01_file_inventory/01_inventory_summary.md",
+        "size": 4441,
+        "sha256": "2ac6bd7d599542328f34fd6cac30af7ef6b251305c39a80b86684a943da1a9f6"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/01_file_inventory/file_inventory_all_versions.csv",
+        "size": 2415103,
+        "sha256": "1dc58c6276d09d1de97518cd98c08a18aeb6741b57536f9178a390b2221f36b5"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/01_file_inventory/archive_members_expanded.csv",
+        "size": 1378550,
+        "sha256": "22a9e07577e64ca7138ae8c13fbd9e67cf387df7bd3ff398950c6cd8c0d1ceef"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/01_file_inventory/cross_version_dedup_summary.csv",
+        "size": 19963,
+        "sha256": "509d14bf5ca3592b6c9a905cfc671ceb349598dcc5027161696f07b7a5d27e12"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/01_file_inventory/unobtained_sources.md",
+        "size": 2858,
+        "sha256": "ccc0278b1f974e83280eb74510a24d1266b606a11575ff0f213f6b10dddb77fb"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/02_feature_matrix/02_feature_matrix_and_deps.md",
+        "size": 14084,
+        "sha256": "378d38c2102961aa951c6ae6e61b62037e19fa62470c30eb6a1ea36793d2fa72"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/02_feature_matrix/feature_matrix.csv",
+        "size": 13417,
+        "sha256": "039bfed1848a7376076dfa4ff9e6c624ff1d9f37fb38b027921491c99c42bbf5"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/02_feature_matrix/uncategorized_28_opcodes.csv",
+        "size": 5955,
+        "sha256": "b9bdabd61590cd1b9bf61322975a11f2b6ac9e1ca110164830d547d9b00fe508"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/02_feature_matrix/uncategorized_28_opcodes.md",
+        "size": 5407,
+        "sha256": "11819bb7ea3a71f2bdeee91f7903cc670f8bd742d5e05771e49818f0871e91fa"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/03_data_and_code/table_field_dictionary.csv",
+        "size": 103217,
+        "sha256": "0b517a1fecd3fb529a3f6a9608e8e2e6ae77899d532aa965b212e1e96b4e00c5"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/03_data_and_code/table_records_index.csv",
+        "size": 1022802,
+        "sha256": "26be3fbf1119ce86b8f017d45cfd99bc7bfaefa9d38f6d8a113c2198c80acd9a"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/03_data_and_code/ini_config_line_by_line.csv",
+        "size": 200799,
+        "sha256": "b545a0cc0a95374479e28ff7005666e391b71edc9a78df86aed175ec6b2ff7ec"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/03_data_and_code/lua_code_blocks_index.csv",
+        "size": 494075,
+        "sha256": "a52188973492e1204a103c1768f77fdee26efba3c023b3a2480476258ef9841f"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/03_data_and_code/native_binary_symbols_index.csv",
+        "size": 217970,
+        "sha256": "458585f8f646f260d69a6295d419f0f32ac00ad68a4ad413210a37a13157fb20"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/03_data_and_code/developer_comments_audit.csv",
+        "size": 452375,
+        "sha256": "5a82477a59e7f51edddb9b3ad855e993aa09830e3aa265d0d49d46dd4520d9a7"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/03_data_and_code/03_developer_comments_and_notes.md",
+        "size": 8242,
+        "sha256": "62d238c6815d07d717f7e5fc09153014790c3e99a3e34979f0a1ab6e599f8eb9"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/04_chains_and_evidence/04_sample_chains.md",
+        "size": 20180,
+        "sha256": "15183242c23c3ebc42272cd43c22c11b6b49b6c185acc3c121f2f46405ab509c"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/04_chains_and_evidence/04_all_chains_catalog.md",
+        "size": 8805,
+        "sha256": "b8896c33b216a1e51bcfbf339e16eb58a5bc2de0304bba66ac03420bf6a2a95c"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/04_chains_and_evidence/04_evidence_ledger.md",
+        "size": 16113,
+        "sha256": "17b14689b55c522f81824ec2ca9311ee555203065ad4898086ffbd9921ac47eb"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/04_chains_and_evidence/evidence_ledger.csv",
+        "size": 19220,
+        "sha256": "88d2d093810313b81375f13d98d17622aef7be379d08d152617abc4755eaf2da"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/05_fault_baseline_and_gaps/05_fault_samples_and_triage.md",
+        "size": 17356,
+        "sha256": "23da15c6c86368d837c3106aeddc82c3d2cdaff628d8f069e92c13dd357d7d6c"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/05_fault_baseline_and_gaps/05_gaps_summary.md",
+        "size": 11675,
+        "sha256": "d67dea053416dfde4e2e1fa8b470722ed389f717824fdcaa711489b8614487bc"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/05_fault_baseline_and_gaps/gaps_and_unknowns.csv",
+        "size": 9324,
+        "sha256": "1fc5c9d71f4f08fed8cdeae8acbd4f2b730ed20a625979261728ec4bb6299984"
+      },
+      {
+        "path": "artifacts/reports/myhero_baseline_audit_20261215/06_roadmap/06_refactor_and_acceptance_roadmap.md",
+        "size": 16046,
+        "sha256": "34777e4f1f11d2df71f4854fc60e27bc6c583765d86d6fbc91c212637b01a39f"
+      }
+    ]
+  }
+}

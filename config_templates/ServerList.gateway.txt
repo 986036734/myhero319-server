@@ -1,0 +1,14 @@
+[ServerList]
+count=1
+name1=MyHero LAN Gateway
+index1=1
+ip1=127.0.0.1
+port1=7003
+state1=1
+
+[recommendserver]
+name=MyHero LAN Gateway
+
+[loginserver]
+ip=127.0.0.1
+port=7002

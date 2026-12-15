@@ -1,0 +1,423 @@
+"""3.19 local protocol profile. The v3 gateway and its default wire format stay untouched."""
+from __future__ import annotations
+
+import dataclasses
+import hmac
+import logging
+import re
+import sqlite3
+import struct
+import time
+from pathlib import Path
+
+from server import myhero_gateway as gw
+from server import myhero_accounts as accounts
+from server import myhero_postauth_codec as post
+from server import myhero_characters as chars
+from server.myhero_319_rooms import Rooms319
+from server.myhero_319_scene import MOVES
+from server.myhero_levels import LevelStore
+from server.myhero_wallets import WalletStore
+
+# Evidence: MyHeroes!00408D4B, EngineCore!10032680 and NetWorkService!1012AA12.
+PLATFORM_VERSION = 0x77FCE3D5
+GATEWAY_VERSION = 0x00C7EAE9
+ZONE_ID = 130
+ZONE_NAME = '疯狂勇士'
+HOST = '127.0.0.1'
+LOGIN_PORT, GAME_PORT, HTTP_PORT = 17319, 17320, 18319
+PHASE = post.PostAuthPhase
+
+
+def local_config(database: Path, login_port=LOGIN_PORT, game_port=GAME_PORT):
+    return gw.GatewayConfig(
+        login_host=HOST, login_port=login_port, game_host=HOST, game_port=game_port,
+        servers=(gw.ServerEntry(ZONE_ID, ZONE_NAME, HOST, game_port, 2),),
+        game_redirect_target=(HOST, game_port), account_db=database,
+        strict_magic=True, strict_login_length=True, accept_gateway_auth=True,
+        enable_multiplayer_rooms=True, push_server_state_on_login=True, postauth_landing='square',
+    )
+
+
+def redirect(host: str, port: int, ticket: str) -> bytes:
+    # The 3.19 PDB puts accountName at +68, not +20 as in the 2013 client.
+    return struct.pack('<BBH', 1, 3, port) + post.encode_fixed_cstring(
+        host, 64, encoding='ascii') + post.encode_fixed_cstring(ticket, 48, encoding='ascii')
+
+
+def main_character(role, zone: gw.ServerEntry, *, level=1, exp=0, required=1, total_exp=0):
+    """S2C_SendMainCharDataCommand. Offsets below are relative to the frame body."""
+    data = bytearray(112)
+    struct.pack_into('<BBI', data, 0, 7, 1, role.char_id)
+    data[6:38] = post.encode_fixed_cstring(role.char_name, 32, encoding='utf8')
+    struct.pack_into('<BHIII?II', data, 38, role.sex, level, exp, required, 0,
+                     False, 0, total_exp)
+    # No GM privilege. CommonEloGroup row 1 starts at 0. No invented battle history.
+    struct.pack_into('<?BHBI', data, 62, False, 0, 0, 1, zone.index)
+    data[71:103] = post.encode_fixed_cstring(zone.name, 32, encoding='utf8')
+    return bytes(data)
+
+
+class Accounts319(accounts.AccountStore):
+    """A distinct, salted verifier for the exact native Relogin wire format."""
+
+    def _initialize_schema(self):
+        super()._initialize_schema()
+        with self._connect() as db, db:
+            db.execute('''CREATE TABLE IF NOT EXISTS native_login_319 (
+                owner INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                account_salt BLOB NOT NULL, verifier BLOB NOT NULL)''')
+
+    @staticmethod
+    def _derive(slot, salt):
+        return accounts._derive_verifier('319/Relogin/' + slot, salt, accounts.PBKDF2_ITERATIONS)
+
+    def _on_registered(self, connection, row_id, password_md5, salt):
+        # EngineCore!Relogin 103DB2B6..103DB2C0 calls strncpy_s(...,32,...,_TRUNCATE).
+        verifier = self._derive(password_md5[:31] + '\0', salt)
+        connection.execute('INSERT INTO native_login_319 VALUES (?,?,?) '
+                           'ON CONFLICT(owner) DO UPDATE SET account_salt=excluded.account_salt, '
+                           'verifier=excluded.verifier', (row_id, salt, verifier))
+
+    def enable_native(self, account, password):
+        """Existing accounts opt in only after full original password verification."""
+        digest = accounts._md5_hex(accounts._validated_password(password).encode('ascii'))
+        name = accounts._canonical_account(account)
+        with self._connect() as db, db:
+            row = db.execute('SELECT id,salt,verifier,iterations FROM accounts WHERE account=?',
+                             (name,)).fetchone()
+            if not row:
+                self.verify_md5(name, digest)  # pay the usual dummy verification cost
+                return False
+            owner, salt, verifier, rounds = row
+            if not hmac.compare_digest(accounts._derive_verifier(digest, salt, rounds), verifier):
+                return False
+            self._on_registered(db, owner, digest, salt)
+            return True
+
+    def verify_native(self, account, slot):
+        name = accounts._try_canonical_account(account)
+        if not name or not re.fullmatch(r'[0-9a-f]{31}\x00', slot):
+            return False
+        with self._connect() as db:
+            row = db.execute('SELECT a.salt,n.verifier FROM accounts a JOIN native_login_319 n '
+                             'ON n.owner=a.id AND n.account_salt=a.salt WHERE a.account=?',
+                             (name,)).fetchone()
+        salt, expected = row or (accounts._DUMMY_SALT, accounts._DUMMY_VERIFIER)
+        return hmac.compare_digest(self._derive(slot, salt), expected) and row is not None
+
+
+def login_account(store, payload, *, zone=None):
+    request = gw.parse_login_like_request(payload)
+    if (not request.exact_layout or request.magic != PLATFORM_VERSION
+            or (zone is not None and request.field_08_u16 != zone)):
+        return None
+    slot = request.password_md5 or ''
+    native = (zone is not None and payload[:2] == b'\x01\x01'
+              and request.field_06_u16 == 0 and slot.endswith('\0'))
+    verify = store.verify_native if native else store.verify_md5
+    if not verify(request.account or '', slot):
+        return None
+    return request.account.lower()
+
+
+class Characters319(chars.CharacterStore):
+    """Only a role created with a temporary name can use the guide rename once."""
+
+    def __init__(self, database, *, acceptance=False):
+        self.acceptance = acceptance
+        super().__init__(database)
+
+    def _initialize_schema(self):
+        super()._initialize_schema()
+        with self._connect() as db, self._write_transaction(db):
+            db.execute('CREATE TABLE IF NOT EXISTS guide_names_319 ('
+                       'char_id INTEGER PRIMARY KEY REFERENCES characters ON DELETE CASCADE)')
+
+    def create_initial(self, account, sex, name):
+        with self._connect() as db, self._write_transaction(db):
+            owner = chars._account_id_for(db, account)
+            if chars._character_for_account_id(db, owner) is not None:
+                raise chars.CharacterNameTakenError('character already exists')
+            if name is None:
+                role = self._insert_default_character(db, owner, sex)
+                db.execute('INSERT INTO guide_names_319 VALUES (?)', (role.char_id,))
+            else:
+                if chars._character_id_for_name(db, name) is not None:
+                    raise chars.CharacterNameTakenError('name taken')
+                role = chars._insert_character_row(db, owner, sex, name)
+            if self.acceptance:
+                db.execute('INSERT INTO character_levels VALUES (?, 2, ?)', (role.char_id, chars._utc_now()))
+            return role
+
+    def finish_guide_name(self, account, name):
+        with self._connect() as db, self._write_transaction(db):
+            owner = chars._account_id_for(db, account)
+            role = chars._character_for_account_id(db, owner)
+            if not role or chars._character_id_for_name(db, name, role.char_id) is not None:
+                return False
+            changed = db.execute('DELETE FROM guide_names_319 WHERE char_id=?', (role.char_id,))
+            if not changed.rowcount:
+                return role.char_name == name  # idempotent re-send
+            db.execute('UPDATE characters SET char_name=? WHERE char_id=?', (name, role.char_id))
+            return True
+
+
+class Launcher319(gw.LauncherSession):
+    # 3.19 MyHeroes!00408DCB truncates a 32-character digest to 31 + NUL.
+    # This session can only browse the same public zones as unauthenticated 01/09.
+    # SetAutoLoginInfo preserves 32 bytes, but EngineCore!Relogin truncates again.
+    # Never authenticate or issue tickets based on this preview packet.
+    browsing = False
+
+    def _zone_preview(self, payload):
+        if len(payload) != 90 or payload[6:10] != bytes(4):
+            return False
+        return (re.fullmatch(rb'[A-Za-z0-9_]{3,15}', payload[10:58].split(b'\0', 1)[0])
+                is not None and re.fullmatch(rb'[0-9a-f]{31}\0', payload[58:]) is not None)
+
+    def handle_packet(self, header, flags_byte, payload):
+        key = payload[:2]
+        self._log(logging.INFO, 'launcher_319', command=key.hex(), length=len(payload))
+        if key == b'\x01\x05':
+            self.browsing = False
+            self.selected_server = None
+            self.state = gw.ConnectionState.CONNECTED
+            self.account = None
+            if len(payload) == 90 and gw.parse_login_like_request(payload).magic != PLATFORM_VERSION:
+                return [gw.build_login_response(gw.LoginStatus.VERSION_MISMATCH)]
+            if self._zone_preview(payload):
+                self.browsing = True
+                self._log(logging.INFO, 'launcher_319_zone_preview')
+                return [gw.build_login_response(0), gw.build_server_state_response(self.config.servers)]
+            self.account = login_account(self.account_store, payload)
+            if self.account is None:
+                return [gw.build_login_response(gw.LoginStatus.INVALID_CREDENTIALS)]
+            self.state = gw.ConnectionState.AUTHENTICATED
+            return [gw.build_login_response(0), gw.build_server_state_response(self.config.servers)]
+        if key == b'\x01\x07' and len(payload) == 6:
+            if self.browsing:
+                request = gw.parse_select_server_request(payload)
+                zone = self.config.server_by_index(request.server_index)
+                if request.field_02_u16 != 0 or zone is None:
+                    return [gw.build_select_server_response(gw.SelectServerStatus.SERVER_OFFLINE_1)]
+                self.browsing = False
+                self.selected_server = zone
+                self.state = gw.ConnectionState.SERVER_SELECTED
+                return [gw.build_select_server_response(gw.SelectServerStatus.SUCCESS)]
+            return self._handle_select_server(payload)
+        if payload == b'\x01\x09':
+            return [gw.build_server_state_response(self.config.servers)]
+        if key == b'\x00\x01':
+            return [payload]
+        return []
+
+
+class Game319(gw.GameHandshakeSession):
+    """Reuse v3's account store, character store, tickets, TCP lifecycle and common codecs."""
+
+    def __init__(self, *args, rooms319, wallet319, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Reuse the owner-checked wallet codec without initializing v3 shop/loot systems.
+        self.wallet_store = wallet319
+        self.rooms319 = rooms319
+        self.list_changed = False
+        self.pending_name = None
+
+    def close(self):
+        self.rooms319.leave(self)
+        super().close()
+
+    def poll(self):
+        with self.rooms319.lock:
+            self.rooms319.tick(self)
+            frames, self.pending_frames = self.pending_frames, []
+            if self.list_changed:
+                self.list_changed = False
+                frames.append(self.rooms319.listing())
+            return frames
+
+    def handle_packet(self, header, flags_byte, payload):
+        machine = self.postauth_machine
+        self._log(logging.INFO, 'game_319', command=payload[:2].hex(), length=len(payload),
+                  phase=machine.phase.name)
+        try:
+            return self._dispatch(payload)
+        except (post.ProtocolError, UnicodeError, struct.error, ValueError):
+            self._log(logging.WARNING, 'invalid_319_message', command=payload[:2].hex())
+            return []
+        except sqlite3.Error as exc:
+            self._log(logging.ERROR, 'storage_319_error', error_type=type(exc).__name__)
+            return []
+
+    def _dispatch(self, payload):
+        machine = self.postauth_machine
+        zone = self.config.servers[0]
+        key = payload[:2]
+        if key == b'\x00\x01':
+            return [payload]
+        if machine.phase == PHASE.AWAITING_GATEWAY_LOGIN:
+            if key == b'\x01\x01':
+                if len(payload) == 90 and gw.parse_login_like_request(payload).magic != PLATFORM_VERSION:
+                    return [b'\x01\x02\x01']
+                account = login_account(self.account_store, payload, zone=zone.index)
+                if not account:
+                    self._log(logging.INFO, 'game_319_login_rejected',
+                              layout_ok=len(payload) == 90,
+                              zone_ok=payload[8:10] == struct.pack('<H', zone.index),
+                              digest_format_ok=bool(re.fullmatch(rb'[0-9a-fA-F]{32}|[0-9a-f]{31}\0', payload[58:])),
+                              native_slot=bool(re.fullmatch(rb'[0-9a-f]{31}\0', payload[58:])))
+                    return [b'\x01\x02\x04']
+                ticket = self.auth_tickets.issue(account, self.peer)
+                return [redirect(*self.config.game_redirect_target, ticket)]
+            if key == b'\x02\x01':
+                auth = gw.parse_gateway_auth_request(payload)
+                if auth.exact_layout and auth.magic != GATEWAY_VERSION:
+                    return [b'\x02\x02\x02']
+                if auth.exact_layout:
+                    self.authenticated_account = self.auth_tickets.consume(
+                        auth.account_or_token or '', self.peer)
+                if not self.authenticated_account:
+                    return [b'\x02\x02\x01']
+                machine.phase = PHASE.AWAITING_CHAR_LIST
+                return [post.GatewayLoginSuccessResponse(time.time_ns() // 1_000_000).encode()]
+            return []
+        if not self.authenticated_account or machine.phase == PHASE.DISCONNECTED:
+            return []
+        if payload == b'\x02\x09':
+            return [post.ServerTimeSyncCommand(time.time_ns() // 1_000_000).encode()]
+        if payload == b'\x02\x08':
+            self.rooms319.leave(self)
+            self.pending_name = None
+            self.selected_character_id = None
+            self.authenticated_account = None
+            machine.phase = PHASE.DISCONNECTED
+            return []
+        if payload == b'\x03\x0a' and machine.phase in (
+                PHASE.AWAITING_CHAR_LIST, PHASE.CHAR_CREATE, PHASE.CHAR_SELECT):
+            self._load_owned_character()
+            role = machine.character
+            if role is None:
+                machine.phase = PHASE.CHAR_CREATE
+                return [b'\x03\x01\x00']
+            machine.phase = PHASE.CHAR_SELECT
+            self.pending_name = None
+            return [struct.pack('<BBBI32sB', 3, 1, 1, role.char_id,
+                                role.char_name.encode('utf8'), role.sex)]
+        if key == b'\x07\x22' and machine.phase in (
+                PHASE.CHAR_CREATE, PHASE.AWAITING_CHAR_LIST, PHASE.CHAR_SELECT,
+                PHASE.SQUARE, PHASE.HALL):
+            self.pending_name = None
+            if len(payload) != 39 or payload[2:7] != b'\x01' + bytes(4):
+                return []
+            try:
+                raw = payload[7:].split(b'\0', 1)[0]
+                name = chars._validated_character_name(raw.decode('utf8'))
+                self.rooms319.catalog.validate_name(name)
+                # Lua_CreateRole limits both the UTF-8 payload and local display length.
+                if len(raw) > 24 or not 4 <= len(name.encode('gbk')) <= 18:
+                    raise ValueError('name length')
+            except ValueError:
+                return [post.SetRoleNameResponse(1, 3).encode()]
+            if machine.phase == PHASE.CHAR_CREATE:
+                accepted = self.character_store._name_owner(name) is None
+                if accepted:
+                    self.pending_name = name
+            else:
+                accepted = self.character_store.finish_guide_name(self.authenticated_account, name)
+                if accepted:
+                    self._load_owned_character()
+            result = post.SetRoleNameResponse(1, 1 if accepted else 2).encode()
+            # GameProcedure 100615ec reads 32 bytes at +2. 07/23 only reports status.
+            if accepted and machine.phase in (PHASE.SQUARE, PHASE.HALL):
+                return [result, b'\x07\x33' + post.encode_fixed_cstring(name, 32, encoding='utf8')]
+            return [result]
+        if machine.phase == PHASE.CHAR_CREATE and key == b'\x03\x02':
+            create = post.CreateCharRequest.decode(payload)
+            try:
+                self.character_store.create_initial(
+                    self.authenticated_account, create.sex, self.pending_name)
+            except chars.CharacterNameTakenError:
+                return [post.CreateCharResponse(post.CreateCharStatus.NAME_ERR_22).encode()]
+            finally:
+                self.pending_name = None
+            machine.phase = PHASE.AWAITING_CHAR_LIST
+            return [post.CreateCharResponse(post.CreateCharStatus.OK).encode()]
+        if key == b'\x03\x06' and machine.phase == PHASE.CHAR_SELECT:
+            select = post.SelectCharRequest.decode(payload)
+            self._load_owned_character()
+            role = machine.character
+            if role is None or role.char_id != select.char_id:
+                return []
+            self.selected_character_id = role.char_id
+            need = self.rooms319.catalog.levels.get(role.level, {}).get("expNeeded", 0)
+            total = sum(row['expNeeded'] for level, row in self.rooms319.catalog.levels.items()
+                        if 1 <= level < role.level)
+            return [main_character(role, zone, level=role.level, required=need, total_exp=total),
+                    struct.pack('<BB9I', 7, 3, *([0]*9)), self._wallet_snapshot(), *self._square()]
+        if self.selected_character_id is None:
+            return []
+        if payload == b'\x04\x1a' and machine.phase in (PHASE.SQUARE, PHASE.PREPARE_ROOM, PHASE.BATTLE):
+            frames = self.rooms319.acknowledge_scene(self)
+            self._log(logging.INFO, 'scene_319_ack', phase=machine.phase.name,
+                      maya_trial_frames=len(frames))
+            return frames
+        if payload == b'\x02\x06' and machine.phase in (PHASE.SQUARE, PHASE.PREPARE_ROOM, PHASE.HALL, PHASE.BATTLE_LOADING, PHASE.BATTLE):
+            return self.rooms319.hall(self)
+        if payload == b'\x02\x04' and machine.phase in (PHASE.HALL, PHASE.PREPARE_ROOM, PHASE.BATTLE_LOADING, PHASE.BATTLE):
+            self.rooms319.leave(self)
+            return self._square()
+        if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x1b', b'\x0e\x20',
+                                   b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
+            return self.rooms319.handle(self, payload)
+        self._log(logging.INFO, 'unmapped_319', command=key.hex(), length=len(payload))
+        return []
+
+    def _square(self):
+        self.postauth_machine.phase = PHASE.SQUARE
+        self.postauth_machine.scene_sync_acked = False
+        # Retain the previous square origin provisionally. No official spawn table recovered.
+        actor = post.ScenePlayerPosCommand(
+            char_id=self.selected_character_id, f32_at_12=18.0, f32_at_1a=3.0,
+            u32_at_1f=100, u32_at_23=100)
+        return [post.EnterSquareCommand(1).encode(), actor.encode(),
+                post.SceneSyncFinishCommand(1).encode()]
+
+
+class Gateway319(gw.MyHeroGateway):
+    def __init__(self, database: Path, login_port=LOGIN_PORT, game_port=GAME_PORT, logger=None,
+                 *, acceptance=False):
+        super().__init__(local_config(database, login_port, game_port), logger)
+        self.account_store = Accounts319(database)
+        self.character_store = Characters319(database, acceptance=acceptance)
+        self.level_store = LevelStore(database)
+        self.wallet319 = WalletStore(database)
+        self.rooms319 = Rooms319(maya_trial=acceptance)
+
+    async def start(self):
+        try:
+            await super().start()
+        except BaseException:
+            await self.stop()
+            raise
+        # Tests can request port 0 to avoid collisions.
+        if not self.config.game_port:
+            port = self.bound_game_port
+            zone = dataclasses.replace(self.config.servers[0], port=port)
+            self.config = dataclasses.replace(self.config, game_redirect_target=(HOST, port),
+                                              servers=(zone,))
+
+    async def _handle_login_client(self, reader, writer):
+        session = Launcher319(self._alloc_conn_id(), writer.get_extra_info('peername'),
+                              self.config, self.logger, self.account_store)
+        self.last_login_session = session
+        await self._run_session_loop('login', session, reader, writer)
+
+    async def _handle_game_client(self, reader, writer):
+        session = Game319(self._alloc_conn_id(), writer.get_extra_info('peername'),
+                          self.config, self.logger, account_store=self.account_store,
+                          auth_tickets=self.auth_tickets, character_store=self.character_store,
+                          level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
+                          sessions_registry=self._sessions)
+        self.last_game_session = session
+        await self._run_session_loop('game', session, reader, writer)

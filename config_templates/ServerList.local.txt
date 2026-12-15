@@ -1,0 +1,13 @@
+[ServerList]
+count=1
+name1=MyHero LAN
+index1=1
+ip1=127.0.0.1
+port1=7003
+
+[recommendserver]
+name=MyHero LAN
+
+[loginserver]
+ip=127.0.0.1
+port=7002

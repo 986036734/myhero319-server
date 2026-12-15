@@ -1,0 +1,8 @@
+// Extracted verbatim from 3.19 EngineCore.dll @ 0x108fcec0 (89 bytes)
+syntax = "proto2";
+package command.qq;
+
+message BuyGoodsData {
+  optional string token = 1;
+  optional string urlParams = 2;
+}

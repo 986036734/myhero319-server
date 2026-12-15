@@ -1,0 +1,64 @@
+// Extracted verbatim from 3.19 EngineCore.dll @ 0x108f9708 (1174 bytes)
+syntax = "proto2";
+package command.activity;
+
+message RewardItem {
+  required uint32 itemBaseID = 1;
+  required uint32 itemNum = 2;
+  optional uint32 overdueTimeInSec = 3;
+  optional bool needBind = 4;
+}
+
+message ActivityReward {
+  optional string desc = 1;
+  repeated .command.activity.RewardItem itemList = 2;
+  optional uint32 moneyType = 3;
+  optional uint32 moneyValue = 4;
+  optional uint32 addStar = 5;
+  optional uint32 addExp = 6;
+}
+
+message ActivityListBaseData {
+  required uint32 id = 1;
+  required string icon = 2;
+  required uint32 timeType = 3;
+  required uint32 showPriority = 4;
+  required string tipsInfo = 5;
+  required uint32 activityType = 6;
+}
+
+message ActivityListData {
+  required string baseData = 1;
+  required bool isOpen = 2;
+}
+
+message AllActivtyData {
+  repeated .command.activity.ActivityListData activityList = 1;
+}
+
+message ChargeSumRewardData {
+  required uint32 chargeSum = 1;
+  required .command.activity.ActivityReward rewardData = 2;
+}
+
+message ChargeOneTimeRewardData {
+  required uint32 chargeOneTime = 1;
+  required .command.activity.ActivityReward rewardData = 2;
+}
+
+message ActivityBaseData {
+  required uint32 id = 1;
+  required string name = 2;
+  required string timeDesc = 3;
+  required string content = 4;
+  required .command.activity.ActivityReward blueVipReward = 5;
+  required .command.activity.ActivityReward commonReward = 6;
+  repeated .command.activity.ChargeSumRewardData chargeSumReward = 7;
+  repeated .command.activity.ChargeOneTimeRewardData chargeOneTimeReward = 8;
+  required uint32 needLevel = 9;
+  optional uint32 maxEffectTimes = 10;
+}
+
+message ActivityDetailData {
+  required string baseData = 1;
+}
