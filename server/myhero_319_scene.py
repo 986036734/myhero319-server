@@ -20,6 +20,10 @@ class Round319:
     loaded: set = field(default_factory=set)
     started_ms: int = 0
     yaw_bytes: dict = field(default_factory=dict)
+    combat: object = None
+    world: object = None
+    offline_protected: dict = field(default_factory=dict)
+    last_tick_mono: float = 0.0
 
 
 def read_starts():

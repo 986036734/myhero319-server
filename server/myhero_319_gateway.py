@@ -257,7 +257,7 @@ class Game319(gw.GameHandshakeSession):
 
     def close(self):
         old_cid = self.selected_character_id
-        self.rooms319.leave(self)
+        self.rooms319.leave(self, allow_battle_protect=self.push_p2_on_login)
         if self.p3 is not None:
             self.p3.on_disconnect(old_cid)
         super().close()
@@ -416,11 +416,14 @@ class Game319(gw.GameHandshakeSession):
             need = self.rooms319.catalog.levels.get(role.level, {}).get("expNeeded", 0)
             total = sum(row['expNeeded'] for level, row in self.rooms319.catalog.levels.items()
                         if 1 <= level < role.level)
-            sq = self._square()
-            if self.p3 is not None:
-                self.p3.notify_presence(role.char_id, True)
             head = [main_character(role, zone, level=role.level, required=need, total_exp=total),
                     struct.pack('<BB9I', 7, 3, *([0]*9)), self._wallet_snapshot()]
+            if self.p3 is not None:
+                self.p3.notify_presence(role.char_id, True)
+            reconn = self.rooms319.try_reconnect_battle(self)
+            if reconn is not None:
+                return [*head, *reconn]
+            sq = self._square()
             if self.push_p2_on_login and self.p2 is not None:
                 return [*head, *sq[:-1], *self.p2.login_bootstrap_frames(role.char_id), sq[-1]]
             return [*head, *sq]
@@ -439,6 +442,9 @@ class Game319(gw.GameHandshakeSession):
         if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x11', b'\x0e\x1b', b'\x0e\x20',
                                    b'\x0e\x26', b'\x0e\x27', b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
             return self.rooms319.handle(self, payload)
+        if key in (b'\x08\x01', b'\x08\x05', b'\x08\x16', b'\x08\x18', b'\x08\x1c',
+                   b'\x08\x24', b'\x08\x26', b'\x08\x27', b'\x08\x29', b'\x08\x2a', b'\x0e\x77'):
+            return self.rooms319.handle_combat(self, payload)
         if self.p2 is not None and self.p2.handles(key):
             return self.p2.handle(self, payload)
         if self.p3 is not None and self.p3.handles(key):
@@ -503,7 +509,7 @@ class Gateway319(gw.MyHeroGateway):
         self.wallet319 = WalletStore(database)
         self.protocol319 = default_protocol319()
         self.p2 = P2Service319(database, self.wallet319, online_lookup=self._session_by_char_id)
-        self.rooms319 = Rooms319(maya_trial=acceptance)
+        self.rooms319 = Rooms319(maya_trial=acceptance, p2_service=self.p2)
         self.p3 = P3Service319(
             database, self.rooms319,
             sessions_provider=lambda: list(self._sessions.values()),

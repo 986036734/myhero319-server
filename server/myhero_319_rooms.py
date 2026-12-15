@@ -14,6 +14,7 @@ from server import myhero_postauth_codec as post
 from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
 from server.myhero_319_maya import preview_frames
+from server.myhero_319_p4_combat import BattleCombat319, OFFLINE_PROTECT_SECONDS
 from server.myhero_battle_codec import BattleDirectLoadCommand, BattleMapLoadedAck
 from server.myhero_rooms import RoomParticipant, RoomRegistry, RoomStateError, RoomFullError
 from server.myhero_room_list_codec import RoomListEntry, RoomListResponse
@@ -85,8 +86,10 @@ def player_data(player, settings):
 
 class Rooms319:
     """Serialise membership, connection ownership and outgoing notifications together."""
-    def __init__(self, *, maya_trial=False):
+    def __init__(self, *, maya_trial=False, p2_service=None, offline_protect_sec: float = OFFLINE_PROTECT_SECONDS):
         self.maya_trial = maya_trial
+        self.p2 = p2_service
+        self.offline_protect_sec = offline_protect_sec
         self.lock = threading.RLock()
         self.catalog = Catalog319()
         self.registry = RoomRegistry()
@@ -122,7 +125,7 @@ class Rooms319:
             session.list_changed = False
             return [b'\x02\x07\x01', self.listing(), b'\x02\x0d\x00']
 
-    def leave(self, session):
+    def leave(self, session, *, allow_battle_protect: bool = False):
         with self.lock:
             self.lobby.discard(session)
             session.list_changed = False
@@ -130,6 +133,24 @@ class Rooms319:
             cid = session.selected_character_id
             if self.members.get(cid) is not session:
                 return
+            room = self.registry.room_for_character(cid)
+            settings = self.settings.get(room.room_id) if room else None
+            # Battle offline protection (EV-0041 / FLT-04): preserve seat & combat state for reconnect
+            if (allow_battle_protect and self.offline_protect_sec > 0 and room is not None
+                    and settings is not None and settings.current is not None
+                    and settings.current.started_ms
+                    and session.postauth_machine.phase == PHASE.BATTLE):
+                other_online = [
+                    p.char_id for p in room.players
+                    if p.char_id != cid and p.char_id in self.members
+                ]
+                if other_online:
+                    del self.members[cid]
+                    settings.current.offline_protected[cid] = time.monotonic() + self.offline_protect_sec
+                    notice = struct.pack('<BBI', 14, 0x39, cid)
+                    for oid in other_online:
+                        self.members[oid].pending_frames.append(notice)
+                    return
             del self.members[cid]
             departure = self.registry.leave_room(cid, migrate_host=True)
             rid = departure.before.room_id
@@ -140,16 +161,46 @@ class Rooms319:
                     settings.current.positions.pop(cid, None)
                     settings.current.yaw_bytes.pop(cid, None)
                     settings.current.loaded.discard(cid)
+                    settings.current.offline_protected.pop(cid, None)
                 packets = [struct.pack('<BBI', 14, 46, cid)]
                 if departure.new_host_char_id:
                     packets.append(struct.pack('<BBI', 14, 47, departure.new_host_char_id))
                 for peer in departure.after.players:
-                    self.members[peer.char_id].pending_frames.extend(packets)
+                    if peer.char_id in self.members:
+                        self.members[peer.char_id].pending_frames.extend(packets)
                 if settings.current and not settings.current.started_ms:
                     self._finish_loading(departure.after, settings)
             else:
                 del self.settings[rid]
             self.refresh()
+
+    def try_reconnect_battle(self, session) -> list[bytes] | None:
+        """Reconnect a battle-protected player via 02/14 -> 0e/3a -> 0e/33 (EV-0041 / FLT-04)."""
+        with self.lock:
+            cid = session.selected_character_id
+            if cid is None:
+                return None
+            room = self.registry.room_for_character(cid)
+            if room is None:
+                return None
+            settings = self.settings.get(room.room_id)
+            if settings is None or settings.current is None or not settings.current.started_ms:
+                return None
+            exp = settings.current.offline_protected.get(cid)
+            if exp is None or time.monotonic() > exp:
+                return None
+            settings.current.offline_protected.pop(cid, None)
+            self.members[cid] = session
+            self.lobby.discard(session)
+            session.postauth_machine.phase = PHASE.BATTLE_LOADING
+            session.postauth_machine.scene_sync_acked = False
+            online_notice = struct.pack('<BBI', 14, 0x3A, cid)
+            for p in room.players:
+                if p.char_id != cid and p.char_id in self.members:
+                    self.members[p.char_id].pending_frames.append(online_notice)
+            count = len(room.players)
+            load = BattleDirectLoadCommand(room.map_id, count, room.capacity, count, 0).encode()
+            return [struct.pack('<BB?', 2, 0x14, True), online_notice, load]
 
     def _enter(self, session, room, settings):
         cid = session.selected_character_id
@@ -194,7 +245,16 @@ class Rooms319:
                 return [b'\x0e\x1a']
         filename = self.catalog.maps[room.map_id]['strFileName']
         positions = scene319.start_positions(self.starts, filename, room, settings.camps)
-        settings.current = scene319.Round319(positions, time.monotonic()+90)
+        water_immune = set()
+        if self.p2 is not None:
+            for p in room.players:
+                suites = self.p2.active_suite_buffs(p.char_id)
+                if any(s.buff_ids for s in suites):
+                    water_immune.add(p.char_id)
+        combat = BattleCombat319(
+            room.map_id, filename, settings.camps, positions, water_immune_chars=water_immune,
+        )
+        settings.current = scene319.Round319(positions, time.monotonic()+90, combat=combat)
         count = len(room.players)
         # 10063574 and 100639ED log Reverse:0 and Reverse:1 within ONE handler.
         load = BattleDirectLoadCommand(room.map_id, count, room.capacity, count, 0).encode()
@@ -243,14 +303,125 @@ class Rooms319:
             peer.pending_frames.append(b'\x0e\x55')
         self.refresh()
 
+    def _finish_reconnect_loading(self, session, room, settings):
+        """Restore a single reconnecting player into an already-running battle with exact HP/positions."""
+        current = settings.current
+        cid = session.selected_character_id
+        now_ms = time.time_ns() // 1_000_000
+        mid, seconds, _, mode, bouts, lives, _ = MAP.unpack(settings.raw)
+        bout_seconds = self.catalog.maps[mid]['TimeOfOneBoutInSec']
+        scene = scene319.into_scene(mid, mode, now_ms)
+        clocks = scene319.clock_frames(mode, seconds, bouts, lives, bout_seconds, now_ms // 1000)
+        actors = {pid: scene319.actor(pid, pos) for pid, pos in current.positions.items()}
+        session.postauth_machine.phase = PHASE.BATTLE
+        session.postauth_machine.scene_sync_acked = False
+        frames = [scene]
+        if cid in actors:
+            frames.append(actors[cid])
+        frames.extend(pkt for pid, pkt in actors.items() if pid != cid)
+        if current.combat is not None:
+            for c in current.combat.combatants.values():
+                frames.append(current.combat.encode_hp(c))
+        frames.extend(clocks)
+        frames.append(post.SceneSyncFinishCommand(1).encode())
+        session.pending_frames.extend(frames)
+
     def tick(self, session):
         cid = session.selected_character_id
         if self.members.get(cid) is not session:
             return
         room = self.registry.room_for_character(cid)
         settings = self.settings[room.room_id]
-        if settings.current and time.monotonic() >= settings.current.deadline:
-            self._return(room,settings)
+        now = time.monotonic()
+        if settings.current:
+            if now >= settings.current.deadline:
+                self._return(room, settings)
+                return
+            if settings.current.started_ms and now - settings.current.last_tick_mono >= 0.25:
+                settings.current.last_tick_mono = now
+                if settings.current.combat is not None:
+                    bc, priv = settings.current.combat.tick(now)
+                    self._broadcast_battle(room, bc, priv)
+                # Expire overdue offline-protected seats
+                for ocid, exp in list(settings.current.offline_protected.items()):
+                    if now >= exp:
+                        settings.current.offline_protected.pop(ocid, None)
+                        dep = self.registry.leave_room(ocid, migrate_host=True)
+                        if dep.after:
+                            settings.camps.pop(ocid, None)
+                            settings.levels.pop(ocid, None)
+                            settings.current.positions.pop(ocid, None)
+                            pkts = [struct.pack('<BBI', 14, 46, ocid)]
+                            if dep.new_host_char_id:
+                                pkts.append(struct.pack('<BBI', 14, 47, dep.new_host_char_id))
+                            for p in dep.after.players:
+                                if p.char_id in self.members:
+                                    self.members[p.char_id].pending_frames.extend(pkts)
+                            self.refresh()
+
+    def _broadcast_battle(self, room, broadcast: list[bytes], private: dict[int, list[bytes]], *, exclude: int | None = None) -> list[bytes]:
+        sender_out: list[bytes] = []
+        if not broadcast and not private:
+            return sender_out
+        for p in room.players:
+            peer = self.members.get(p.char_id)
+            if peer is None or peer.postauth_machine.phase != PHASE.BATTLE:
+                continue
+            pkts = [*broadcast, *private.get(p.char_id, ())]
+            if p.char_id == exclude:
+                sender_out.extend(pkts)
+            else:
+                peer.pending_frames.extend(pkts)
+        return sender_out
+
+    def handle_combat(self, session, payload: bytes) -> list[bytes]:
+        """Dispatch 3.19 P4 battle combat opcodes (08/*, 0e/77)."""
+        with self.lock:
+            cid = session.selected_character_id
+            if self.members.get(cid) is not session or session.postauth_machine.phase != PHASE.BATTLE:
+                return []
+            room = self.registry.room_for_character(cid)
+            settings = self.settings.get(room.room_id) if room else None
+            if settings is None or settings.current is None or settings.current.combat is None:
+                return []
+            combat = settings.current.combat
+            key = payload[:2]
+            if key == b'\x08\x01':
+                yaw = settings.current.yaw_bytes.get(cid, 0)
+                bc, priv = combat.handle_skill_cast(cid, payload, settings.current.positions, yaw_byte=yaw)
+                return self._broadcast_battle(room, bc, priv, exclude=cid)
+            if key == b'\x08\x05':
+                frames, pos = combat.handle_relive(cid)
+                if pos is not None:
+                    settings.current.positions[cid] = pos
+                    frames.append(scene319.actor(cid, pos))
+                return self._broadcast_battle(room, frames, {}, exclude=cid)
+            if key == b'\x08\x16' and len(payload) == 4:
+                skill_id, = struct.unpack_from('<H', payload, 2)
+                bc = [struct.pack('<BBIBHB', 8, 0x17, cid, 1, skill_id, 1)]
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x08\x18':
+                bc, priv = combat.handle_fly_effect(cid, payload, settings.current.positions)
+                return self._broadcast_battle(room, bc, priv, exclude=cid)
+            if key == b'\x08\x1c':
+                bc, priv_self = combat.handle_change_profession_level(cid)
+                return self._broadcast_battle(room, bc, {cid: priv_self}, exclude=cid)
+            if key in (b'\x08\x24', b'\x0e\x77'):
+                bc, priv = combat.handle_suicide(cid)
+                return self._broadcast_battle(room, bc, priv, exclude=cid)
+            if key == b'\x08\x26':
+                bc = combat.handle_tree_form(cid, True)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x08\x27':
+                bc = combat.handle_tree_form(cid, False)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x08\x29':
+                bc = combat.handle_shield(cid, True)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x08\x2a':
+                bc = combat.handle_shield(cid, False)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            return []
 
     def acknowledge_scene(self, session):
         """Emit once per player after scene sync, matching the 2024 load sequence."""
@@ -284,10 +455,15 @@ class Rooms319:
                 if payload[:2] in (b'\x04\x03', b'\x04\x2c'):
                     settings.current.yaw_bytes[cid] = payload[-10]
         for player in room.players:
-            peer = self.members[player.char_id]
-            if (peer is not session and peer.postauth_machine.phase == machine.phase
+            peer = self.members.get(player.char_id)
+            if (peer is not None and peer is not session and peer.postauth_machine.phase == machine.phase
                     and peer.postauth_machine.scene_sync_acked):
                 peer.pending_frames.append(frame)
+        if machine.phase == PHASE.BATTLE and not turn and settings.current and settings.current.combat is not None:
+            water_frames = settings.current.combat.check_water_hazard(cid, start[0], start[1], start[2])
+            if water_frames:
+                self._broadcast_battle(room, water_frames, {}, exclude=cid)
+                return [frame, *water_frames]
         return [] if turn else [frame]
 
     def _set_map(self, session, room, settings, payload):
@@ -377,7 +553,10 @@ class Rooms319:
                     elif payload[:2] == b'\x0e\x37' and len(payload) == 4:
                         if BattleMapLoadedAck.decode(payload).map_id == room.map_id:
                             settings.current.loaded.add(cid)
-                            self._finish_loading(room,settings)
+                            if settings.current.started_ms:
+                                self._finish_reconnect_loading(session, room, settings)
+                            else:
+                                self._finish_loading(room, settings)
                     return []
                 if payload[:2] == b'\x0e\x11':
                     return self._set_map(session, room, settings, payload)
