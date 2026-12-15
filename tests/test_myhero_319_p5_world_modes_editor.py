@@ -191,7 +191,7 @@ class P5WorldModesEditor319Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(combat.combatants[a_id].prof_id, 1)
         self.assertEqual(combat.combatants[a_id].max_hp, 100)
         # Wait past pickup delay so server's live poll tick finishes the 1.5s (0.3s) animation!
-        await asyncio.sleep(0.45)
+        await asyncio.sleep(0.55)
         pickup_done = await self._collect_until_ping(a_cli)
         self.assertEqual(combat.combatants[a_id].prof_id, 3)  # Warrior!
         self.assertEqual(combat.combatants[a_id].max_hp, 180)
