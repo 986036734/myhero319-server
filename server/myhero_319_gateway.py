@@ -445,6 +445,10 @@ class Game319(gw.GameHandshakeSession):
         if key in (b'\x08\x01', b'\x08\x05', b'\x08\x16', b'\x08\x18', b'\x08\x1c',
                    b'\x08\x24', b'\x08\x26', b'\x08\x27', b'\x08\x29', b'\x08\x2a', b'\x0e\x77'):
             return self.rooms319.handle_combat(self, payload)
+        if key in (b'\x04\x10', b'\x04\x11', b'\x04\x13', b'\x04\x1d', b'\x04\x2b',
+                   b'\x04\x3d', b'\x04\x3e', b'\x04\x41', b'\x04\x72', b'\x04\x74',
+                   b'\x0e\x13', b'\x0e\x15', b'\x0e\x1c', b'\x0e\x47', b'\x0e\x4f'):
+            return self.rooms319.handle_world(self, payload)
         if self.p2 is not None and self.p2.handles(key):
             return self.p2.handle(self, payload)
         if self.p3 is not None and self.p3.handles(key):
@@ -509,7 +513,13 @@ class Gateway319(gw.MyHeroGateway):
         self.wallet319 = WalletStore(database)
         self.protocol319 = default_protocol319()
         self.p2 = P2Service319(database, self.wallet319, online_lookup=self._session_by_char_id)
-        self.rooms319 = Rooms319(maya_trial=acceptance, p2_service=self.p2)
+        self.rooms319 = Rooms319(
+            maya_trial=acceptance,
+            p2_service=self.p2,
+            full_p5_world=push_p2_on_login,
+            level_store=self.level_store,
+            wallet_store=self.wallet319,
+        )
         self.p3 = P3Service319(
             database, self.rooms319,
             sessions_provider=lambda: list(self._sessions.values()),

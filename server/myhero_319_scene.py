@@ -32,7 +32,11 @@ def read_starts():
 
 def start_positions(starts, filename, room, camps):
     # Positions alternate between teams. Never derive camp from a reused slot.
-    pts = starts[Path(filename).stem]
+    stem = Path(filename).stem
+    pts = starts.get(stem)
+    if not pts:
+        # [重构版自定] Fallback spawn grid for extended maps (zombie/expedition/rest) not in scene_starts.json
+        pts = [(-12.0 + (i // 2) * 4.0 if i % 2 == 0 else 12.0 - (i // 2) * 4.0, 10.0, -6.0 + (i % 6) * 2.5) for i in range(24)]
     assigned = {}
     available = set(range(len(pts)))
     for player in room.players:

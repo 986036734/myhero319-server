@@ -13,8 +13,16 @@ import time
 from server import myhero_postauth_codec as post
 from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
+from server.myhero_319_map_editor import AdminMapEditor319, MapLayoutStore319
 from server.myhero_319_maya import preview_frames
-from server.myhero_319_p4_combat import BattleCombat319, OFFLINE_PROTECT_SECONDS
+from server.myhero_319_p4_combat import BattleCombat319, ENTITY_NPC, OFFLINE_PROTECT_SECONDS
+from server.myhero_319_p5_world import (
+    BattleWorld319,
+    RestRoomService319,
+    SettlementService319,
+    TOWER_CAPTURE_SECONDS,
+    WEAPON_PICKUP_ANIM_SECONDS,
+)
 from server.myhero_battle_codec import BattleDirectLoadCommand, BattleMapLoadedAck
 from server.myhero_rooms import RoomParticipant, RoomRegistry, RoomStateError, RoomFullError
 from server.myhero_room_list_codec import RoomListEntry, RoomListResponse
@@ -47,14 +55,30 @@ class Catalog319:
         if any(word in name.casefold() for word in self.blocked):
             raise ValueError('reserved name')
 
-    def validate_map(self, raw, level):
+    def validate_map(self, raw, level, *, allow_extended: bool = False):
         map_id, seconds, capacity, mode_id, bouts, lives, difficulty = MAP.unpack(raw)
         row = self.maps.get(map_id)
         mode = self.modes.get(mode_id)
-        if (not row or not mode or not mode['CreateRoomIndex'] or row['RandMap']
-                or row['ModeType'] != mode_id or map_id not in choices(mode['MapIDList'])
-                or level < max(row['unlockLevel'], mode['UnlockLevel'])):
+        if not row or not mode or row['ModeType'] != mode_id:
             raise ValueError('map unavailable')
+        if allow_extended:
+            # Unlock 3.19 extended modes: random maps (9000..9002), zombie (401..403), expedition (206, 2000..2003)
+            allowed_ext = (
+                mode_id in (1, 2, 6, 7, 8, 14, 15, 16)
+                and (
+                    map_id in choices(mode['MapIDList'])
+                    or map_id in (401, 402, 403, 206, 2000, 2001, 2002, 2003, 9000, 9001, 9002)
+                )
+            )
+            if not allowed_ext or level < max(row['unlockLevel'], mode['UnlockLevel']):
+                raise ValueError('map unavailable')
+            if row['RandMap']:
+                return dict(game_mode=mode_id, map_id=map_id, capacity=max(2, capacity or 6))
+        else:
+            if (not mode['CreateRoomIndex'] or row['RandMap']
+                    or map_id not in choices(mode['MapIDList'])
+                    or level < max(row['unlockLevel'], mode['UnlockLevel'])):
+                raise ValueError('map unavailable')
         if (capacity not in choices(row['userNumMaxLimitList'])
                 or seconds not in (choices(row['timeLimitList']) or (0,))
                 or bouts not in (choices(row['BoutTimesList']) or (0,))
@@ -86,10 +110,34 @@ def player_data(player, settings):
 
 class Rooms319:
     """Serialise membership, connection ownership and outgoing notifications together."""
-    def __init__(self, *, maya_trial=False, p2_service=None, offline_protect_sec: float = OFFLINE_PROTECT_SECONDS):
+    def __init__(
+        self,
+        *,
+        maya_trial=False,
+        p2_service=None,
+        offline_protect_sec: float = OFFLINE_PROTECT_SECONDS,
+        full_p5_world: bool = False,
+        layout_store: MapLayoutStore319 | None = None,
+        level_store=None,
+        wallet_store=None,
+        admin_accounts=None,
+        pickup_delay_sec: float = WEAPON_PICKUP_ANIM_SECONDS,
+        tower_capture_sec: float = TOWER_CAPTURE_SECONDS,
+        on_match_settled=None,
+    ):
         self.maya_trial = maya_trial
         self.p2 = p2_service
         self.offline_protect_sec = offline_protect_sec
+        self.full_p5_world = full_p5_world
+        self.layout_store = layout_store or MapLayoutStore319()
+        self.level_store = level_store
+        self.wallet_store = wallet_store
+        self.pickup_delay_sec = pickup_delay_sec
+        self.tower_capture_sec = tower_capture_sec
+        self.on_match_settled = on_match_settled
+        self.settlement = SettlementService319()
+        self.rest_room = RestRoomService319()
+        self.map_editor = AdminMapEditor319(self.layout_store, admin_accounts=admin_accounts)
         self.lock = threading.RLock()
         self.catalog = Catalog319()
         self.registry = RoomRegistry()
@@ -128,6 +176,7 @@ class Rooms319:
     def leave(self, session, *, allow_battle_protect: bool = False):
         with self.lock:
             self.lobby.discard(session)
+            self.rest_room.leave(session.selected_character_id)
             session.list_changed = False
             session.pending_frames.clear()
             cid = session.selected_character_id
@@ -243,7 +292,10 @@ class Rooms319:
             if (machine.phase != PHASE.PREPARE_ROOM or not machine.scene_sync_acked
                     or (player.char_id != room.host_char_id and not player.ready)):
                 return [b'\x0e\x1a']
-        filename = self.catalog.maps[room.map_id]['strFileName']
+        # Resolve random map IDs (9000/9001/9002) to concrete maps on battle start
+        eff_map_id = {9000: 3, 9001: 101, 9002: 503}.get(room.map_id, room.map_id)
+        map_row = self.catalog.maps[eff_map_id]
+        filename = map_row['strFileName']
         positions = scene319.start_positions(self.starts, filename, room, settings.camps)
         water_immune = set()
         if self.p2 is not None:
@@ -252,9 +304,21 @@ class Rooms319:
                 if any(s.buff_ids for s in suites):
                     water_immune.add(p.char_id)
         combat = BattleCombat319(
-            room.map_id, filename, settings.camps, positions, water_immune_chars=water_immune,
+            eff_map_id, filename, settings.camps, positions, water_immune_chars=water_immune,
         )
-        settings.current = scene319.Round319(positions, time.monotonic()+90, combat=combat)
+        world = None
+        if self.full_p5_world:
+            world = BattleWorld319(
+                eff_map_id,
+                str(map_row.get('strName', '')),
+                filename,
+                room.game_mode,
+                combat,
+                layout_store=self.layout_store,
+                pickup_delay_sec=self.pickup_delay_sec,
+                tower_capture_sec=self.tower_capture_sec,
+            )
+        settings.current = scene319.Round319(positions, time.monotonic()+90, combat=combat, world=world)
         count = len(room.players)
         # 10063574 and 100639ED log Reverse:0 and Reverse:1 within ONE handler.
         load = BattleDirectLoadCommand(room.map_id, count, room.capacity, count, 0).encode()
@@ -335,13 +399,27 @@ class Rooms319:
         now = time.monotonic()
         if settings.current:
             if now >= settings.current.deadline:
-                self._return(room, settings)
+                if self.full_p5_world and settings.current.world is not None and not settings.current.world.finished and settings.current.started_ms:
+                    w = settings.current.world
+                    win_camp = 1 if w.camp_scores.get(1, 0) >= w.camp_scores.get(2, 0) else 2
+                    self._trigger_settlement(room, settings, win_camp, now)
+                else:
+                    self._return(room, settings)
                 return
             if settings.current.started_ms and now - settings.current.last_tick_mono >= 0.25:
+                dt = now - settings.current.last_tick_mono if settings.current.last_tick_mono > 0 else 0.25
                 settings.current.last_tick_mono = now
                 if settings.current.combat is not None:
                     bc, priv = settings.current.combat.tick(now)
                     self._broadcast_battle(room, bc, priv)
+                if settings.current.world is not None:
+                    w = settings.current.world
+                    if w.finished and w.return_prepare_at and now >= w.return_prepare_at:
+                        self._broadcast_battle(room, [struct.pack('<BBI', 14, 0x3E, int(time.time()))], {})
+                        self._return(room, settings)
+                        return
+                    w_bc, w_priv = w.tick(dt, settings.current.positions, now)
+                    self._broadcast_battle(room, w_bc, w_priv)
                 # Expire overdue offline-protected seats
                 for ocid, exp in list(settings.current.offline_protected.items()):
                     if now >= exp:
@@ -389,6 +467,18 @@ class Rooms319:
             if key == b'\x08\x01':
                 yaw = settings.current.yaw_bytes.get(cid, 0)
                 bc, priv = combat.handle_skill_cast(cid, payload, settings.current.positions, yaw_byte=yaw)
+                # Also process NPC hits (trees 20000 -> wood, multi-stage ores 20002..20005 -> ore)
+                if settings.current.world is not None and len(payload) >= 18:
+                    attacker = combat.combatants.get(cid)
+                    def_num = payload[17]
+                    off = 18
+                    for _ in range(def_num):
+                        if off + 6 > len(payload):
+                            break
+                        did, dtype, _ = struct.unpack_from('<IB?', payload, off)
+                        off += 6
+                        if dtype == ENTITY_NPC and attacker is not None:
+                            bc.extend(settings.current.world.handle_npc_hit(cid, did, attacker.attack))
                 return self._broadcast_battle(room, bc, priv, exclude=cid)
             if key == b'\x08\x05':
                 frames, pos = combat.handle_relive(cid)
@@ -431,14 +521,148 @@ class Rooms319:
                 return []
             machine.scene_sync_acked = True
             cid = session.selected_character_id
-            if (not self.maya_trial or machine.phase != PHASE.BATTLE
-                    or self.members.get(cid) is not session):
+            if machine.phase != PHASE.BATTLE or self.members.get(cid) is not session:
                 return []
             room = self.registry.room_for_character(cid)
-            current = self.settings[room.room_id].current
+            settings = self.settings[room.room_id]
+            current = settings.current
             if current is None or not current.started_ms or cid not in current.loaded:
                 return []
+            if self.full_p5_world and current.world is not None:
+                return current.world.initial_scene_frames(cid, settings.camps.get(cid, 1), int(time.time()))
+            if not self.maya_trial:
+                return []
             return preview_frames(room.map_id, room.game_mode)
+
+    def _trigger_settlement(self, room, settings, win_camp: int, now: float | None = None, *, exclude: int | None = None) -> list[bytes]:
+        t = time.monotonic() if now is None else now
+        world = settings.current.world if settings.current else None
+        if world is None:
+            return []
+        bc, priv = self.settlement.settle_match(
+            world, win_camp, self.members, self.level_store, self.wallet_store, self.p2,
+        )
+        world.return_prepare_at = t + 12.0
+        if self.on_match_settled is not None:
+            try:
+                self.on_match_settled(room, world, win_camp)
+            except Exception:
+                pass
+        return self._broadcast_battle(room, bc, priv, exclude=exclude)
+
+    def complete_settlement_return(self, room_id: int) -> None:
+        """Immediately finalize box window (0e/3e) and return room cleanly to PREPARE_ROOM."""
+        with self.lock:
+            room = next((r for r in self.registry.list_rooms() if r.room_id == room_id), None)
+            settings = self.settings.get(room_id)
+            if room is None or settings is None or settings.current is None:
+                return
+            self._broadcast_battle(room, [struct.pack('<BBI', 14, 0x3E, int(time.time()))], {})
+            self._return(room, settings)
+
+    def handle_world(self, session, payload: bytes) -> list[bytes]:
+        """Dispatch 3.19 P5 world interaction opcodes (carry/putdown/throw/tower/portal/box/cake/room options)."""
+        with self.lock:
+            cid = session.selected_character_id
+            key = payload[:2]
+            # Cake Rest Room (0e/47 enter, 04/72 construct cake, 04/74 end)
+            if key == b'\x0e\x47':
+                self.leave(session)
+                role = session.postauth_machine.character
+                session.postauth_machine.phase = PHASE.SQUARE
+                session.postauth_machine.scene_sync_acked = False
+                return self.rest_room.enter(session, role.level if role else 1)
+            if key == b'\x04\x72' and len(payload) == 6:
+                return self.rest_room.construct_cake(cid)
+            if key == b'\x04\x74':
+                return []
+
+            if self.members.get(cid) is not session:
+                return []
+            room = self.registry.room_for_character(cid)
+            settings = self.settings.get(room.room_id) if room else None
+            if settings is None:
+                return []
+
+            # Prepare-room option tuning (0e/13 maxPlayers, 0e/15 campLife, 0e/1c timeLimit, 0e/4f boutTimes)
+            if settings.current is None and cid == room.host_char_id and session.postauth_machine.phase == PHASE.PREPARE_ROOM:
+                mid, secs, cap, mode, bouts, lives, diff = MAP.unpack(settings.raw)
+                changed = False
+                if key == b'\x0e\x13' and len(payload) == 3:
+                    cap = max(2, min(24, payload[2]))
+                    changed = True
+                elif key == b'\x0e\x15' and len(payload) == 4:
+                    lives, = struct.unpack_from('<H', payload, 2)
+                    changed = True
+                elif key == b'\x0e\x1c' and len(payload) == 6:
+                    secs, = struct.unpack_from('<I', payload, 2)
+                    changed = True
+                elif key == b'\x0e\x4f' and len(payload) == 3:
+                    bouts = max(1, payload[2])
+                    changed = True
+                if changed:
+                    settings.raw = MAP.pack(mid, secs, cap, mode, bouts, lives, diff)
+                    notice = b'\x0e\x12' + settings.raw
+                    for peer in room.players:
+                        if peer.char_id != cid:
+                            self.members[peer.char_id].pending_frames.append(notice)
+                    self.refresh()
+                    return [notice]
+                return []
+
+            if session.postauth_machine.phase != PHASE.BATTLE or settings.current is None or settings.current.world is None:
+                return []
+            world = settings.current.world
+            if key == b'\x04\x10' and len(payload) == 7:
+                tid, ttype = struct.unpack_from('<IB', payload, 2)
+                bc, priv_self = world.handle_carry_request(cid, tid, ttype)
+                return self._broadcast_battle(room, bc, {cid: priv_self} if priv_self else {}, exclude=cid)
+            if key == b'\x04\x11' and len(payload) == 22:
+                bc = world.handle_throw_start(cid, payload)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x04\x13' and len(payload) == 20:
+                bc, won = world.handle_throw_end(cid, payload)
+                out = self._broadcast_battle(room, bc, {}, exclude=cid)
+                if won:
+                    out.extend(self._trigger_settlement(room, settings, world.win_camp, exclude=cid))
+                return out
+            if key == b'\x04\x3d' and len(payload) == 10:
+                dx, dz = struct.unpack_from('<ff', payload, 2)
+                bc = [struct.pack('<BBIff', 4, 0x3F, cid, dx, dz)]
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x04\x3e' and len(payload) == 19:
+                _otype, _oid, dx, dz, dest_npc = struct.unpack_from('<BIffI', payload, 2)
+                bc, won = world.handle_putdown_end(cid, dx, dz, dest_npc)
+                out = self._broadcast_battle(room, bc, {}, exclude=cid)
+                if won:
+                    out.extend(self._trigger_settlement(room, settings, world.win_camp, exclude=cid))
+                return out
+            if key == b'\x04\x1d' and len(payload) == 6:
+                nid, = struct.unpack_from('<I', payload, 2)
+                bc = world.handle_into_tower(cid, nid, settings.current.positions)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key in (b'\x04\x2b', b'\x04\x41') and len(payload) == 6:
+                nid, = struct.unpack_from('<I', payload, 2)
+                if world.finished:
+                    bc = self.settlement.open_war_end_box(world, cid, self.p2)
+                    return self._broadcast_battle(room, bc, {}, exclude=cid)
+                bc = world.handle_into_tower(cid, nid, settings.current.positions)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            return []
+
+    def handle_editor_chat(self, session, text: str) -> str:
+        """Execute admin `/ed` live map editor command and broadcast live NPC updates to battle room."""
+        with self.lock:
+            cid = session.selected_character_id
+            account = getattr(session, 'authenticated_account', None)
+            room = self.registry.room_for_character(cid) if cid in self.members else None
+            settings = self.settings.get(room.room_id) if room else None
+            world = settings.current.world if (settings and settings.current) else None
+            pos = settings.current.positions.get(cid) if (settings and settings.current) else None
+            reply, bc = self.map_editor.handle_command(account, cid, text, world, pos)
+            if room is not None and bc:
+                self._broadcast_battle(room, bc, {})
+            return reply
 
     def _move(self, session, room, settings, payload):
         machine = session.postauth_machine
@@ -474,7 +698,7 @@ class Rooms319:
             return []
         raw = payload[2:]
         try:
-            options = self.catalog.validate_map(raw, settings.levels[cid])
+            options = self.catalog.validate_map(raw, settings.levels[cid], allow_extended=self.full_p5_world)
             updated = self.registry.configure(
                 cid,
                 map_id=options['map_id'],
@@ -586,7 +810,7 @@ class Rooms319:
                         raise ValueError('invalid header')
                     name = name.split(b'\0', 1)[0].decode('utf8')
                     self.catalog.validate_name(name)
-                    options = self.catalog.validate_map(raw, role.level)
+                    options = self.catalog.validate_map(raw, role.level, allow_extended=self.full_p5_world)
                     room = self.registry.create_room(player, name, **options)
                 except (ValueError, struct.error):
                     return [post.CreateRoomErrorResponse(1).encode()]
@@ -605,7 +829,7 @@ class Rooms319:
                 if settings.password and not secrets.compare_digest(settings.password, request.password):
                     return reject(4 if request.password else 3)
                 try:
-                    self.catalog.validate_map(settings.raw, role.level)
+                    self.catalog.validate_map(settings.raw, role.level, allow_extended=self.full_p5_world)
                     room = self.registry.join_room(rid, player)
                 except RoomFullError:
                     return reject(2)

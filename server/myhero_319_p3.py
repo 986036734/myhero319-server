@@ -498,7 +498,7 @@ class P3Service319:
             return True
         if fam == 0x0A and sub in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x14, 0x17, 0x19, 0x1B):
             return True
-        if fam == 0x0E and sub in (0x0E, 0x25, 0x47, 0x64):
+        if fam == 0x0E and sub in (0x0E, 0x25, 0x64):
             return True
         if fam == 0x02 and sub == 0x15:
             return True
@@ -535,6 +535,9 @@ class P3Service319:
         if sub == 0x03 and len(payload) >= 5:  # RequestBroadcastChatUserCommand
             channel, msg_len = struct.unpack_from("<BH", payload, 2)
             raw_text = payload[5:5 + msg_len].decode("utf-8", "replace")
+            if raw_text.strip().lower().startswith("/ed"):
+                reply = self.rooms319.handle_editor_chat(session, raw_text)
+                return [encode_system_message(reply)]
             filtered = self.filter_chat(raw_text).encode("utf-8")
             frame = (
                 struct.pack("<BBBI32sBBBH", 5, 5, channel, char_id,

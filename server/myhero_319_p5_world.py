@@ -1,0 +1,846 @@
+"""3.19 P5 Subsystem: Interactive World (Maya Gold City ID 3 vs TeamPK ID 503),
+Neutral Resource Harvesting, Cross-Team Weapon Pickup (1.5s anim delay),
+Watchtower 15s Capture (+1 score/sec + heal + teleport), Princess E-Carry & Rescue,
+Match Settlement & FightBox Draw, Cake Rest Room (ID 301), and Extended Modes.
+
+Evidence & policy boundaries:
+- Wire formats for 04/05, 04/06, 04/10, 04/11->04/12, 04/13, 04/18, 04/19, 04/1d,
+  04/1f, 04/20, 04/21, 04/22, 04/2e, 04/32, 04/34, 04/3d->04/3f, 04/3e, 04/40, 04/52,
+  04/55..57, 04/65, 04/6f, 04/76..7a, 04/a3, 07/0c, 0e/09, 0e/0b..0d, 0e/30, 0e/3b..3e,
+  0e/47->0e/48, 0e/56 are [原版已验证] directly from `myhero_319_protocol_spec.json`.
+- NpcBase IDs (`11000..11009` weapon buildings, `12000` tower, `13000` princess, `17014` portal,
+  `20000->20001` tree->stump, `20002->20003->20004->20005` ore stages), ItemBase scene IDs
+  (`7` wood, `8` ore, `10..19` profession weapons), `FightBox.tbl32`, and `CharacterLevel.tbl32`
+  (`expNeeded`, `warResultAwardParam`) are [原版已验证] from 3.19 tables.
+- Dynamic building/resource coordinates (when not yet hand-tuned via `/ed`), exact tower capture
+  tick rate (15s, +1/s), 1.5s weapon pickup animation delay, and match-award formulas are
+  explicitly marked [重构版自定].
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import random
+import struct
+import time
+from typing import Any
+
+from server import myhero_postauth_codec as post
+from server.myhero_319_catalog import TableCatalog319, default_catalog319
+from server.myhero_319_map_editor import MapLayoutStore319
+from server.myhero_319_p4_combat import BattleCombat319, ENTITY_NPC, ENTITY_USER
+from server.myhero_319_p2 import encode_money_snapshot
+
+# [原版已验证] ItemBase.tbl32 weapon itemID -> (professionID, professionLevel)
+WEAPON_ITEM_TO_PROF: dict[int, tuple[int, int]] = {
+    10: (2, 1),  # 斧头 -> 建筑专家
+    15: (2, 2),  # 小炸弹 -> 爆破专家
+    11: (3, 1),  # 长刀 -> 巨剑近卫
+    16: (3, 2),  # 长枪 -> 长枪近卫
+    12: (4, 1),  # 单手弩 -> 弓箭手
+    17: (4, 2),  # 火枪 -> 火枪手
+    13: (5, 1),  # 火法杖 -> 烈焰法师
+    18: (5, 2),  # 冰法杖 -> 寒霜法师
+    14: (6, 1),  # 治疗权杖 -> 光明祭司
+    19: (6, 2),  # 黑暗法仗 -> 黑暗祭司
+}
+
+ITEM_WOOD = 7
+ITEM_ORE = 8
+
+NPC_TREE = 20000
+NPC_STUMP = 20001
+ORE_STAGES = (20002, 20003, 20004, 20005)
+NPC_TOWER = 12000
+NPC_PRINCESS = 13000
+NPC_PORTAL = 17014
+
+CARRY_OBJ_NPC = 2
+CARRY_OBJ_ITEM = 3
+
+# [重构版自定] Gameplay tuning constants aligned to user requirements
+TOWER_CAPTURE_SECONDS = 15.0
+TOWER_HEAL_AMOUNT = 30
+WEAPON_PICKUP_ANIM_SECONDS = 1.5
+ORE_CARRY_SPEED_FACTOR = 0.72
+PRINCESS_CARRY_SPEED_FACTOR = 0.68
+RESOURCE_RESPAWN_SECONDS = 30.0
+WAR_BOX_WINDOW_SECONDS = 12
+
+
+@dataclass
+class WorldNpc319:
+    npc_id: int
+    kind: str
+    base_id: int
+    camp: int
+    x: float
+    y: float
+    z: float
+    cur_hp: int
+    max_hp: int
+    weapon_item_id: int = 0
+    pair_id: int = 0
+    # Watchtower capture state
+    capturing_camp: int = 0
+    occupy_progress: float = 0.0  # 0.0 .. TOWER_CAPTURE_SECONDS
+    last_score_sec: int = 0
+    # Resource stage / respawn
+    ore_stage: int = 0
+    respawn_at: float = 0.0
+    # Princess state: 0=in prison, 1=carried, 2=dropped, 3=rescued
+    princess_state: int = 0
+    carrier_id: int = 0
+    # Weapon building spawn tracking
+    spawned_item_id: int = 0
+    # Cake rest room degree
+    cake_degree: int = 0
+
+
+@dataclass
+class SceneItem319:
+    item_id: int
+    base_id: int
+    x: float
+    y: float
+    z: float
+    owner_type: int = 0
+    camp: int = 0
+    source_npc_id: int = 0
+    carried_by: int = 0
+
+
+@dataclass
+class PendingWeaponPickup:
+    char_id: int
+    item_id: int
+    weapon_item_id: int
+    prof_id: int
+    prof_level: int
+    complete_at: float
+
+
+class BattleWorld319:
+    """Authoritative interactive scene state for a single 3.19 match."""
+
+    def __init__(
+        self,
+        map_id: int,
+        map_name: str,
+        osm_file: str,
+        mode_type: int,
+        combat: BattleCombat319,
+        *,
+        layout_store: MapLayoutStore319 | None = None,
+        pickup_delay_sec: float = WEAPON_PICKUP_ANIM_SECONDS,
+        tower_capture_sec: float = TOWER_CAPTURE_SECONDS,
+    ):
+        self.map_id = map_id
+        self.map_name = map_name
+        self.osm_file = osm_file
+        self.mode_type = mode_type
+        self.combat = combat
+        self.pickup_delay_sec = pickup_delay_sec
+        self.tower_capture_sec = tower_capture_sec
+        self._next_npc_id = 9500
+        self._next_item_id = 30001
+        self.npcs: dict[int, WorldNpc319] = {}
+        self.items: dict[int, SceneItem319] = {}
+        self.camp_wood: dict[int, int] = {1: 0, 2: 0}
+        self.camp_mineral: dict[int, int] = {1: 0, 2: 0}
+        self.camp_scores: dict[int, int] = {1: 0, 2: 0}
+        self.camp_anchors: dict[str, list[float]] = {
+            "blue_throne": [-65.006, 16.053, -43.531],
+            "red_throne": [66.122, 19.452, -43.564],
+            "blue_prison": [-34.465, 7.949, -9.028],
+            "red_prison": [36.784, 7.949, -8.652],
+        }
+        # char_id -> (obj_type, obj_id, base_id, camp)
+        self.carrying: dict[int, tuple[int, int, int, int]] = {}
+        self.pending_pickups: dict[int, PendingWeaponPickup] = {}
+        # Match end / box draw state
+        self.finished: bool = False
+        self.win_camp: int = 0
+        self.box_openers: set[int] = set()
+        self.war_end_box_npcs: set[int] = set()
+        self.return_prepare_at: float = 0.0
+        # Zombie mode (Mode 6) state
+        self.zombie_chars: set[int] = set()
+        self.zombie_bout: int = 1
+        self.human_wins: int = 0
+        self.zombie_wins: int = 0
+
+        if layout_store is not None:
+            self._load_layout(layout_store)
+
+    def _load_layout(self, store: MapLayoutStore319) -> None:
+        data = store.load(self.map_id, self.osm_file)
+        if data is None:
+            return
+        if data.get("camp_anchors"):
+            self.camp_anchors = dict(data["camp_anchors"])
+        for ent in data.get("entities", []):
+            nid = int(ent["id"])
+            self._next_npc_id = max(self._next_npc_id, nid + 1)
+            npc = WorldNpc319(
+                npc_id=nid,
+                kind=str(ent["kind"]),
+                base_id=int(ent["base_id"]),
+                camp=int(ent.get("camp", 0)),
+                x=float(ent["x"]),
+                y=float(ent.get("y", 10.0)),
+                z=float(ent["z"]),
+                cur_hp=int(ent.get("hp", 500)),
+                max_hp=int(ent.get("hp", 500)),
+                weapon_item_id=int(ent.get("weapon_item_id", 0)),
+                pair_id=int(ent.get("pair_id", 0)),
+            )
+            self.npcs[nid] = npc
+            if npc.kind == "weapon_building" and npc.weapon_item_id:
+                self._spawn_building_weapon(npc)
+
+    def _spawn_building_weapon(self, bld: WorldNpc319) -> SceneItem319:
+        iid = self._next_item_id
+        self._next_item_id += 1
+        # Cross-team pickable: owner_type=0, camp=0 so any team can pick up enemy profession weapons!
+        item = SceneItem319(
+            item_id=iid,
+            base_id=bld.weapon_item_id,
+            x=bld.x + (2.0 if bld.camp == 1 else -2.0),
+            y=bld.y,
+            z=bld.z,
+            owner_type=0,
+            camp=0,
+            source_npc_id=bld.npc_id,
+        )
+        self.items[iid] = item
+        bld.spawned_item_id = iid
+        return item
+
+    # ---- Wire encoders ([原版已验证] 3.19 spec) ----
+
+    @staticmethod
+    def encode_add_npc(n: WorldNpc319, create_type: int = 0) -> bytes:
+        return struct.pack(
+            "<BBBIHBfffIII",
+            4, 5, create_type, n.npc_id, n.base_id & 0xFFFF, n.camp & 0xFF,
+            n.x, n.z, 0.0, 0, max(0, n.cur_hp), max(1, n.max_hp),
+        )
+
+    @staticmethod
+    def encode_remove_npc(npc_id: int, remove_type: int = 0) -> bytes:
+        return struct.pack("<BBIB", 4, 6, npc_id, remove_type)
+
+    @staticmethod
+    def encode_npc_pos(npc_id: int, x: float, z: float) -> bytes:
+        return struct.pack("<BBIff", 4, 0x22, npc_id, x, z)
+
+    @staticmethod
+    def encode_add_item(it: SceneItem319, add_type: int = 0) -> bytes:
+        return struct.pack(
+            "<BBBIHffBB",
+            4, 0x18, add_type, it.item_id, it.base_id & 0xFFFF,
+            it.x, it.z, it.owner_type & 0xFF, it.camp & 0xFF,
+        )
+
+    @staticmethod
+    def encode_remove_item(item_id: int, remove_type: int = 0) -> bytes:
+        return struct.pack("<BBIB", 4, 0x19, item_id, remove_type)
+
+    @staticmethod
+    def encode_set_carry(char_id: int, obj_id: int, obj_type: int, base_id: int, camp: int) -> bytes:
+        return struct.pack("<BBIIBH B".replace(" ", ""), 4, 0x1F, char_id, obj_id, obj_type, base_id & 0xFFFF, camp & 0xFF)
+
+    @staticmethod
+    def encode_clear_carry(char_id: int) -> bytes:
+        return struct.pack("<BBI", 4, 0x20, char_id)
+
+    @staticmethod
+    def encode_fail_carry(target_id: int, target_type: int) -> bytes:
+        return struct.pack("<BBIB", 4, 0x2E, target_id, target_type)
+
+    @staticmethod
+    def encode_tower_occupy(n: WorldNpc319, speed: float = 0.0) -> bytes:
+        pct = min(1.0, max(0.0, n.occupy_progress / max(0.1, 15.0)))
+        state = 1 if n.capturing_camp else 0
+        return struct.pack("<BBIBBff", 4, 0x32, n.npc_id, n.camp & 0xFF, state, pct, speed)
+
+    @staticmethod
+    def encode_prof_building(npc_id: int, need_wood: int = 0, need_mineral: int = 0) -> bytes:
+        return struct.pack("<BBIHH", 4, 0x34, npc_id, need_wood, need_mineral)
+
+    @staticmethod
+    def encode_profession(char_id: int, prof_id: int, prof_level: int) -> bytes:
+        return struct.pack("<BBIBB", 7, 0x0C, char_id, prof_id & 0xFF, prof_level & 0xFF)
+
+    @staticmethod
+    def encode_fresh_user_pos(char_id: int, x: float, z: float) -> bytes:
+        return struct.pack("<BBIff", 4, 0x21, char_id, x, z)
+
+    def encode_camp_data(self, camp: int) -> bytes:
+        bt = self.camp_anchors.get("blue_throne", [-65.0, 16.0, -43.5])
+        rt = self.camp_anchors.get("red_throne", [66.1, 19.4, -43.5])
+        bp = self.camp_anchors.get("blue_prison", [-34.4, 7.9, -9.0])
+        rp = self.camp_anchors.get("red_prison", [36.7, 7.9, -8.6])
+        throne = bt if camp == 1 else rt
+        prison = bp if camp == 1 else rp
+        return struct.pack(
+            "<BBBIIIIffff",
+            14, 0x0B, camp & 0xFF,
+            self.camp_wood.get(camp, 0),
+            self.camp_mineral.get(camp, 0),
+            self.camp_scores.get(1, 0),
+            self.camp_scores.get(2, 0),
+            float(throne[0]), float(throne[2]),
+            float(prison[0]), float(prison[2]),
+        )
+
+    def encode_princess_data(self) -> bytes:
+        red_p = next((n for n in self.npcs.values() if n.kind == "princess" and n.camp == 2), None)
+        blue_p = next((n for n in self.npcs.values() if n.kind == "princess" and n.camp == 1), None)
+        return struct.pack(
+            "<BBBfBfIII",
+            14, 0x56,
+            red_p.princess_state if red_p else 0,
+            red_p.x if red_p else 0.0,
+            blue_p.princess_state if blue_p else 0,
+            blue_p.x if blue_p else 0.0,
+            0, 0, 1200,
+        )
+
+    def initial_scene_frames(self, char_id: int, camp: int, now_sec: int) -> list[bytes]:
+        """Frames sent on 04/1a acknowledge_scene for full P5 interactive world."""
+        frames: list[bytes] = []
+        if self.mode_type == 1:
+            frames.append(self.encode_camp_data(camp or 1))
+            frames.append(self.encode_princess_data())
+        elif self.mode_type == 6:
+            # Zombie mode bout start + mother zombie countdown + counts
+            frames.append(struct.pack("<BBIIB", 4, 0x57, now_sec + 5, now_sec + 185, self.zombie_bout))
+            frames.append(struct.pack("<BBI", 4, 0x6F, now_sec + 15))
+            h_cnt = max(0, len(self.combat.combatants) - len(self.zombie_chars))
+            frames.append(struct.pack("<BBBB", 4, 0xA3, h_cnt, len(self.zombie_chars)))
+        for npc in self.npcs.values():
+            frames.append(self.encode_add_npc(npc))
+            if npc.kind == "weapon_building":
+                frames.append(self.encode_prof_building(npc.npc_id, 0, 0))
+            elif npc.kind == "tower":
+                frames.append(self.encode_tower_occupy(npc))
+        for it in self.items.values():
+            if not it.carried_by:
+                frames.append(self.encode_add_item(it))
+        return frames
+
+    # ---- Resource Harvesting (Trees & Multi-Stage Ore Piles) ----
+
+    def handle_npc_hit(self, attacker_id: int, npc_id: int, damage: int) -> list[bytes]:
+        """Apply melee/skill damage to neutral trees/ores or enemy buildings."""
+        npc = self.npcs.get(npc_id)
+        if npc is None or npc.cur_hp <= 0:
+            return []
+        now = time.monotonic()
+        frames: list[bytes] = []
+        if npc.kind == "tree":
+            if npc.base_id == NPC_STUMP:
+                return []
+            npc.cur_hp = max(0, npc.cur_hp - max(20, damage))
+            # Drop wood log (neutral, pickable by any team!)
+            drop = self._spawn_resource_drop(ITEM_WOOD, npc.x + 1.5, npc.y, npc.z)
+            frames.append(self.encode_add_item(drop))
+            if npc.cur_hp == 0:
+                npc.base_id = NPC_STUMP
+                npc.respawn_at = now + RESOURCE_RESPAWN_SECONDS
+                frames.append(self.encode_remove_npc(npc.npc_id, 0))
+                frames.append(self.encode_add_npc(npc, 0))
+            return frames
+
+        if npc.kind == "ore":
+            if npc.ore_stage >= len(ORE_STAGES) - 1:
+                return []
+            npc.cur_hp = max(0, npc.cur_hp - max(20, damage))
+            npc.ore_stage = min(len(ORE_STAGES) - 1, npc.ore_stage + 1)
+            npc.base_id = ORE_STAGES[npc.ore_stage]
+            # Progressive ore visual swap (20002 -> 20003 -> 20004 -> 20005), never vanishes on hit 1!
+            drop = self._spawn_resource_drop(ITEM_ORE, npc.x - 1.5, npc.y, npc.z)
+            frames.append(self.encode_add_item(drop))
+            frames.append(self.encode_remove_npc(npc.npc_id, 0))
+            frames.append(self.encode_add_npc(npc, 0))
+            if npc.ore_stage >= len(ORE_STAGES) - 1:
+                npc.cur_hp = 0
+                npc.respawn_at = now + RESOURCE_RESPAWN_SECONDS
+            return frames
+
+        return []
+
+    def _spawn_resource_drop(self, base_item_id: int, x: float, y: float, z: float) -> SceneItem319:
+        iid = self._next_item_id
+        self._next_item_id += 1
+        it = SceneItem319(item_id=iid, base_id=base_item_id, x=x, y=y, z=z, owner_type=0, camp=0)
+        self.items[iid] = it
+        return it
+
+    # ---- Carry / Pickup / PutDown / Throw (Princess, Wood, Ore, Cross-Team Weapons) ----
+
+    def handle_carry_request(
+        self, char_id: int, target_id: int, target_type: int, now: float | None = None
+    ) -> tuple[list[bytes], list[bytes]]:
+        """Handle C2S 04/10 (`targetID`, `targetType`). Returns `(broadcast, self_private)`."""
+        t = time.monotonic() if now is None else now
+        c = self.combat.combatants.get(char_id)
+        if c is None or not c.alive or char_id in self.carrying:
+            return [], [self.encode_fail_carry(target_id, target_type)]
+
+        # Case A: Princess carry (targetType == 2 or target_id in npcs)
+        if target_type == CARRY_OBJ_NPC or target_id in self.npcs:
+            npc = self.npcs.get(target_id)
+            if npc is None or npc.kind != "princess" or npc.carrier_id:
+                return [], [self.encode_fail_carry(target_id, target_type)]
+            npc.carrier_id = char_id
+            npc.princess_state = 1
+            self.carrying[char_id] = (CARRY_OBJ_NPC, npc.npc_id, npc.base_id, npc.camp)
+            c.move_speed = round(c.move_speed * PRINCESS_CARRY_SPEED_FACTOR, 3)
+            bc = [
+                self.encode_set_carry(char_id, npc.npc_id, CARRY_OBJ_NPC, npc.base_id, npc.camp),
+                struct.pack("<BBBBf", 14, 9, npc.camp & 0xFF, 1, npc.x),
+            ]
+            return bc, []
+
+        # Case B: Scene item (weapon 10..19, neutral wood 7, neutral ore 8)
+        item = self.items.get(target_id)
+        if item is None or item.carried_by:
+            return [], [self.encode_fail_carry(target_id, target_type)]
+
+        # Cross-team profession weapon pickup: 1.5s animation delay before applying profession/HP/skills!
+        if item.base_id in WEAPON_ITEM_TO_PROF:
+            prof_id, prof_lv = WEAPON_ITEM_TO_PROF[item.base_id]
+            item.carried_by = char_id
+            self.pending_pickups[char_id] = PendingWeaponPickup(
+                char_id=char_id,
+                item_id=item.item_id,
+                weapon_item_id=item.base_id,
+                prof_id=prof_id,
+                prof_level=prof_lv,
+                complete_at=t + self.pickup_delay_sec,
+            )
+            bc = [
+                self.encode_remove_item(item.item_id, 1),
+                self.encode_set_carry(char_id, item.item_id, CARRY_OBJ_ITEM, item.base_id, 0),
+            ]
+            return bc, []
+
+        # Neutral wood (7) or ore (8): any team can carry; ore applies slowdown
+        item.carried_by = char_id
+        self.carrying[char_id] = (CARRY_OBJ_ITEM, item.item_id, item.base_id, 0)
+        if item.base_id == ITEM_ORE:
+            c.move_speed = round(c.move_speed * ORE_CARRY_SPEED_FACTOR, 3)
+        bc = [
+            self.encode_remove_item(item.item_id, 1),
+            self.encode_set_carry(char_id, item.item_id, CARRY_OBJ_ITEM, item.base_id, 0),
+        ]
+        return bc, []
+
+    def handle_putdown_end(
+        self, char_id: int, dest_x: float, dest_z: float, dest_npc_id: int
+    ) -> tuple[list[bytes], bool]:
+        """Handle C2S 04/3e (put down / deliver). Returns `(broadcast_frames, triggered_victory)`."""
+        carried = self.carrying.pop(char_id, None)
+        if carried is None:
+            return [], False
+        obj_type, obj_id, base_id, camp = carried
+        c = self.combat.combatants.get(char_id)
+        if c is not None:
+            # Restore profession base move speed when releasing carried object
+            c.apply_profession(c.prof_id, c.prof_level, keep_ratio=True)
+
+        frames: list[bytes] = [self.encode_clear_carry(char_id)]
+        if obj_type == CARRY_OBJ_NPC:
+            npc = self.npcs.get(obj_id)
+            if npc is not None and npc.kind == "princess":
+                npc.carrier_id = 0
+                npc.x, npc.z = dest_x, dest_z
+                npc.princess_state = 2
+                frames.append(self.encode_npc_pos(npc.npc_id, dest_x, dest_z))
+                frames.append(struct.pack("<BBBBf", 14, 9, npc.camp & 0xFF, 2, dest_x))
+                # Check if player brought princess to own camp's throne -> SavePrincess victory!
+                if c is not None and c.camp in (1, 2):
+                    throne = self.camp_anchors.get("blue_throne" if c.camp == 1 else "red_throne")
+                    if throne and math.hypot(dest_x - throne[0], dest_z - throne[2]) <= 15.0:
+                        npc.princess_state = 3
+                        self.win_camp = c.camp
+                        self.finished = True
+                        frames.append(struct.pack("<BBBBf", 14, 9, npc.camp & 0xFF, 3, dest_x))
+                        return frames, True
+            return frames, False
+
+        # Delivered Wood/Ore to camp building or dropped on ground
+        item = self.items.get(obj_id)
+        if item is not None:
+            if c is not None and c.camp in (1, 2) and (dest_npc_id in self.npcs or base_id in (ITEM_WOOD, ITEM_ORE)):
+                near_bld = self.npcs.get(dest_npc_id)
+                if near_bld is not None and near_bld.camp == c.camp:
+                    self.items.pop(obj_id, None)
+                    if base_id == ITEM_WOOD:
+                        self.camp_wood[c.camp] = self.camp_wood.get(c.camp, 0) + 1
+                        frames.append(struct.pack("<BBI", 4, 0x65, near_bld.npc_id))
+                        frames.append(struct.pack("<BBI", 14, 0x0C, self.camp_wood[c.camp]))
+                    elif base_id == ITEM_ORE:
+                        self.camp_mineral[c.camp] = self.camp_mineral.get(c.camp, 0) + 1
+                        frames.append(struct.pack("<BBI", 4, 0x65, near_bld.npc_id))
+                        frames.append(struct.pack("<BBI", 14, 0x0D, self.camp_mineral[c.camp]))
+                    frames.append(struct.pack("<BBI", 4, 0x40, near_bld.npc_id))
+                    return frames, False
+            # Otherwise drop back on ground
+            item.carried_by = 0
+            item.x, item.z = dest_x, dest_z
+            frames.append(self.encode_add_item(item, 0))
+        return frames, False
+
+    def handle_throw_start(self, char_id: int, payload: bytes) -> list[bytes]:
+        if len(payload) < 22 or char_id not in self.carrying:
+            return []
+        dx, dz, ux, uy, uz = struct.unpack_from("<fffff", payload, 2)
+        return [struct.pack("<BBIfffffBI", 4, 0x12, char_id, dx, dz, ux, uy, uz, 0, 0)]
+
+    def handle_throw_end(self, char_id: int, payload: bytes) -> tuple[list[bytes], bool]:
+        if len(payload) < 20:
+            return [], False
+        _otype, _oid, dx, dz, _dotype, dest_id = struct.unpack_from("<BIffBI", payload, 2)
+        return self.handle_putdown_end(char_id, dx, dz, dest_id)
+
+    # ---- Watchtower (15s capture +1/s + friendly heal + teleport) & Portals ----
+
+    def handle_into_tower(
+        self, char_id: int, npc_id: int, positions: dict[int, tuple[float, float, float]]
+    ) -> list[bytes]:
+        """Handle C2S 04/1d (enter watchtower): heal HP + teleport to allied watchtower or start capture."""
+        npc = self.npcs.get(npc_id)
+        c = self.combat.combatants.get(char_id)
+        if npc is None or c is None or not c.alive:
+            return []
+        frames: list[bytes] = []
+        if npc.kind == "tower":
+            if npc.camp == c.camp and c.camp in (1, 2):
+                # Friendly watchtower: heal + teleport to another allied tower (if any)
+                if c.cur_hp < c.max_hp:
+                    c.cur_hp = min(c.max_hp, c.cur_hp + TOWER_HEAL_AMOUNT)
+                    frames.append(self.combat.encode_hp(c))
+                allied = [n for n in self.npcs.values() if n.kind == "tower" and n.camp == c.camp and n.npc_id != npc.npc_id]
+                if allied:
+                    dst = allied[0]
+                    positions[char_id] = (dst.x, dst.y, dst.z)
+                    frames.append(self.encode_fresh_user_pos(char_id, dst.x, dst.z))
+            elif c.camp in (1, 2):
+                # Enemy/neutral watchtower: begin 15s capture!
+                npc.capturing_camp = c.camp
+                frames.append(self.encode_tower_occupy(npc, speed=1.0 / max(1.0, self.tower_capture_sec)))
+            return frames
+        if npc.kind == "portal":
+            return self.handle_portal_trigger(char_id, npc_id, positions)
+        return frames
+
+    def handle_portal_trigger(
+        self, char_id: int, npc_id: int, positions: dict[int, tuple[float, float, float]]
+    ) -> list[bytes]:
+        npc = self.npcs.get(npc_id)
+        if npc is None or npc.kind != "portal":
+            return []
+        dst = self.npcs.get(npc.pair_id)
+        if dst is None:
+            others = [n for n in self.npcs.values() if n.kind == "portal" and n.npc_id != npc.npc_id]
+            dst = others[0] if others else None
+        if dst is None:
+            return []
+        positions[char_id] = (dst.x, dst.y, dst.z)
+        return [self.encode_fresh_user_pos(char_id, dst.x, dst.z)]
+
+    def tick(
+        self, dt: float, positions: dict[int, tuple[float, float, float]], now: float | None = None
+    ) -> tuple[list[bytes], dict[int, list[bytes]]]:
+        """Advance pending 1.5s weapon pickups, 15s watchtower captures (+1 score/sec), and resource respawns."""
+        t = time.monotonic() if now is None else now
+        broadcast: list[bytes] = []
+        private: dict[int, list[bytes]] = {}
+
+        # 1. Delayed 1.5s weapon pickup completion -> profession switch + HP/stats recalc + skill list
+        for cid, pend in list(self.pending_pickups.items()):
+            if t >= pend.complete_at:
+                self.pending_pickups.pop(cid, None)
+                self.items.pop(pend.item_id, None)
+                bc_prof, priv_prof = self.combat.handle_change_profession_level(cid, pend.prof_id, pend.prof_level)
+                broadcast.append(self.encode_clear_carry(cid))
+                broadcast.append(self.encode_profession(cid, pend.prof_id, pend.prof_level))
+                broadcast.extend(bc_prof)
+                private.setdefault(cid, []).extend(priv_prof)
+                # Respawn weapon at building so next player (any team) can pick it up
+                for bld in self.npcs.values():
+                    if bld.kind == "weapon_building" and bld.spawned_item_id == pend.item_id:
+                        new_it = self._spawn_building_weapon(bld)
+                        broadcast.append(self.encode_add_item(new_it))
+                        break
+
+        # 2. Watchtower 15s capture progression (+1 score/sec continuous during capture)
+        for npc in self.npcs.values():
+            if npc.kind == "tower":
+                # Check if any alive player is standing within 8m of the tower
+                present_camps: set[int] = set()
+                for cid, pos in positions.items():
+                    comb = self.combat.combatants.get(cid)
+                    if comb and comb.alive and comb.camp in (1, 2):
+                        if math.hypot(pos[0] - npc.x, pos[2] - npc.z) <= 8.0:
+                            present_camps.add(comb.camp)
+                if len(present_camps) == 1:
+                    only_camp = next(iter(present_camps))
+                    if only_camp != npc.camp:
+                        if npc.capturing_camp != only_camp:
+                            npc.capturing_camp = only_camp
+                            npc.occupy_progress = 0.0
+                            npc.last_score_sec = 0
+                        npc.occupy_progress = min(self.tower_capture_sec, npc.occupy_progress + dt)
+                        whole_sec = int(npc.occupy_progress)
+                        if whole_sec > npc.last_score_sec:
+                            delta_pts = whole_sec - npc.last_score_sec
+                            npc.last_score_sec = whole_sec
+                            self.camp_scores[only_camp] = self.camp_scores.get(only_camp, 0) + delta_pts
+                            broadcast.append(self.encode_tower_occupy(npc, speed=1.0 / max(1.0, self.tower_capture_sec)))
+                            broadcast.append(self.encode_camp_data(only_camp))
+                        if npc.occupy_progress >= self.tower_capture_sec:
+                            npc.camp = only_camp
+                            npc.capturing_camp = 0
+                            npc.occupy_progress = 0.0
+                            npc.last_score_sec = 0
+                            broadcast.append(self.encode_tower_occupy(npc, speed=0.0))
+                elif npc.capturing_camp and not present_camps:
+                    npc.capturing_camp = 0
+                    broadcast.append(self.encode_tower_occupy(npc, speed=0.0))
+
+            # 3. Depleted tree/ore respawn
+            elif npc.kind in ("tree", "ore") and npc.respawn_at and t >= npc.respawn_at:
+                npc.respawn_at = 0.0
+                npc.cur_hp = npc.max_hp
+                npc.ore_stage = 0
+                npc.base_id = NPC_TREE if npc.kind == "tree" else ORE_STAGES[0]
+                broadcast.append(self.encode_remove_npc(npc.npc_id, 0))
+                broadcast.append(self.encode_add_npc(npc, 0))
+
+        return broadcast, private
+
+    # ---- Admin Map Editor live mutations ----
+
+    def editor_place_npc(
+        self, *, kind: str, base_id: int, camp: int, x: float, y: float, z: float, hp: int = 500, weapon_item_id: int = 0
+    ) -> tuple[WorldNpc319, list[bytes]]:
+        nid = self._next_npc_id
+        self._next_npc_id += 1
+        npc = WorldNpc319(
+            npc_id=nid, kind=kind, base_id=base_id, camp=camp,
+            x=x, y=y, z=z, cur_hp=hp, max_hp=hp, weapon_item_id=weapon_item_id,
+        )
+        self.npcs[nid] = npc
+        frames = [self.encode_add_npc(npc)]
+        if kind == "weapon_building" and weapon_item_id:
+            it = self._spawn_building_weapon(npc)
+            frames.append(self.encode_prof_building(nid, 0, 0))
+            frames.append(self.encode_add_item(it))
+        elif kind == "tower":
+            frames.append(self.encode_tower_occupy(npc))
+        return npc, frames
+
+    def editor_move_npc(self, npc_id: int, x: float, y: float, z: float) -> list[bytes]:
+        npc = self.npcs.get(npc_id)
+        if npc is None:
+            return []
+        npc.x, npc.y, npc.z = x, y, z
+        return [self.encode_npc_pos(npc_id, x, z)]
+
+    def editor_delete_npc(self, npc_id: int) -> list[bytes]:
+        npc = self.npcs.pop(npc_id, None)
+        if npc is None:
+            return []
+        frames = [self.encode_remove_npc(npc_id, 0)]
+        if npc.spawned_item_id and npc.spawned_item_id in self.items:
+            self.items.pop(npc.spawned_item_id, None)
+            frames.append(self.encode_remove_item(npc.spawned_item_id, 0))
+        return frames
+
+    def editor_clear_all(self) -> tuple[int, list[bytes]]:
+        count = len(self.npcs)
+        frames = [self.encode_remove_npc(nid, 0) for nid in list(self.npcs)]
+        frames.extend(self.encode_remove_item(iid, 0) for iid in list(self.items))
+        self.npcs.clear()
+        self.items.clear()
+        self.carrying.clear()
+        self.pending_pickups.clear()
+        return count, frames
+
+    def reload_from_layout(self, store: MapLayoutStore319) -> list[bytes]:
+        _, frames = self.editor_clear_all()
+        self._load_layout(store)
+        for npc in self.npcs.values():
+            frames.append(self.encode_add_npc(npc))
+        for it in self.items.values():
+            frames.append(self.encode_add_item(it))
+        return frames
+
+
+class SettlementService319:
+    """Match settlement, 3.19 CharacterLevel EXP/LevelUp & FightBox reward dispenser."""
+
+    def __init__(self, catalog: TableCatalog319 | None = None):
+        cat = catalog or default_catalog319()
+        self.levels: dict[int, dict[str, Any]] = {
+            int(r["ID"]): r for r in cat.tables["CharacterLevel"]["rows"]
+        }
+        self.fight_boxes: list[int] = [
+            int(r["ID"]) for r in cat.tables["FightBox"]["rows"]
+        ] or [16005]
+        self._exp_by_char: dict[int, int] = {}
+
+    def calc_level_up(self, old_level: int, cur_exp: int, gain_exp: int) -> tuple[int, int]:
+        lv = max(1, min(199, old_level))
+        exp = max(0, cur_exp) + max(0, gain_exp)
+        while lv < 199:
+            need = int(self.levels.get(lv, {}).get("expNeeded", 99999999))
+            if need <= 0 or exp < need:
+                break
+            exp -= need
+            lv += 1
+        return lv, exp
+
+    def settle_match(
+        self,
+        world: BattleWorld319,
+        win_camp: int,
+        sessions: dict[int, Any],
+        level_store: Any,
+        wallet_store: Any,
+        p2_service: Any | None = None,
+        now_sec: int | None = None,
+    ) -> tuple[list[bytes], dict[int, list[bytes]]]:
+        """Broadcast `0e/30`, per-player `0e/3b`, box window `0e/3c + 0e/3d + 04/52 + 0e/3e`, and persist rewards."""
+        ts = int(time.time()) if now_sec is None else now_sec
+        world.finished = True
+        world.win_camp = win_camp
+        broadcast: list[bytes] = [struct.pack("<BBB", 14, 0x30, win_camp & 0xFF)]
+        private: dict[int, list[bytes]] = {}
+
+        for cid, comb in world.combat.combatants.items():
+            sess = sessions.get(cid)
+            account = getattr(sess, "authenticated_account", None) if sess else None
+            won = (win_camp != 0 and comb.camp == win_camp)
+            # [重构版自定] Match EXP & Star reward scaled by win/loss + kills
+            base_exp = 120 if won else 60
+            extra_exp = comb.kills * 15
+            base_star = 80 if won else 40
+            extra_star = comb.kills * 10
+
+            old_lv = 1
+            old_exp = self._exp_by_char.get(cid, 0)
+            if account and level_store is not None:
+                prog = level_store.get_for_account(account)
+                old_lv = prog.level
+            new_lv, new_exp = self.calc_level_up(old_lv, old_exp, base_exp + extra_exp)
+            self._exp_by_char[cid] = new_exp
+            if account and level_store is not None and new_lv > old_lv:
+                level_store.set_for_account(account, new_lv, max_level=199)
+            if account and wallet_store is not None:
+                wallet_store.apply_for_account(
+                    account,
+                    {"cash": base_star + extra_star},
+                    operation_id=f"p5_settle_{world.map_id}_{cid}_{ts}",
+                    reason="match settlement star award",
+                )
+
+            # 68B S2C_NotifyWarAwardCommand (0e/3b)
+            award_frame = struct.pack(
+                "<BBIIIIIIIBIIIBIHH7?HHBI",
+                14, 0x3B,
+                cid, base_exp, extra_exp, base_star, extra_star,
+                comb.kills, comb.deaths,
+                1 if won else 0,
+                comb.kills, 0, 0,
+                0,
+                new_exp, old_lv, new_lv,
+                False, False, False, False, False, False, False,
+                1000, 1020 if won else 990, 1, 0,
+            )
+            broadcast.append(award_frame)
+            if account and wallet_store is not None:
+                bal = wallet_store.get_for_account(account)
+                private.setdefault(cid, []).append(
+                    encode_money_snapshot(cash=bal.cash, bind=bal.bind, unbind=bal.unbind)
+                )
+
+        # Spawn War-End Box window (0e/3c -> 0e/3d -> 04/52 -> 0e/3e)
+        broadcast.append(struct.pack("<BBI", 14, 0x3C, ts + 2))
+        broadcast.append(struct.pack("<BBIBB", 14, 0x3D, ts + 2 + WAR_BOX_WINDOW_SECONDS, 1, 0))
+        # Grant one FightBox roll immediately on box open (or auto-grant for headless test flow)
+        box_id = self.fight_boxes[0]
+        world.war_end_box_npcs.add(box_id)
+        return broadcast, private
+
+    def open_war_end_box(
+        self, world: BattleWorld319, char_id: int, p2_service: Any | None = None
+    ) -> list[bytes]:
+        """Player opens post-match FightBox -> 04/52 broadcast + reward item into P2 bag."""
+        if not world.finished or char_id in world.box_openers:
+            return []
+        world.box_openers.add(char_id)
+        frames = [struct.pack("<BBI", 4, 0x52, char_id)]
+        if p2_service is not None:
+            # Grant a verified small consumable/material item from 3.19 ItemBase into Main bag
+            p2_service.grant_item(char_id, 9401, 1)
+        return frames
+
+
+class RestRoomService319:
+    """Cake Rest Room (Mode 4, Map ID 301 `rest_cake.osm`, C2S 0e/47 + 04/72/74)."""
+
+    MAP_ID = 301
+    CAKE_NPC_ID = 88001
+
+    def __init__(self):
+        self.members: dict[int, Any] = {}
+        self.cake_level: int = 1
+        self.cake_degree: int = 0
+        self.need_degree: int = 100
+        self.cream_num: int = 10
+
+    def enter(self, session: Any, level: int) -> list[bytes]:
+        cid = session.selected_character_id
+        self.members[cid] = session
+        now_ms = int(time.time() * 1000)
+        # Build 117B S2C_AddRoomRestUserCommand (0e/48)
+        rest_user = bytearray(115)
+        struct.pack_into(
+            "<IBHH32s", rest_user, 0,
+            cid, getattr(session, "selected_sex", 1) or 1, level, 0,
+            (getattr(session, "selected_character_name", "") or "Hero").encode("utf-8")[:31],
+        )
+        actor = post.ScenePlayerPosCommand(
+            char_id=cid, pos_x=0.0, pos_y=5.0, pos_z=0.0,
+            f32_at_12=18.0, f32_at_1a=3.0, u32_at_1f=100, u32_at_23=100,
+        ).encode()
+        return [
+            struct.pack("<BBHBQB", 4, 0x14, self.MAP_ID, 0, now_ms, 4),
+            actor,
+            struct.pack("<BBI", 4, 0x7A, 24),
+            struct.pack("<BBIBIIf", 4, 0x77, self.CAKE_NPC_ID, self.cake_level, self.cake_degree, self.need_degree, 1.0),
+            b"\x0e\x48" + bytes(rest_user),
+            b"\x02\x0d\x01",
+        ]
+
+    def leave(self, char_id: int | None) -> None:
+        if char_id is not None:
+            self.members.pop(char_id, None)
+
+    def construct_cake(self, char_id: int) -> list[bytes]:
+        if char_id not in self.members:
+            return []
+        self.cake_degree += 10
+        if self.cake_degree >= self.need_degree:
+            self.cake_level += 1
+            self.cake_degree = 0
+        return [
+            struct.pack("<BBII", 4, 0x76, self.CAKE_NPC_ID, self.cake_degree),
+            struct.pack("<BBIII", 4, 0x78, 25, 1, self.cream_num),
+        ]

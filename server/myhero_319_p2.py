@@ -1323,3 +1323,11 @@ class P2Service319:
             frames.append(self.encode_mail_detail(mail))
         frames.append(self.encode_mail_list(self.store.list_mails(char_id)))
         return frames
+
+    def grant_item(self, char_id: int, base_id: int, num: int = 1, *, bind: bool = True) -> list[bytes]:
+        """Grant an item into persistent SQLite bag and return S2C 06/01 push frames."""
+        try:
+            it = self.store.add_item(char_id, base_id, num, bind=bind)
+        except ValueError:
+            return []
+        return [self.encode_add_one_item(it)]
