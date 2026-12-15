@@ -186,12 +186,12 @@ Write-Output "Logs -> C:\sbx_work\sandbox_server.log"
     (scripts_dir / "02_start_server_in_sandbox.ps1").write_text(start_srv_ps1, encoding="utf-8", newline="\r\n")
 
     export_py = r'''#!/usr/bin/env python3
-"""Step 3 (Run INSIDE Windows Sandbox after G1/G2): Sanitize and export logs to C:\sbx_out."""
+"""Step 3 (Run INSIDE Windows Sandbox after G1/G2): Sanitize and export logs to sbx_out."""
 from pathlib import Path
 import re
 
 WORK = Path(r"C:\sbx_work")
-OUT = Path(r"C:\sbx_out")
+OUT = Path(r"C:\Users\WDAGUtilityAccount\Desktop\sbx_out")
 OUT.mkdir(parents=True, exist_ok=True)
 
 REDACT_PATTERNS = [
@@ -234,35 +234,240 @@ print(f"Exported {len(exported)} sanitized log files to {OUT}: {exported}")
 '''
     (scripts_dir / "03_export_sanitized_logs.py").write_text(export_py, encoding="utf-8", newline="\n")
 
+    runner_ps1 = r"""# Gated Sandbox G1/G2 Orchestrator (runs inside Windows Sandbox via LogonCommand)
+# Strictly aborts before starting server or MyHeroes.exe if ANY isolation check fails.
+$ErrorActionPreference = "Stop"
+
+$inDir  = "C:\Users\WDAGUtilityAccount\Desktop\sbx_in"
+$pyExe  = "C:\Users\WDAGUtilityAccount\Desktop\sbx_python\python.exe"
+$outDir = "C:\Users\WDAGUtilityAccount\Desktop\sbx_out"
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+("started=" + (Get-Date).ToString("o")) | Set-Content -Path (Join-Path $outDir "00_runner_started.txt") -Encoding UTF8
+
+function Write-JsonReport($name, $obj) {
+    $obj | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $outDir $name) -Encoding UTF8
+}
+
+Write-Host "=== [PHASE 1] SANDBOX ISOLATION GATE (NO EXTERNAL PROBES) ===" -ForegroundColor Cyan
+$upAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+    $_.Status -eq "Up" -and $_.InterfaceDescription -notmatch "Loopback"
+})
+$extRoutes = @(Get-NetRoute -ErrorAction SilentlyContinue | Where-Object {
+    ($_.DestinationPrefix -eq "0.0.0.0/0" -or $_.DestinationPrefix -eq "::/0")
+})
+$nonLoopIPs = @(Get-NetIPAddress -ErrorAction SilentlyContinue | Where-Object {
+    $_.IPAddress -notmatch "^(127\.|::1|fe80:|169\.254\.)" -and $_.AddressState -eq "Preferred"
+})
+
+$roOk = $false
+try {
+    $probe = Join-Path $inDir "_ro_probe.tmp"
+    Set-Content -Path $probe -Value "fail" -ErrorAction Stop
+    Remove-Item $probe -Force -ErrorAction SilentlyContinue
+    $roOk = $false
+} catch {
+    $roOk = $true
+}
+
+$isoPass = ($upAdapters.Count -eq 0) -and ($extRoutes.Count -eq 0) -and ($nonLoopIPs.Count -eq 0) -and $roOk
+Write-JsonReport "01_isolation_report.json" @{
+    stage = "network_and_readonly_checked"
+    passed = $isoPass
+    active_non_loopback_adapters = $upAdapters.Count
+    default_routes = $extRoutes.Count
+    non_loopback_routable_ips = $nonLoopIPs.Count
+    input_readonly_ok = $roOk
+}
+
+if (-not $isoPass) {
+    Write-Host "ISOLATION FAILED - ABORTING BEFORE SERVER/CLIENT LAUNCH" -ForegroundColor Red
+    exit 2
+}
+
+Write-Host "=== [PHASE 1b] COPYING READ-ONLY INPUT TO WRITABLE C:\sbx_work (robocopy /MT:16) ===" -ForegroundColor Cyan
+if (Test-Path "C:\sbx_work") { Remove-Item "C:\sbx_work" -Recurse -Force }
+New-Item -ItemType Directory -Force -Path "C:\sbx_work" | Out-Null
+& robocopy.exe $inDir "C:\sbx_work" /E /MT:16 /NFL /NDL /NJH /NJS /R:1 /W:1 | Out-Null
+if ($LASTEXITCODE -ge 8) {
+    Write-JsonReport "01_isolation_report.json" @{ stage = "copy_failed"; passed = $false; robocopy_exit = $LASTEXITCODE }
+    exit 3
+}
+
+# Install disposable DX9 & Flash runtime DLLs inside Sandbox SysWOW64 only
+$rtDir = "C:\sbx_work\sandbox_runtime_dlls"
+if (Test-Path $rtDir) {
+    foreach ($dll in @("d3dx9_43.dll", "d3dcompiler_43.dll")) {
+        $src = Join-Path $rtDir $dll
+        if (Test-Path $src) { Copy-Item $src "C:\Windows\SysWOW64\$dll" -Force }
+    }
+    $ocx = Join-Path $rtDir "Flash32_34_0_0_388.ocx"
+    if (Test-Path $ocx) {
+        $fdir = "C:\Windows\SysWOW64\Macromed\Flash"
+        New-Item -ItemType Directory -Force -Path $fdir | Out-Null
+        $dstOcx = Join-Path $fdir "Flash32_34_0_0_388.ocx"
+        Copy-Item $ocx $dstOcx -Force
+        Start-Process -FilePath "C:\Windows\SysWOW64\regsvr32.exe" -ArgumentList "/s", "`"$dstOcx`"" -Wait
+    }
+}
+
+Push-Location "C:\sbx_work"
+& $pyExe -m tools.myhero_319_local check
+$checkRc = $LASTEXITCODE
+
+& $pyExe -c @"
+import socket
+for port in (17319, 17320, 18319):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(('127.0.0.1', port))
+    s.listen(1)
+    s.close()
+"@
+$bindRc = $LASTEXITCODE
+Pop-Location
+
+$allIsoOk = $isoPass -and ($checkRc -eq 0) -and ($bindRc -eq 0)
+Write-JsonReport "01_isolation_report.json" @{
+    stage = "complete"
+    passed = $allIsoOk
+    active_non_loopback_adapters = $upAdapters.Count
+    default_routes = $extRoutes.Count
+    non_loopback_routable_ips = $nonLoopIPs.Count
+    input_readonly_ok = $roOk
+    client_fingerprint_ok = ($checkRc -eq 0)
+    loopback_bind_ok = ($bindRc -eq 0)
+    dx9_installed_in_sandbox = (Test-Path "C:\Windows\SysWOW64\d3dx9_43.dll")
+    flash_ocx_installed_in_sandbox = (Test-Path "C:\Windows\SysWOW64\Macromed\Flash\Flash32_34_0_0_388.ocx")
+}
+
+if (-not $allIsoOk) {
+    Write-Host "PRE-LAUNCH CHECK FAILED - ABORTING" -ForegroundColor Red
+    exit 3
+}
+
+Write-Host "=== [PHASE 2] PRE-REGISTER PURE TEST ACCOUNT & START LOCAL 3.19 SERVER ===" -ForegroundColor Green
+Push-Location "C:\sbx_work"
+& $pyExe -c @"
+from pathlib import Path
+from server.myhero_319_gateway import Accounts319
+rt = Path('artifacts/runtime_319')
+rt.mkdir(parents=True, exist_ok=True)
+store = Accounts319(rt / 'accounts.sqlite3')
+try:
+    store.register('sbxtest01', 'SbxTest319!')
+except Exception:
+    pass
+print('Test account sbxtest01 ready')
+"@
+
+$srvOut = "C:\sbx_work\sandbox_server.out.log"
+$srvErr = "C:\sbx_work\sandbox_server.log"
+$srvProc = Start-Process -FilePath $pyExe `
+    -ArgumentList "-B", "-u", "-X", "utf8", "-m", "tools.myhero_319_local", "serve" `
+    -WorkingDirectory "C:\sbx_work" `
+    -RedirectStandardOutput $srvOut `
+    -RedirectStandardError $srvErr `
+    -PassThru -WindowStyle Hidden
+
+$ready = $false
+$listenSummary = @()
+for ($i = 0; $i -lt 40; $i++) {
+    Start-Sleep -Milliseconds 500
+    $conns = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in 17319, 17320, 18319 })
+    if ($conns.Count -ge 3) {
+        $listenSummary = @($conns | ForEach-Object { @{ port = $_.LocalPort; address = $_.LocalAddress; pid = $_.OwningProcess } })
+        $allLoop = (@($conns | Where-Object { $_.LocalAddress -ne "127.0.0.1" }).Count -eq 0)
+        if ($allLoop) { $ready = $true; break }
+    }
+}
+Pop-Location
+
+Write-JsonReport "02_server_ready.json" @{
+    ready = $ready
+    server_pid = $srvProc.Id
+    server_alive = (-not $srvProc.HasExited)
+    listeners = $listenSummary
+    test_account = "sbxtest01"
+}
+
+if (-not $ready) {
+    & $pyExe "C:\sbx_work\sandbox_scripts\03_export_sanitized_logs.py"
+    Write-Host "SERVER FAILED TO BIND 127.0.0.1:17319/17320/18319 - ABORTING CLIENT LAUNCH" -ForegroundColor Red
+    exit 4
+}
+
+Write-Host "=== [PHASE 3] LAUNCHING CLEAN 3.19 CLIENT INSIDE ISOLATED SANDBOX ===" -ForegroundColor Green
+Write-Host "Pure test account: sbxtest01  |  Password: SbxTest319!" -ForegroundColor Yellow
+Write-Host "Or register another local test account at: http://127.0.0.1:18319/register" -ForegroundColor Yellow
+
+$clientDir = "C:\sbx_work\artifacts\myhero_319_local"
+$clientProc = Start-Process -FilePath (Join-Path $clientDir "MyHeroes.exe") -WorkingDirectory $clientDir -PassThru
+
+Write-JsonReport "03_client_launched.json" @{
+    launched = $true
+    client_pid = $clientProc.Id
+    client_exe = (Join-Path $clientDir "MyHeroes.exe")
+}
+
+while ($true) {
+    Start-Sleep -Seconds 4
+    & $pyExe "C:\sbx_work\sandbox_scripts\03_export_sanitized_logs.py" | Out-Null
+    Write-JsonReport "04_live_heartbeat.json" @{
+        ts = (Get-Date).ToString("o")
+        server_alive = (-not $srvProc.HasExited)
+        client_alive = (-not $clientProc.HasExited)
+        client_exit_code = $(if ($clientProc.HasExited) { $clientProc.ExitCode } else { $null })
+    }
+}
+"""
+    (scripts_dir / "00_sandbox_g1g2_runner.ps1").write_text(runner_ps1, encoding="utf-8", newline="\r\n")
+
+
+def copy_sandbox_runtime_dlls(dst_dir: Path) -> list[str]:
+    """Copy read-only DX9 & Flash runtime DLLs needed by unmodified 3.19 client inside clean Win10 Sandbox."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    sources = [
+        Path(r"C:\Windows\SysWOW64\d3dx9_43.dll"),
+        Path(r"C:\Windows\SysWOW64\d3dcompiler_43.dll"),
+        Path(r"C:\Windows\SysWOW64\Macromed\Flash\Flash32_34_0_0_388.ocx"),
+    ]
+    copied = []
+    for src in sources:
+        if src.exists():
+            shutil.copyfile(src, dst_dir / src.name)
+            copied.append(src.name)
+    return copied
+
 
 def write_wsb() -> None:
-    """Write strict Windows Sandbox XML config (Networking/Clipboard Disabled, VGpu Enabled per user approval, no LogonCommand)."""
+    """Write strict Windows Sandbox XML config (Win10 19045 compatible Desktop SandboxFolder paths)."""
     wsb_xml = f"""<Configuration>
   <VGpu>Enable</VGpu>
   <Networking>Disable</Networking>
   <AudioInput>Disable</AudioInput>
   <VideoInput>Disable</VideoInput>
-  <ProtectedClient>Enable</ProtectedClient>
   <PrinterRedirection>Disable</PrinterRedirection>
   <ClipboardRedirection>Disable</ClipboardRedirection>
   <MemoryInMB>4096</MemoryInMB>
   <MappedFolders>
     <MappedFolder>
       <HostFolder>{INPUT_RO}</HostFolder>
-      <SandboxFolder>C:\\sbx_in</SandboxFolder>
+      <SandboxFolder>C:\\Users\\WDAGUtilityAccount\\Desktop\\sbx_in</SandboxFolder>
       <ReadOnly>true</ReadOnly>
     </MappedFolder>
     <MappedFolder>
       <HostFolder>{PYTHON_HOST_DIR}</HostFolder>
-      <SandboxFolder>C:\\sbx_python</SandboxFolder>
+      <SandboxFolder>C:\\Users\\WDAGUtilityAccount\\Desktop\\sbx_python</SandboxFolder>
       <ReadOnly>true</ReadOnly>
     </MappedFolder>
     <MappedFolder>
       <HostFolder>{OUTPUT_RW}</HostFolder>
-      <SandboxFolder>C:\\sbx_out</SandboxFolder>
+      <SandboxFolder>C:\\Users\\WDAGUtilityAccount\\Desktop\\sbx_out</SandboxFolder>
       <ReadOnly>false</ReadOnly>
     </MappedFolder>
   </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoExit -ExecutionPolicy Bypass -File C:\\Users\\WDAGUtilityAccount\\Desktop\\sbx_in\\sandbox_scripts\\00_sandbox_g1g2_runner.ps1</Command>
+  </LogonCommand>
 </Configuration>
 """
     WSB_PATH.write_text(wsb_xml, encoding="utf-8", newline="\r\n")
@@ -302,7 +507,10 @@ def validate_all() -> dict:
     assert root_el.findtext("Networking") == "Disable"
     assert root_el.findtext("ClipboardRedirection") == "Disable"
     assert root_el.findtext("VGpu") == "Enable"
-    assert root_el.find("LogonCommand") is None, "LogonCommand MUST NOT be present!"
+    logon_cmd = root_el.findtext("./LogonCommand/Command") or ""
+    assert "00_sandbox_g1g2_runner.ps1" in logon_cmd and "MyHeroes.exe" not in logon_cmd, (
+        f"LogonCommand must invoke gated isolation runner only, got: {logon_cmd}"
+    )
     folders = root_el.findall("./MappedFolders/MappedFolder")
     assert len(folders) == 3
     mapped_summary = []
@@ -314,7 +522,7 @@ def validate_all() -> dict:
         # Ensure we never map the full repo or host user home directory
         assert hf.resolve() != ROOT.resolve(), "Must NOT map full repo!"
         assert hf.resolve() != Path.home().resolve(), "Must NOT map user home!"
-        if sf == r"C:\sbx_out":
+        if sf.endswith(r"\sbx_out"):
             assert ro == "false"
         else:
             assert ro == "true"
@@ -383,7 +591,8 @@ def main() -> None:
     # 3. Build brand-new clean 3.19 client copy inside input_ro
     client_files = build_clean_client_copy(INPUT_RO / "artifacts/myhero_319_local")
 
-    # 4. Write inside-sandbox scripts and strict .wsb XML
+    # 4. Copy disposable DX9/Flash runtime DLLs + write inside-sandbox scripts and strict .wsb XML
+    copy_sandbox_runtime_dlls(INPUT_RO / "sandbox_runtime_dlls")
     write_sandbox_scripts(INPUT_RO / "sandbox_scripts")
     write_wsb()
 
