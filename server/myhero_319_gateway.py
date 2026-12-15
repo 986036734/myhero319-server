@@ -31,11 +31,12 @@ LOGIN_PORT, GAME_PORT, HTTP_PORT = 17319, 17320, 18319
 PHASE = post.PostAuthPhase
 
 
-def local_config(database: Path, login_port=LOGIN_PORT, game_port=GAME_PORT):
+def local_config(database: Path, login_port=LOGIN_PORT, game_port=GAME_PORT, *,
+                 bind_host=HOST, public_host=HOST):
     return gw.GatewayConfig(
-        login_host=HOST, login_port=login_port, game_host=HOST, game_port=game_port,
-        servers=(gw.ServerEntry(ZONE_ID, ZONE_NAME, HOST, game_port, 2),),
-        game_redirect_target=(HOST, game_port), account_db=database,
+        login_host=bind_host, login_port=login_port, game_host=bind_host, game_port=game_port,
+        servers=(gw.ServerEntry(ZONE_ID, ZONE_NAME, public_host, game_port, 2),),
+        game_redirect_target=(public_host, game_port), account_db=database,
         strict_magic=True, strict_login_length=True, accept_gateway_auth=True,
         enable_multiplayer_rooms=True, push_server_state_on_login=True, postauth_landing='square',
     )
@@ -437,8 +438,12 @@ class Game319(gw.GameHandshakeSession):
 
 class Gateway319(gw.MyHeroGateway):
     def __init__(self, database: Path, login_port=LOGIN_PORT, game_port=GAME_PORT, logger=None,
-                 *, acceptance=False):
-        super().__init__(local_config(database, login_port, game_port), logger)
+                 *, acceptance=False, bind_host=HOST, public_host=HOST):
+        super().__init__(
+            local_config(database, login_port, game_port, bind_host=bind_host, public_host=public_host),
+            logger,
+        )
+        self.public_host = public_host
         self.account_store = Accounts319(database)
         self.character_store = Characters319(database, acceptance=acceptance)
         self.level_store = LevelStore(database)
@@ -456,7 +461,7 @@ class Gateway319(gw.MyHeroGateway):
         if not self.config.game_port:
             port = self.bound_game_port
             zone = dataclasses.replace(self.config.servers[0], port=port)
-            self.config = dataclasses.replace(self.config, game_redirect_target=(HOST, port),
+            self.config = dataclasses.replace(self.config, game_redirect_target=(self.public_host, port),
                                               servers=(zone,))
 
     async def _handle_login_client(self, reader, writer):
