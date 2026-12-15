@@ -11,6 +11,7 @@ import time
 
 from server import myhero_postauth_codec as post
 from server import myhero_319_scene as scene319
+from server.myhero_319_catalog import TableCatalog319, default_catalog319
 from server.myhero_319_maya import preview_frames
 from server.myhero_battle_codec import BattleDirectLoadCommand, BattleMapLoadedAck
 from server.myhero_rooms import RoomParticipant, RoomRegistry, RoomStateError, RoomFullError
@@ -30,13 +31,14 @@ def choices(value):
 
 class Catalog319:
     def __init__(self, directory=TABLES):
-        def rows(table):
-            data = parse_tblx_rows((directory / (table + '.tbl32')).read_bytes())['rows']
-            return {row['ID']: row for row in data}
-        self.maps = rows('GameMap')
-        self.modes = rows('GameMode')
-        self.levels = rows('CharacterLevel')
-        self.blocked = {r['KeyWord'].casefold() for r in rows('KeyCharacter').values()
+        if Path(directory).resolve() == TABLES.resolve():
+            self.full = default_catalog319()
+        else:
+            self.full = TableCatalog319(Path(directory), verify_archive_hash=False)
+        self.maps = self.full.by_id('GameMap')
+        self.modes = self.full.by_id('GameMode')
+        self.levels = self.full.by_id('CharacterLevel')
+        self.blocked = {r['KeyWord'].casefold() for r in self.full.by_id('KeyCharacter').values()
                         if r['KeyWord']}
 
     def validate_name(self, name):

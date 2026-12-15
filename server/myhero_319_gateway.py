@@ -14,6 +14,7 @@ from server import myhero_gateway as gw
 from server import myhero_accounts as accounts
 from server import myhero_postauth_codec as post
 from server import myhero_characters as chars
+from server.myhero_319_protocol import default_protocol319
 from server.myhero_319_rooms import Rooms319
 from server.myhero_319_scene import MOVES
 from server.myhero_levels import LevelStore
@@ -216,11 +217,12 @@ class Launcher319(gw.LauncherSession):
 class Game319(gw.GameHandshakeSession):
     """Reuse v3's account store, character store, tickets, TCP lifecycle and common codecs."""
 
-    def __init__(self, *args, rooms319, wallet319, **kwargs):
+    def __init__(self, *args, rooms319, wallet319, protocol319=None, **kwargs):
         super().__init__(*args, **kwargs)
         # Reuse the owner-checked wallet codec without initializing v3 shop/loot systems.
         self.wallet_store = wallet319
         self.rooms319 = rooms319
+        self.protocol319 = protocol319 or default_protocol319()
         self.list_changed = False
         self.pending_name = None
 
@@ -239,16 +241,36 @@ class Game319(gw.GameHandshakeSession):
 
     def handle_packet(self, header, flags_byte, payload):
         machine = self.postauth_machine
+        insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
         self._log(logging.INFO, 'game_319', command=payload[:2].hex(), length=len(payload),
-                  phase=machine.phase.name)
+                  phase=machine.phase.name, command_name=insp.name,
+                  expected_size=insp.base_size, size_ok=insp.size_ok, known=insp.known)
+        if insp.blocked_reason:
+            self._log(logging.WARNING, 'blocked_real_money_319', command=payload[:2].hex(),
+                      command_name=insp.name, reason=insp.blocked_reason)
+            return []
         try:
-            return self._dispatch(payload)
+            frames = self._dispatch(payload)
         except (post.ProtocolError, UnicodeError, struct.error, ValueError):
-            self._log(logging.WARNING, 'invalid_319_message', command=payload[:2].hex())
+            self._log(logging.WARNING, 'invalid_319_message', command=payload[:2].hex(),
+                      command_name=insp.name)
             return []
         except sqlite3.Error as exc:
             self._log(logging.ERROR, 'storage_319_error', error_type=type(exc).__name__)
             return []
+        safe_frames = []
+        for frame in frames:
+            tx_insp = self.protocol319.inspect_frame(frame, expected_direction='S2C')
+            if tx_insp.blocked_reason:
+                self._log(logging.WARNING, 'blocked_tx_real_money_319', command=frame[:2].hex(),
+                          command_name=tx_insp.name, reason=tx_insp.blocked_reason)
+                continue
+            if not tx_insp.known or not tx_insp.size_ok or not tx_insp.direction_ok:
+                self._log(logging.WARNING, 'tx_319_protocol_violation', command=frame[:2].hex(),
+                          command_name=tx_insp.name, length=len(frame),
+                          expected_size=tx_insp.base_size, direction=tx_insp.direction)
+            safe_frames.append(frame)
+        return safe_frames
 
     def _dispatch(self, payload):
         machine = self.postauth_machine
@@ -370,7 +392,9 @@ class Game319(gw.GameHandshakeSession):
         if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x1b', b'\x0e\x20',
                                    b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
             return self.rooms319.handle(self, payload)
-        self._log(logging.INFO, 'unmapped_319', command=key.hex(), length=len(payload))
+        insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
+        self._log(logging.INFO, 'unmapped_319', command=key.hex(), length=len(payload),
+                  command_name=insp.name, expected_size=insp.base_size, size_ok=insp.size_ok)
         return []
 
     def _square(self):
@@ -392,6 +416,7 @@ class Gateway319(gw.MyHeroGateway):
         self.character_store = Characters319(database, acceptance=acceptance)
         self.level_store = LevelStore(database)
         self.wallet319 = WalletStore(database)
+        self.protocol319 = default_protocol319()
         self.rooms319 = Rooms319(maya_trial=acceptance)
 
     async def start(self):
@@ -418,6 +443,6 @@ class Gateway319(gw.MyHeroGateway):
                           self.config, self.logger, account_store=self.account_store,
                           auth_tickets=self.auth_tickets, character_store=self.character_store,
                           level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
-                          sessions_registry=self._sessions)
+                          protocol319=self.protocol319, sessions_registry=self._sessions)
         self.last_game_session = session
         await self._run_session_loop('game', session, reader, writer)
