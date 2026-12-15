@@ -104,6 +104,18 @@ _P3_SCHEMA = (
         created_at TEXT NOT NULL,
         PRIMARY KEY (club_id, char_id)
     )""",
+    """CREATE TABLE IF NOT EXISTS recent_contacts_319 (
+        owner_char_id INTEGER NOT NULL REFERENCES characters(char_id) ON DELETE CASCADE,
+        target_char_id INTEGER NOT NULL REFERENCES characters(char_id) ON DELETE CASCADE,
+        join_time_sec INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (owner_char_id, target_char_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS fighter_contacts_319 (
+        owner_char_id INTEGER NOT NULL REFERENCES characters(char_id) ON DELETE CASCADE,
+        target_char_id INTEGER NOT NULL REFERENCES characters(char_id) ON DELETE CASCADE,
+        join_time_sec INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (owner_char_id, target_char_id)
+    )""",
 )
 
 
@@ -364,6 +376,62 @@ class P3Store319:
             if is_open is not None:
                 db.execute("UPDATE clubs_319 SET is_open=? WHERE club_id=?", (int(is_open), club_id))
 
+    def rename_club(self, club_id: int, new_name: str) -> bool:
+        try:
+            with self._connect() as db, db:
+                cur = db.execute("UPDATE clubs_319 SET name=? WHERE club_id=?", (new_name[:31], club_id))
+                return cur.rowcount > 0
+        except sqlite3.IntegrityError:
+            return False
+
+    def touch_recent(self, owner_id: int, target_id: int) -> None:
+        if owner_id == target_id:
+            return
+        now = int(time.time())
+        with self._connect() as db, db:
+            db.execute(
+                "INSERT INTO recent_contacts_319(owner_char_id, target_char_id, join_time_sec) VALUES (?,?,?) "
+                "ON CONFLICT(owner_char_id, target_char_id) DO UPDATE SET join_time_sec=excluded.join_time_sec",
+                (owner_id, target_id, now),
+            )
+
+    def list_recent(self, owner_id: int) -> list[tuple[int, int]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT target_char_id, join_time_sec FROM recent_contacts_319 "
+                "WHERE owner_char_id=? ORDER BY join_time_sec DESC LIMIT 30",
+                (owner_id,),
+            ).fetchall()
+        return [(int(r[0]), int(r[1])) for r in rows]
+
+    def remove_recent(self, owner_id: int, target_id: int) -> None:
+        with self._connect() as db, db:
+            db.execute("DELETE FROM recent_contacts_319 WHERE owner_char_id=? AND target_char_id=?", (owner_id, target_id))
+
+    def touch_fighter(self, owner_id: int, target_id: int) -> None:
+        if owner_id == target_id:
+            return
+        now = int(time.time())
+        with self._connect() as db, db:
+            db.execute(
+                "INSERT INTO fighter_contacts_319(owner_char_id, target_char_id, join_time_sec) VALUES (?,?,?) "
+                "ON CONFLICT(owner_char_id, target_char_id) DO UPDATE SET join_time_sec=excluded.join_time_sec",
+                (owner_id, target_id, now),
+            )
+
+    def list_fighters(self, owner_id: int) -> list[tuple[int, int]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT target_char_id, join_time_sec FROM fighter_contacts_319 "
+                "WHERE owner_char_id=? ORDER BY join_time_sec DESC LIMIT 30",
+                (owner_id,),
+            ).fetchall()
+        return [(int(r[0]), int(r[1])) for r in rows]
+
+    def remove_fighter(self, owner_id: int, target_id: int) -> None:
+        with self._connect() as db, db:
+            db.execute("DELETE FROM fighter_contacts_319 WHERE owner_char_id=? AND target_char_id=?", (owner_id, target_id))
+
 
 @dataclass
 class MatchTeam319:
@@ -494,9 +562,9 @@ class P3Service319:
         fam, sub = key[0], key[1]
         if fam == 0x05 and sub in (0x03, 0x04):
             return True
-        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x1C, 0x23, 0x27, 0x33):
+        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x0F, 0x12, 0x14, 0x17, 0x1C, 0x23, 0x27, 0x33):
             return True
-        if fam == 0x0A and sub in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x14, 0x17, 0x19, 0x1B, 0x28):
+        if fam == 0x0A and sub in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x14, 0x17, 0x19, 0x1B, 0x20, 0x28):
             return True
         if fam == 0x0E and sub in (0x0E, 0x25, 0x58, 0x5A, 0x5C, 0x5E, 0x60, 0x62, 0x64):
             return True
@@ -576,6 +644,8 @@ class P3Service319:
                             1, vip_lv, 0, len(filtered))
                 + filtered
             )
+            self.store.touch_recent(char_id, dest_id)
+            self.store.touch_recent(dest_id, char_id)
             peer.pending_frames.append(to_dest)
             return [to_sender]
         return []
@@ -657,6 +727,22 @@ class P3Service319:
             target_id, = struct.unpack_from("<I", payload, 2)
             self.store.remove_black(char_id, target_id)
             return [struct.pack("<BBI", 0x0D, 0x0E, target_id)]
+        if sub == 0x0F:  # C2S_RequestRecentListCommand -> 0d/10 (118B RecentListData[])
+            recents = self.store.list_recent(char_id)
+            body = b"".join(self.encode_common_list_data(tid) + struct.pack("<I", ts) for tid, ts in recents)
+            return [struct.pack("<BBH", 0x0D, 0x10, len(recents)) + body]
+        if sub == 0x12 and len(payload) == 6:  # C2S_RequestRemoveRecentCommand -> 0d/13
+            target_id, = struct.unpack_from("<I", payload, 2)
+            self.store.remove_recent(char_id, target_id)
+            return [struct.pack("<BBI", 0x0D, 0x13, target_id)]
+        if sub == 0x14:  # C2S_RequestFighterListCommand -> 0d/15 (118B FighterListData[])
+            fighters = self.store.list_fighters(char_id)
+            body = b"".join(self.encode_common_list_data(tid) + struct.pack("<I", ts) for tid, ts in fighters)
+            return [struct.pack("<BBH", 0x0D, 0x15, len(fighters)) + body]
+        if sub == 0x17 and len(payload) == 6:  # C2S_RequestRemoveFighterCommand -> 0d/18
+            target_id, = struct.unpack_from("<I", payload, 2)
+            self.store.remove_fighter(char_id, target_id)
+            return [struct.pack("<BBI", 0x0D, 0x18, target_id)]
         if sub == 0x23:  # C2S_RequestHallUserListCommand -> 0d/1b
             hall_ids = [
                 s.selected_character_id for s in self.sessions_provider()
@@ -885,6 +971,24 @@ class P3Service319:
             is_open = bool(payload[2])
             self.store.update_club_meta(club["club_id"], is_open=is_open)
             return [struct.pack("<BB?", 0x0A, 0x18, is_open)]
+
+        if sub == 0x20 and len(payload) == 39:  # C2S_RequestChangeClubNameCommand -> 0a/21 + 0a/2d
+            _change_type = payload[2]
+            new_name = payload[3:35].split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+            club = self.store.get_char_club(char_id)
+            if club is None or club["title"] != CLUB_TITLE_OWNER:
+                return [struct.pack("<BBB", 0x0A, 0x21, 1)]
+            if not 2 <= len(new_name) <= 16:
+                return [struct.pack("<BBB", 0x0A, 0x21, 2)]
+            if not self.store.rename_club(club["club_id"], new_name):
+                return [struct.pack("<BBB", 0x0A, 0x21, 3)]
+            name_notice = struct.pack("<BB32s", 0x0A, 0x2D, post.encode_fixed_cstring(new_name, 32, encoding="utf-8"))
+            for m in self.store.list_club_members(club["club_id"]):
+                if m["char_id"] != char_id:
+                    peer = self.session_by_char(m["char_id"])
+                    if peer is not None:
+                        peer.pending_frames.append(name_notice)
+            return [struct.pack("<BBB", 0x0A, 0x21, 0), name_notice]
 
         if sub == 0x19 and len(payload) == 6:  # C2S_RequestInviteUserCommand
             target_id, = struct.unpack_from("<I", payload, 2)

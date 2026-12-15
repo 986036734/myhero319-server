@@ -212,6 +212,8 @@ class Rooms319:
                     settings.current.loaded.discard(cid)
                     settings.current.offline_protected.pop(cid, None)
                 packets = [struct.pack('<BBI', 14, 46, cid)]
+                if self.full_p5_world:
+                    packets.append(struct.pack('<BBIB', 4, 2, cid, 0))
                 if departure.new_host_char_id:
                     packets.append(struct.pack('<BBI', 14, 47, departure.new_host_char_id))
                 for peer in departure.after.players:
@@ -251,6 +253,23 @@ class Rooms319:
             load = BattleDirectLoadCommand(room.map_id, count, room.capacity, count, 0).encode()
             return [struct.pack('<BB?', 2, 0x14, True), online_notice, load]
 
+    def _prepare_actor(self, cid: int, slot_idx: int) -> bytes:
+        if not self.full_p5_world or slot_idx == 0:
+            x, y, z = 7.0, 16.819878, 20.0
+        else:
+            x = 7.0 + ((slot_idx % 6) - 2) * 2.2
+            y = 16.819878
+            z = 20.0 + (slot_idx // 6) * 2.4
+        return post.ScenePlayerPosCommand(
+            char_id=cid, pos_x=x, pos_y=y, pos_z=z,
+            f32_at_12=18.0, f32_at_1a=3.0, u32_at_1f=100, u32_at_23=100,
+        ).encode()
+
+    def _equip_frame(self, cid: int) -> bytes | None:
+        if self.p2 is None:
+            return None
+        return self.p2.encode_scene_equips(cid, self.p2.store.list_items(cid))
+
     def _enter(self, session, room, settings):
         cid = session.selected_character_id
         self.members[cid] = session
@@ -260,13 +279,21 @@ class Rooms319:
         session.postauth_machine.scene_sync_acked = False
         settings.levels[cid] = session.postauth_machine.character.level
         counts = Counter(settings.camps.values())
-        # Local policy for the two teams, independent of player slot reuse.
-        camp = (1 if counts[1] <= counts[2] else 2) if room.game_mode in (1, 8) else 0
+        # [原版已验证] PrepareRoomPlayerList.lua only renders campType==1 (Blue) and campType==2 (Red).
+        # Always assign balanced camp 1 or 2 so every player appears in the prepare room UI across all modes.
+        camp = 1 if counts[1] <= counts[2] else 2
         settings.camps[cid] = camp
         encoded = {p.char_id: player_data(p, settings) for p in room.players}
+        slot_idx = max(0, len(room.players) - 1)
+        join_frames = [b'\x0e\x29' + encoded[cid]]
+        if self.full_p5_world:
+            join_frames.append(self._prepare_actor(cid, slot_idx))
+            eq = self._equip_frame(cid)
+            if eq is not None:
+                join_frames.append(eq)
         for other in room.players:
             if other.char_id != cid:
-                self.members[other.char_id].pending_frames.append(b'\x0e\x29' + encoded[cid])
+                self.members[other.char_id].pending_frames.extend(join_frames)
         self.refresh()
         return self._prepare_frames(room, settings, cid, encoded)
 
@@ -274,15 +301,24 @@ class Rooms319:
         info = struct.pack('<BBII32sB', 14, 3, room.room_id, room.host_char_id,
                            room.room_name.encode('utf8'), 1)
         # 201 is ready_leyuan.osm in GameMap and the bundled session before map 503.
-        # Scene type and avatar position are provisional compatibility values.
         scene = scene319.into_scene(201, room.game_mode, time.time_ns() // 1_000_000)
         camp = settings.camps[cid]
         roster = (b'\x0e\x2a' + settings.raw + bytes([camp, bool(settings.password), len(encoded)])
                   + b''.join(encoded.values()))
-        actor = post.ScenePlayerPosCommand(
-            char_id=cid, pos_x=7.0, pos_y=16.819878, pos_z=20.0,
-            f32_at_12=18.0, f32_at_1a=3.0, u32_at_1f=100, u32_at_23=100)
-        return [info, scene, roster, actor.encode(), b'\x02\x0d\x01']
+        if not self.full_p5_world:
+            actor = self._prepare_actor(cid, 0)
+            return [info, scene, roster, actor, b'\x02\x0d\x01']
+        # Full 3.19 multiplayer visibility: emit 04/01 model + 04/24 outfit for self AND all peers!
+        frames = [info, scene, roster]
+        slot_by_cid = {p.char_id: idx for idx, p in enumerate(room.players)}
+        ordered = [cid, *(p.char_id for p in room.players if p.char_id != cid)]
+        for pid in ordered:
+            frames.append(self._prepare_actor(pid, slot_by_cid.get(pid, 0)))
+            eq = self._equip_frame(pid)
+            if eq is not None:
+                frames.append(eq)
+        frames.append(b'\x02\x0d\x01')
+        return frames
 
     def _start(self, session, room, settings):
         if session.selected_character_id != room.host_char_id or settings.current:
@@ -304,7 +340,8 @@ class Rooms319:
                 if any(s.buff_ids for s in suites):
                     water_immune.add(p.char_id)
         combat = BattleCombat319(
-            eff_map_id, filename, settings.camps, positions, water_immune_chars=water_immune,
+            eff_map_id, filename, settings.camps, positions,
+            mode_type=room.game_mode, water_immune_chars=water_immune,
         )
         world = None
         if self.full_p5_world:
@@ -348,6 +385,18 @@ class Rooms319:
             peer.postauth_machine.scene_sync_acked = False
             peer.pending_frames.extend([scene, actors[cid]])
             peer.pending_frames.extend(packet for other,packet in actors.items() if other != cid)
+            if self.full_p5_world and current.combat is not None:
+                # Fix real-client `ProfessionData is null! ID:0,Level:0` & `MainPlayerReleaseSkill size()==0`
+                for pid, comb in current.combat.combatants.items():
+                    peer.pending_frames.append(struct.pack('<BBIBB', 7, 0x0C, pid, comb.prof_id, comb.prof_level))
+                    peer.pending_frames.append(current.combat.encode_hp(comb))
+                    eq = self._equip_frame(pid)
+                    if eq is not None:
+                        peer.pending_frames.append(eq)
+                self_comb = current.combat.combatants.get(cid)
+                if self_comb is not None:
+                    skills = current.combat.catalog.skills_for_profession(self_comb.prof_id, self_comb.prof_level)
+                    peer.pending_frames.append(current.combat.encode_skills(skills))
             peer.pending_frames.extend(clocks)
             peer.pending_frames.append(post.SceneSyncFinishCommand(1).encode())
         self.refresh()
@@ -385,7 +434,15 @@ class Rooms319:
         frames.extend(pkt for pid, pkt in actors.items() if pid != cid)
         if current.combat is not None:
             for c in current.combat.combatants.values():
+                frames.append(struct.pack('<BBIBB', 7, 0x0C, c.char_id, c.prof_id, c.prof_level))
                 frames.append(current.combat.encode_hp(c))
+                eq = self._equip_frame(c.char_id)
+                if eq is not None:
+                    frames.append(eq)
+            self_c = current.combat.combatants.get(cid)
+            if self_c is not None:
+                skills = current.combat.catalog.skills_for_profession(self_c.prof_id, self_c.prof_level)
+                frames.append(current.combat.encode_skills(skills))
         frames.extend(clocks)
         frames.append(post.SceneSyncFinishCommand(1).encode())
         session.pending_frames.extend(frames)
@@ -565,8 +622,8 @@ class Rooms319:
         with self.lock:
             cid = session.selected_character_id
             key = payload[:2]
-            # Cake Rest Room (0e/47 enter, 04/72 construct cake, 04/74 end)
-            if key == b'\x0e\x47':
+            # Cake Rest Room (0e/47 enter, 0e/66 change rest room, 04/72 construct cake, 04/74 end)
+            if key in (b'\x0e\x47', b'\x0e\x66'):
                 self.leave(session)
                 role = session.postauth_machine.character
                 session.postauth_machine.phase = PHASE.SQUARE
@@ -711,7 +768,14 @@ class Rooms319:
         settings.raw = raw
         notices = [b'\x0e\x12' + raw]
         # Clear non-host ready flags when map/mode changes so guests re-confirm on the new map.
+        # Also ensure every player has a valid Blue(1)/Red(2) camp so PrepareRoomPlayerList renders them.
+        counts = Counter(c for c in settings.camps.values() if c in (1, 2))
         for player in updated.players:
+            if settings.camps.get(player.char_id) not in (1, 2):
+                new_camp = 1 if counts[1] <= counts[2] else 2
+                settings.camps[player.char_id] = new_camp
+                counts[new_camp] += 1
+                notices.append(struct.pack('<BBIB', 14, 0x28, player.char_id, new_camp))
             if player.char_id != cid and player.ready:
                 updated = self.registry.set_ready(player.char_id, False)
                 notices.append(struct.pack('<BBI', 14, 33, player.char_id))
@@ -728,7 +792,7 @@ class Rooms319:
                 or session.postauth_machine.phase != PHASE.PREPARE_ROOM):
             return []
         camp = payload[2]
-        if room.game_mode not in (1, 8) or camp not in (1, 2):
+        if camp not in (1, 2):
             return []
         if settings.camps.get(cid) == camp:
             return []

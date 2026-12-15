@@ -223,6 +223,9 @@ class P2EconomyBagShopMail319Test(unittest.IsolatedAsyncioTestCase):
     async def test_p2_03_mail_gift_attachment_anti_double_claim_and_passive_badge(self):
         a_cli, _, _ = await self._login_square_with_p2("p2_mail_a", "邮寄甲")
         b_cli, b_cid, _ = await self._login_square_with_p2("p2_mail_b", "收件乙")
+        # Drain unsolicited Square visibility frames (04/01 + 04/24) pushed to A when B entered Square
+        await asyncio.sleep(0.15)
+        await self._collect_until_ping(a_cli)
 
         # A gifts item 2007 (200 diamonds) to B via 06/2d
         await a_cli.send(self._build_buy_frame([(1, 1, 1, 1, 1, 0, MONEY_DIAMOND)], gift_to="收件乙", text="测试礼物"))

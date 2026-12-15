@@ -20,6 +20,7 @@ from server.myhero_319_p3 import P3Service319
 from server.myhero_319_p6_quests import P6QuestActivityService319
 from server.myhero_319_protocol import default_protocol319
 from server.myhero_319_rooms import Rooms319
+from server import myhero_319_scene as scene319
 from server.myhero_319_scene import MOVES
 from server.myhero_levels import LevelStore
 from server.myhero_wallets import WalletStore
@@ -259,10 +260,46 @@ class Game319(gw.GameHandshakeSession):
         self._loop = None
         self.list_changed = False
         self.pending_name = None
+        self._square_pos: tuple[float, float, float] = (0.0, 1.5, 0.0)
+
+    def _square_peers(self):
+        if not self.sessions_registry:
+            return []
+        out = []
+        for other in tuple(self.sessions_registry.values()):
+            if other is self:
+                continue
+            ocid = getattr(other, 'selected_character_id', None)
+            if ocid is None:
+                continue
+            if other.postauth_machine.phase != PHASE.SQUARE:
+                continue
+            if ocid in self.rooms319.members:
+                continue
+            out.append(other)
+        return out
+
+    def _broadcast_leave_square(self, cid: int | None) -> None:
+        if not self.push_p2_on_login or cid is None:
+            return
+        if cid in self.rooms319.members:
+            return
+        rem = struct.pack('<BBIb', 4, 2, cid, 0)
+        for peer in self._square_peers():
+            peer.pending_frames.append(rem)
+
+    def _square_actor_frames(self, cid: int, pos: tuple[float, float, float]) -> list[bytes]:
+        frames = [scene319.actor(cid, pos)]
+        if self.p2 is not None:
+            frames.append(self.p2.encode_scene_equips(cid, self.p2.store.list_items(cid)))
+        return frames
 
     def close(self):
         old_cid = self.selected_character_id
+        was_square = self.postauth_machine.phase == PHASE.SQUARE
         self.rooms319.leave(self, allow_battle_protect=self.push_p2_on_login)
+        if was_square:
+            self._broadcast_leave_square(old_cid)
         if self.p3 is not None:
             self.p3.on_disconnect(old_cid)
         super().close()
@@ -355,7 +392,10 @@ class Game319(gw.GameHandshakeSession):
             return [post.ServerTimeSyncCommand(time.time_ns() // 1_000_000).encode()]
         if payload == b'\x02\x08':
             old_cid = self.selected_character_id
+            was_square = machine.phase == PHASE.SQUARE
             self.rooms319.leave(self)
+            if was_square:
+                self._broadcast_leave_square(old_cid)
             self.pending_name = None
             self.selected_character_id = None
             self.authenticated_account = None
@@ -445,10 +485,23 @@ class Game319(gw.GameHandshakeSession):
                       maya_trial_frames=len(frames))
             return frames
         if payload == b'\x02\x06' and machine.phase in (PHASE.SQUARE, PHASE.PREPARE_ROOM, PHASE.HALL, PHASE.BATTLE_LOADING, PHASE.BATTLE):
+            if machine.phase == PHASE.SQUARE:
+                self._broadcast_leave_square(self.selected_character_id)
             return self.rooms319.hall(self)
-        if payload == b'\x02\x04' and machine.phase in (PHASE.HALL, PHASE.PREPARE_ROOM, PHASE.BATTLE_LOADING, PHASE.BATTLE):
+        if payload == b'\x02\x04' and machine.phase in (PHASE.SQUARE, PHASE.HALL, PHASE.PREPARE_ROOM, PHASE.BATTLE_LOADING, PHASE.BATTLE):
             self.rooms319.leave(self)
             return self._square()
+        if key in MOVES and machine.phase == PHASE.SQUARE and self.selected_character_id not in self.rooms319.members:
+            if self.push_p2_on_login:
+                try:
+                    _start, dest, _stamp, relayed = scene319.movement(payload, self.selected_character_id)
+                except (ValueError, struct.error):
+                    return []
+                if dest is not None:
+                    self._square_pos = (dest[0], dest[1] + 1.5, dest[2])
+                for peer in self._square_peers():
+                    peer.pending_frames.append(relayed)
+            return []
         if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x11', b'\x0e\x1b', b'\x0e\x20',
                                    b'\x0e\x26', b'\x0e\x27', b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
             return self.rooms319.handle(self, payload)
@@ -457,7 +510,9 @@ class Game319(gw.GameHandshakeSession):
             return self.rooms319.handle_combat(self, payload)
         if key in (b'\x04\x10', b'\x04\x11', b'\x04\x13', b'\x04\x1d', b'\x04\x2b',
                    b'\x04\x3d', b'\x04\x3e', b'\x04\x41', b'\x04\x72', b'\x04\x74',
-                   b'\x0e\x13', b'\x0e\x15', b'\x0e\x1c', b'\x0e\x47', b'\x0e\x4f'):
+                   b'\x0e\x13', b'\x0e\x15', b'\x0e\x1c', b'\x0e\x47', b'\x0e\x4f', b'\x0e\x66'):
+            if key == b'\x0e\x47' and machine.phase == PHASE.SQUARE:
+                self._broadcast_leave_square(self.selected_character_id)
             return self.rooms319.handle_world(self, payload)
         if self.p2 is not None and self.p2.handles(key):
             return self.p2.handle(self, payload)
@@ -497,11 +552,25 @@ class Game319(gw.GameHandshakeSession):
         self.postauth_machine.phase = PHASE.SQUARE
         self.postauth_machine.scene_sync_acked = False
         # Retain the previous square origin provisionally. No official spawn table recovered.
-        actor = post.ScenePlayerPosCommand(
-            char_id=self.selected_character_id, f32_at_12=18.0, f32_at_1a=3.0,
-            u32_at_1f=100, u32_at_23=100)
-        return [post.EnterSquareCommand(1).encode(), actor.encode(),
-                post.SceneSyncFinishCommand(1).encode()]
+        if not self.push_p2_on_login:
+            actor = post.ScenePlayerPosCommand(
+                char_id=self.selected_character_id, f32_at_12=18.0, f32_at_1a=3.0,
+                u32_at_1f=100, u32_at_23=100)
+            return [post.EnterSquareCommand(1).encode(), actor.encode(),
+                    post.SceneSyncFinishCommand(1).encode()]
+        peers = self._square_peers()
+        slot_idx = len(peers) % 8
+        sx = (slot_idx % 4 - 1.5) * 2.0
+        sz = (slot_idx // 4) * 2.0
+        self._square_pos = (sx, 1.5, sz)
+        self_frames = self._square_actor_frames(self.selected_character_id, self._square_pos)
+        frames = [post.EnterSquareCommand(1).encode(), *self_frames]
+        for peer in peers:
+            ppos = getattr(peer, '_square_pos', (0.0, 1.5, 0.0))
+            frames.extend(self._square_actor_frames(peer.selected_character_id, ppos))
+            peer.pending_frames.extend(self_frames)
+        frames.append(post.SceneSyncFinishCommand(1).encode())
+        return frames
 
 
 class Gateway319(gw.MyHeroGateway):

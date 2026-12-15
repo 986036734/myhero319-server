@@ -156,6 +156,7 @@ class BattleCombat319:
         camps: dict[int, int],
         spawns: dict[int, tuple[float, float, float]],
         *,
+        mode_type: int = 1,
         catalog: CombatCatalog319 | None = None,
         world_index: WorldIndex319 | None = None,
         water_immune_chars: set[int] | None = None,
@@ -163,6 +164,7 @@ class BattleCombat319:
     ):
         self.map_id = map_id
         self.map_filename = map_filename
+        self.mode_type = mode_type
         self.catalog = catalog or CombatCatalog319()
         self.world = world_index
         self.rng = rng or random.Random()
@@ -249,7 +251,7 @@ class BattleCombat319:
             for cid, target in self.combatants.items():
                 if cid == attacker_id or not target.alive:
                     continue
-                if attacker.camp and target.camp == attacker.camp and skill_id not in HEAL_SKILLS:
+                if self.mode_type in (1, 8, 15, 16) and attacker.camp and target.camp == attacker.camp and skill_id not in HEAL_SKILLS:
                     continue
                 pos = positions.get(cid)
                 if pos is not None and math.hypot(pos[0] - dest_x, pos[2] - dest_z) <= radius:
@@ -280,8 +282,8 @@ class BattleCombat319:
                 broadcast.append(self.encode_hp(target))
                 continue
 
-            # Friendly-fire guard in team modes
-            if attacker.camp and target.camp == attacker.camp and did != attacker_id:
+            # Friendly-fire guard in team modes only (FFA mode 2 allows hitting all players)
+            if self.mode_type in (1, 8, 15, 16) and attacker.camp and target.camp == attacker.camp and did != attacker_id:
                 continue
 
             blocked = bool(target.shielding and is_can_shield)

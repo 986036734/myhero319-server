@@ -116,11 +116,15 @@ class P4CombatReconnect319Test(unittest.IsolatedAsyncioTestCase):
         await b_cli.send(struct.pack("<BBIB", 14, 2, rid, 0))
         await self._collect_until_ping(b_cli)
         await b_cli.send(b"\x04\x1a")
-        await a_cli.receive()  # 0e/29 guest joined
+        await asyncio.sleep(0.15)
+        a_join = await self._collect_until_ping(a_cli)  # 0e/29 + 04/01 + 04/24 guest joined
+        self.assertTrue(any(f[:2] == b"\x0e\x29" for f in a_join))
 
         await b_cli.send(b"\x0e\x1b")
         await self._collect_until_ping(b_cli)
-        await a_cli.receive()  # 0e/1f ready
+        await asyncio.sleep(0.15)
+        a_ready = await self._collect_until_ping(a_cli)  # 0e/1f ready
+        self.assertTrue(any(f[:2] == b"\x0e\x1f" for f in a_ready))
 
         await a_cli.send(b"\x0e\x17")
         self.assertEqual((await a_cli.receive())[:2], b"\x0e\x33")

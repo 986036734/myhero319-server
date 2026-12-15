@@ -919,7 +919,7 @@ class P2Service319:
         fam, sub = key[0], key[1]
         if fam == 0x06 and sub in (0x04, 0x07, 0x08, 0x1B, 0x1E, 0x21, 0x24, 0x27, 0x2D):
             return True
-        if fam == 0x07 and sub in (0x0A, 0x30, 0x31, 0x48, 0x64, 0x65, 0x6A, 0x73, 0x79, 0x9C, 0x9D):
+        if fam == 0x07 and sub in (0x0A, 0x30, 0x31, 0x48, 0x60, 0x64, 0x65, 0x6A, 0x73, 0x79, 0x9C, 0x9D):
             return True
         if fam == 0x12 and sub in (0x01, 0x02, 0x03, 0x04, 0x05, 0x09, 0x0D):
             return True
@@ -1170,6 +1170,27 @@ class P2Service319:
                 struct.pack("<BBI", 7, 0x4B, vip.end_time_sec),
                 self.encode_package_capacities(vip.is_vip),
             ]
+        if sub == 0x60:  # C2S_RequestDailyDataCommmand -> 07/61 S2C_SendDailyDataCommand (UserDailyData PB)
+            cls = self.protos.get_message_class("command.userdata.UserDailyData")
+            role_lv = getattr(getattr(session.postauth_machine, "character", None), "level", 1) or 1
+            pb = cls(
+                initLevel=int(role_lv),
+                exp=0,
+                star=0,
+                blueStone=0,
+                killNum=0,
+                killedNum=0,
+                firstBloodTimes=0,
+                maxSerialKillNum=0,
+                revengeTimes=0,
+                gameShareTimes=0,
+                completeWarTimes=0,
+                handoverDayQuestNum=0,
+                freshLotteryTimes=0,
+                useCreamNum=0,
+                limitSerialKillNum=0,
+            ).SerializeToString()
+            return [struct.pack("<BBH", 7, 0x61, len(pb)) + pb]
         if sub == 0x64:  # C2S_RequestLoginSignRewardCommand (strictly 3.19 LoginSignReward.tbl32, ID 0 = 9401)
             return self._handle_daily_signin(account, char_id)
         if sub == 0x79:  # C2S_RequestBlueNewRewardCommand -> 07/7a (one-time newbie gift, zero real money)

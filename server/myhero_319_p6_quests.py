@@ -315,17 +315,29 @@ class P6QuestActivityService319:
 
     # ---- Wire Encoders ([原版已验证] 3.19 Protobuf + fixed headers) ----
 
-    def _build_quest_proto(self, q: dict[str, Any]):
+    def _quest_type_for_id(self, quest_id: int) -> int:
+        # 3.19 Quest.lua: type=1 GrowTaskList, type=2 Daily Challenge, type=3 Weekly PVE, type=4 Weekly PVP
+        if quest_id == 32001:
+            return 3
+        if quest_id == 32002:
+            return 4
+        if self.daily_defs and quest_id == self.daily_defs[0][0]:
+            return 1
+        return 2
+
+    def _build_quest_proto(self, q: dict[str, Any], *, quest_type: int | None = None):
         q_cls = self.protos.get_message_class("command.quest.QuestData")
         qb_cls = self.protos.get_message_class("command.quest.QuestBaseData")
         el_cls = self.protos.get_message_class("command.quest.ElementData")
         eb_cls = self.protos.get_message_class("command.quest.ElementBaseData")
         rw_cls = self.protos.get_message_class("command.quest.RewardData")
+        qtype = quest_type if quest_type is not None else int(q.get("quest_type") or self._quest_type_for_id(q["quest_id"]))
         rew = self.rewards_by_id.get(q["reward_id"], {})
+        title_prefix = {1: "成长任务", 2: "日常挑战", 3: "每周远征挑战", 4: "每周竞技挑战"}.get(qtype, "每日挑战")
         base = qb_cls(
             questID=q["quest_id"],
-            title=f"每日挑战 #{q['quest_id']}",
-            type=1,
+            title=f"{title_prefix} #{q['quest_id']}",
+            type=qtype,
             desc="完成一场 3.19 对局以推进任务并领取星币与活跃度奖励。",
             elementBaseData=[eb_cls(elementID=1, needType=1, needNum=q["need_num"], desc="完成对局")],
             rewardData=[rw_cls(
@@ -345,6 +357,21 @@ class P6QuestActivityService319:
             elementData=[el_cls(elementID=1, completedNum=q["completed_num"])],
             questBaseData=base.SerializeToString(),
         )
+
+    def encode_week_quest_data(self, char_id: int) -> bytes:
+        """Encode 16/17 S2C_SendWeekQuestDataCommand (type=3 PVE & type=4 PVP) for Quest.lua ChallengeTaskList."""
+        wk_cls = self.protos.get_message_class("command.quest.WeekQuestData")
+        pve_q = {"quest_id": 32001, "state": QUEST_STATE_ACCEPTED, "completed_num": 0, "need_num": 1, "reward_id": 1}
+        pvp_q = {"quest_id": 32002, "state": QUEST_STATE_ACCEPTED, "completed_num": 0, "need_num": 1, "reward_id": 1}
+        pb = wk_cls(
+            questDataPVE=self._build_quest_proto(pve_q, quest_type=3).SerializeToString(),
+            questDataPVP=self._build_quest_proto(pvp_q, quest_type=4).SerializeToString(),
+            buyPVEMoneyType=3,
+            buyPVEMoney=0,
+            buyPVPMoneyType=3,
+            buyPVPMoney=0,
+        ).SerializeToString()
+        return struct.pack("<BBH", 0x16, 0x17, len(pb)) + pb
 
     def encode_all_quests(self, quests: list[dict[str, Any]]) -> bytes:
         all_cls = self.protos.get_message_class("command.quest.AllQuestData")
@@ -411,6 +438,7 @@ class P6QuestActivityService319:
             _, opened, _ = self.store.get_active(char_id)
             return [
                 self.encode_all_quests(quests),
+                self.encode_week_quest_data(char_id),
                 self.encode_active_boxes(opened),
                 self.encode_all_activities(),
             ]
@@ -499,6 +527,9 @@ class P6QuestActivityService319:
                 reason="daily quest completion bonus",
             )
             return [self._wallet_frame(account), encode_system_message("已领取今日每日任务奖励 +150 星币")]
+
+        if sub in (0x14, 0x15, 0x16):  # Refresh quest hard / Reset Week PVE / Reset Week PVP
+            return [self.encode_week_quest_data(cid)]
 
         return []
 
