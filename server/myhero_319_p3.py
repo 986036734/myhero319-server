@@ -494,11 +494,11 @@ class P3Service319:
         fam, sub = key[0], key[1]
         if fam == 0x05 and sub in (0x03, 0x04):
             return True
-        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x23, 0x27):
+        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x1C, 0x23, 0x27, 0x33):
             return True
-        if fam == 0x0A and sub in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x14, 0x17, 0x19, 0x1B):
+        if fam == 0x0A and sub in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x14, 0x17, 0x19, 0x1B, 0x28):
             return True
-        if fam == 0x0E and sub in (0x0E, 0x25, 0x64):
+        if fam == 0x0E and sub in (0x0E, 0x25, 0x58, 0x5A, 0x5C, 0x5E, 0x60, 0x62, 0x64):
             return True
         if fam == 0x02 and sub == 0x15:
             return True
@@ -665,6 +665,37 @@ class P3Service319:
             ][:30]
             body = b"".join(self.encode_common_list_data(cid) for cid in hall_ids)
             return [struct.pack("<BBHH", 0x0D, 0x1B, 1, len(hall_ids)) + body]
+        if sub == 0x1C and len(payload) == 3:  # C2S_RequestSequenceCommand -> 0d/1d (152B SequenceUserData[])
+            seq_type = payload[2]
+            with self.store._connect() as db:
+                rows = db.execute(
+                    "SELECT c.char_id, COALESCE(l.level, 1) AS lv "
+                    "FROM characters c LEFT JOIN character_levels l ON l.char_id = c.char_id "
+                    "ORDER BY lv DESC, c.char_id ASC LIMIT 20"
+                ).fetchall()
+            body = b"".join(
+                self.encode_common_list_data(int(r[0]))
+                + struct.pack("<IIIIIIIIIH", int(r[1]) * 100, 0, 0, 0, 0, 0, 0, 0, 0, 1000)
+                for r in rows
+            )
+            return [struct.pack("<BBBH", 0x0D, 0x1D, seq_type, len(rows)) + body]
+        if sub == 0x33 and len(payload) == 7:  # C2S_RequestCommonMatchUserDataCommand -> 0d/34 (CommonMatchUserData PB)
+            target_id, open_type = struct.unpack_from("<IB", payload, 2)
+            prof = self.store.get_char_profile(target_id) or {"char_name": ""}
+            cls = self.protos.get_message_class("command.userdata.CommonMatchUserData")
+            msg = cls(
+                name=prof["char_name"],
+                commonEloValue=1000,
+                commonEloGroup=1,
+                commonEloRank=1,
+                winTimes=0,
+                drawTimes=0,
+                loseTimes=0,
+                runOffTimes=0,
+                maxCommonEloValue=1000,
+            )
+            pb = msg.SerializeToString()
+            return [struct.pack("<BBHB", 0x0D, 0x34, len(pb), open_type) + pb]
         if sub == 0x27:  # C2S_RequestRecommandUserListCommand -> 0d/28
             existing = {fid for fid, _ in self.store.list_friends(char_id)} | {char_id}
             rec_ids = [
@@ -869,6 +900,11 @@ class P3Service319:
             )
             return []
 
+        if sub == 0x28 and len(payload) == 6:  # C2S_RequestCancelJoinClubCommand
+            club_id, = struct.unpack_from("<I", payload, 2)
+            with self.store._connect() as db, db:
+                db.execute("DELETE FROM club_requests_319 WHERE club_id=? AND char_id=?", (club_id, char_id))
+            return [encode_system_message("已取消加入公会申请")]
         if sub == 0x1B and len(payload) == 6:  # C2S_AcceptInviteUserCommand
             club_id, = struct.unpack_from("<I", payload, 2)
             if self.store.join_club_direct(club_id, char_id):
@@ -879,6 +915,19 @@ class P3Service319:
     # ---- Family 0x0E Aux: Room Owner Info, Invite, Fast Select ----
 
     def _handle_room_aux(self, session: Any, char_id: int, sub: int, payload: bytes) -> list[bytes]:
+        if sub in (0x58, 0x5A, 0x5C, 0x5E, 0x60, 0x62):  # Room open/close bag/shop/mail icon broadcasts
+            notice = struct.pack("<BBI", 0x0E, sub + 1, char_id)
+            with self.rooms319.lock:
+                if char_id in self.rooms319.members:
+                    room = self.rooms319.registry.room_for_character(char_id)
+                    for p in room.players:
+                        if p.char_id != char_id:
+                            peer = self.rooms319.members.get(p.char_id)
+                            if peer is not None:
+                                peer.pending_frames.append(notice)
+                    return [notice]
+            return []
+
         if sub == 0x64 and len(payload) == 6:  # C2S_RequestRoomOwnerDataCommand -> 0e/65
             room_id, = struct.unpack_from("<I", payload, 2)
             with self.rooms319.lock:

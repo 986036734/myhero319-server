@@ -919,7 +919,7 @@ class P2Service319:
         fam, sub = key[0], key[1]
         if fam == 0x06 and sub in (0x04, 0x07, 0x08, 0x1B, 0x1E, 0x21, 0x24, 0x27, 0x2D):
             return True
-        if fam == 0x07 and sub in (0x0A, 0x30, 0x31, 0x48, 0x64, 0x65, 0x6A, 0x73, 0x9C, 0x9D):
+        if fam == 0x07 and sub in (0x0A, 0x30, 0x31, 0x48, 0x64, 0x65, 0x6A, 0x73, 0x79, 0x9C, 0x9D):
             return True
         if fam == 0x12 and sub in (0x01, 0x02, 0x03, 0x04, 0x05, 0x09, 0x0D):
             return True
@@ -1172,6 +1172,19 @@ class P2Service319:
             ]
         if sub == 0x64:  # C2S_RequestLoginSignRewardCommand (strictly 3.19 LoginSignReward.tbl32, ID 0 = 9401)
             return self._handle_daily_signin(account, char_id)
+        if sub == 0x79:  # C2S_RequestBlueNewRewardCommand -> 07/7a (one-time newbie gift, zero real money)
+            flags = self.store.list_func_used(char_id)
+            if (99, 779) in flags:
+                return [struct.pack("<BBB", 7, 0x7A, 1)]
+            self.store.add_func_used(char_id, 99, 779)
+            self.wallet_store.apply_for_account(
+                account, {"cash": 200},
+                operation_id=f"bluenew319_{char_id}",
+                reason="one-time newbie gift",
+            )
+            frames = [struct.pack("<BBB", 7, 0x7A, 0), self._wallet_frame(account)]
+            frames.extend(self.grant_item(char_id, 9401, 2))
+            return frames
         if sub == 0x9D and len(payload) == 6:  # C2S_RepairSignDayCommand
             day, = struct.unpack_from("<I", payload, 2)
             return self._handle_repair_signin(account, char_id, day)

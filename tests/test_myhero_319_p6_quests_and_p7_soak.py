@@ -207,6 +207,72 @@ class P6P7QuestsOpsSoak319Test(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("tx_319_protocol_violation", self.log_buf.getvalue())
 
+    async def test_p6_02_all_real_client_live_log_commands_zero_unmapped(self):
+        """Replay every real-client command observed in 2026-12-15 live VPS playtests: 0 unmapped_319 & 0 violations."""
+        protos = default_proto_registry319()
+        a_cli, a_id, _ = await self._login_select("live_a", "真机甲")
+        b_cli, b_id, _ = await self._login_select("live_b", "真机乙")
+
+        # 07/30 open window & 07/31 close window
+        await a_cli.send(struct.pack("<BBB", 7, 0x30, 1), struct.pack("<BBB", 7, 0x31, 1))
+        await self._collect_until_ping(a_cli)
+
+        # 07/79 newbie/nostalgia gift -> 07/7a result=0, then dup -> result=1
+        await a_cli.send(b"\x07\x79")
+        r1 = await self._collect_until_ping(a_cli)
+        self.assertTrue(any(f == b"\x07\x7a\x00" for f in r1))
+        await a_cli.send(b"\x07\x79")
+        r2 = await self._collect_until_ping(a_cli)
+        self.assertTrue(any(f == b"\x07\x7a\x01" for f in r2))
+
+        # 0d/1c leaderboard -> 0d/1d (5B + 152B * N)
+        await a_cli.send(struct.pack("<BBB", 0x0D, 0x1C, 1))
+        lb = await self._collect_until_ping(a_cli)
+        lb_pkt = next(f for f in lb if f[:2] == b"\x0d\x1d")
+        seq_type, cnt = struct.unpack_from("<BH", lb_pkt, 2)
+        self.assertEqual(seq_type, 1)
+        self.assertGreaterEqual(cnt, 2)
+        self.assertEqual(len(lb_pkt), 5 + 152 * cnt)
+
+        # 0d/33 common match profile -> 0d/34 (CommonMatchUserData PB)
+        await a_cli.send(struct.pack("<BBIB", 0x0D, 0x33, b_id, 1))
+        prof_f = await self._collect_until_ping(a_cli)
+        prof_pkt = next(f for f in prof_f if f[:2] == b"\x0d\x34")
+        pb_len, open_t = struct.unpack_from("<HB", prof_pkt, 2)
+        self.assertEqual(open_t, 1)
+        cm = protos.get_message_class("command.userdata.CommonMatchUserData")()
+        cm.ParseFromString(prof_pkt[5:5 + pb_len])
+        self.assertEqual(cm.name, "真机乙")
+
+        # 0a/28 cancel club join application
+        await a_cli.send(struct.pack("<BBI", 0x0A, 0x28, 1))
+        await self._collect_until_ping(a_cli)
+
+        # 0e/58, 0e/5a, 0e/5c, 0e/5e, 0e/60, 0e/62 room panel open/close broadcasts
+        await a_cli.send(b"\x02\x06")
+        await self._collect_until_ping(a_cli)
+        await b_cli.send(b"\x02\x06")
+        await self._collect_until_ping(b_cli)
+        opts = struct.pack("<HIIBBHB", 503, 1200, 6, 8, 0, 50, 0)
+        await a_cli.send(struct.pack("<BBB32s32s", 14, 0, 2, b"PanelRoom", b"") + opts)
+        rf = await self._collect_until_ping(a_cli)
+        rid, = struct.unpack_from("<I", next(f for f in rf if f[:2] == b"\x0e\x03"), 2)
+        await b_cli.send(struct.pack("<BBIB", 14, 2, rid, 0))
+        await self._collect_until_ping(b_cli)
+        await self._collect_until_ping(a_cli)
+        for sub in (0x58, 0x5A, 0x5C, 0x5E, 0x60, 0x62):
+            await a_cli.send(bytes([0x0E, sub]))
+        a_pan = await self._collect_until_ping(a_cli)
+        await asyncio.sleep(0.12)
+        b_pan = await self._collect_until_ping(b_cli)
+        for sub in (0x59, 0x5B, 0x5D, 0x5F, 0x61, 0x63):
+            expected = struct.pack("<BBI", 0x0E, sub, a_id)
+            self.assertIn(expected, a_pan)
+            self.assertIn(expected, b_pan)
+
+        self.assertNotIn("unmapped_319", self.log_buf.getvalue())
+        self.assertNotIn("tx_319_protocol_violation", self.log_buf.getvalue())
+
     async def test_p7_01_sqlite_hot_backup_and_invite_only_whitelist_cap_100(self):
         # 1) Verify <100 invite-only whitelist cap & enforcement
         wl_db = Path(self.tmp.name) / "invite.sqlite3"
