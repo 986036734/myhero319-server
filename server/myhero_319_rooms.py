@@ -547,7 +547,6 @@ class Rooms319:
                 priv_relive = {}
                 if pos is not None:
                     settings.current.positions[cid] = pos
-                    frames.append(scene319.actor(cid, pos))
                     c_obj = combat.combatants.get(cid)
                     if c_obj is not None:
                         sk = combat.catalog.skills_for_profession(c_obj.prof_id, c_obj.prof_level)
@@ -570,7 +569,7 @@ class Rooms319:
                 bc, priv_self = combat.handle_change_profession_level(cid)
                 return self._broadcast_battle(room, bc, {cid: priv_self}, exclude=cid)
             if key in (b'\x08\x24', b'\x0e\x77'):
-                bc, priv = combat.handle_suicide(cid)
+                bc, priv = combat.handle_suicide(cid, allow_during_invincible=(key == b'\x0e\x77'))
                 return self._broadcast_battle(room, bc, priv, exclude=cid)
             if key == b'\x08\x26':
                 bc = combat.handle_tree_form(cid, True)

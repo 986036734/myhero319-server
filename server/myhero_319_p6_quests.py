@@ -325,16 +325,14 @@ class P6QuestActivityService319:
             return 1
         return 2
 
-    def _build_quest_proto(self, q: dict[str, Any], *, quest_type: int | None = None):
-        q_cls = self.protos.get_message_class("command.quest.QuestData")
+    def _build_quest_base_proto(self, q: dict[str, Any], *, quest_type: int | None = None):
         qb_cls = self.protos.get_message_class("command.quest.QuestBaseData")
-        el_cls = self.protos.get_message_class("command.quest.ElementData")
         eb_cls = self.protos.get_message_class("command.quest.ElementBaseData")
         rw_cls = self.protos.get_message_class("command.quest.RewardData")
         qtype = quest_type if quest_type is not None else int(q.get("quest_type") or self._quest_type_for_id(q["quest_id"]))
         rew = self.rewards_by_id.get(q["reward_id"], {})
         title_prefix = {1: "成长任务", 2: "日常挑战", 3: "每周远征挑战", 4: "每周竞技挑战"}.get(qtype, "每日挑战")
-        base = qb_cls(
+        return qb_cls(
             questID=q["quest_id"],
             title=f"{title_prefix} #{q['quest_id']}",
             type=qtype,
@@ -350,6 +348,11 @@ class P6QuestActivityService319:
             needLevel=1,
             maxLevel=199,
         )
+
+    def _build_quest_proto(self, q: dict[str, Any], *, quest_type: int | None = None):
+        q_cls = self.protos.get_message_class("command.quest.QuestData")
+        el_cls = self.protos.get_message_class("command.quest.ElementData")
+        base = self._build_quest_base_proto(q, quest_type=quest_type)
         return q_cls(
             questID=q["quest_id"],
             state=q["state"],
@@ -359,13 +362,17 @@ class P6QuestActivityService319:
         )
 
     def encode_week_quest_data(self, char_id: int) -> bytes:
-        """Encode 16/17 S2C_SendWeekQuestDataCommand (type=3 PVE & type=4 PVP) for Quest.lua ChallengeTaskList."""
+        """Encode 16/17 S2C_SendWeekQuestDataCommand (type=3 PVE & type=4 PVP) for Quest.lua ChallengeTaskList.
+
+        Real 3.19 client parses WeekQuestData.questDataPVE / questDataPVP directly as QuestBaseData
+        (verified from 22:35 real-client exe log where QuestData's field #5 collided with QuestBaseData.desc).
+        """
         wk_cls = self.protos.get_message_class("command.quest.WeekQuestData")
         pve_q = {"quest_id": 32001, "state": QUEST_STATE_ACCEPTED, "completed_num": 0, "need_num": 1, "reward_id": 1}
         pvp_q = {"quest_id": 32002, "state": QUEST_STATE_ACCEPTED, "completed_num": 0, "need_num": 1, "reward_id": 1}
         pb = wk_cls(
-            questDataPVE=self._build_quest_proto(pve_q, quest_type=3).SerializeToString(),
-            questDataPVP=self._build_quest_proto(pvp_q, quest_type=4).SerializeToString(),
+            questDataPVE=self._build_quest_base_proto(pve_q, quest_type=3).SerializeToString(),
+            questDataPVP=self._build_quest_base_proto(pvp_q, quest_type=4).SerializeToString(),
             buyPVEMoneyType=3,
             buyPVEMoney=0,
             buyPVPMoneyType=3,

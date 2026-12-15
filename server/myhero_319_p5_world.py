@@ -823,6 +823,8 @@ class RestRoomService319:
         return [
             struct.pack("<BBHBQB", 4, 0x14, self.MAP_ID, 0, now_ms, 4),
             actor,
+            struct.pack("<BBIBB", 7, 0x0C, cid, 1, 1),
+            struct.pack("<BBIH", 8, 0x03, 1, 2),
             struct.pack("<BBI", 4, 0x7A, 24),
             struct.pack("<BBIBIIf", 4, 0x77, self.CAKE_NPC_ID, self.cake_level, self.cake_degree, self.need_degree, 1.0),
             b"\x0e\x48" + bytes(rest_user),

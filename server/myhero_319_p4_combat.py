@@ -382,15 +382,23 @@ class BattleCombat319:
         private = {victim.char_id: [self.encode_relive_options(5)]}
         return broadcast, private
 
-    def handle_suicide(self, char_id: int, *, skill_id: int = 0) -> tuple[list[bytes], dict[int, list[bytes]]]:
-        """Handle C2S 08/24 (cliff fall) or 0e/77 (stuck/kill-me)."""
+    def handle_suicide(
+        self, char_id: int, *, skill_id: int = 0, allow_during_invincible: bool = False
+    ) -> tuple[list[bytes], dict[int, list[bytes]]]:
+        """Handle C2S 08/24 (cliff fall) or 0e/77 (stuck/kill-me).
+
+        Ignore stale/in-flight 08/24 cliff-fall frames arriving during the 3s post-revive
+        invincibility grace window (Status 8) so reviving after a fall never re-kills immediately.
+        """
         victim = self.combatants.get(char_id)
         if victim is None or not victim.alive:
+            return [], {}
+        if not allow_during_invincible and STATUS_REVIVE_INVINCIBLE in victim.statuses:
             return [], {}
         return self._kill_combatant(victim, char_id, skill_id, time.monotonic())
 
     def handle_relive(self, char_id: int, now: float | None = None) -> tuple[list[bytes], tuple[float, float, float] | None]:
-        """Handle C2S 08/05 or automatic 5s respawn: emit 08/09, 04/1c NotifyUserRelive, 07/02 HP & 08/08 Status 8."""
+        """Handle C2S 08/05 or automatic 5s respawn: reposition first, then 08/09, 04/1c, 07/02 & Status 8."""
         c = self.combatants.get(char_id)
         if c is None or c.alive:
             return [], None
@@ -402,6 +410,7 @@ class BattleCombat319:
         c.statuses[STATUS_REVIVE_INVINCIBLE] = (char_id, t + 3.0, t + 999.0)
         pos = self.spawns.get(char_id, (0.0, 10.0, 0.0))
         frames = [
+            scene319.actor(char_id, pos),
             self.encode_remove_status(char_id, STATUS_DEAD),
             self.encode_relive(char_id),
             self.encode_hp(c),
@@ -536,11 +545,9 @@ class BattleCombat319:
             if not c.alive:
                 if c.dead_until > 0.0 and t >= c.dead_until:
                     relive_frames, pos = self.handle_relive(c.char_id, now=t)
+                    if pos is not None and positions is not None:
+                        positions[c.char_id] = pos
                     broadcast.extend(relive_frames)
-                    if pos is not None:
-                        if positions is not None:
-                            positions[c.char_id] = pos
-                        broadcast.append(scene319.actor(c.char_id, pos))
                     skills = self.catalog.skills_for_profession(c.prof_id, c.prof_level)
                     private.setdefault(c.char_id, []).append(self.encode_skills(skills))
                 continue

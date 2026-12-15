@@ -259,10 +259,12 @@ class Batch1LiveFixes319Test(unittest.IsolatedAsyncioTestCase):
 
     async def test_b1_cake_rest_room_channel_switch_and_exit_to_square(self):
         a, _cid_a, _ = await self._login_select("b1cake_a", "蛋糕侠")
-        # Enter Cake Rest Room 1
+        # Enter Cake Rest Room 1 (verify 04/14 + initial profession 07/0c & skill 08/03)
         await a.send(struct.pack("<BBI", 14, 0x47, 1))
         f1 = await self._collect_until_ping(a)
         self.assertTrue(any(f[:2] == b"\x04\x14" for f in f1))
+        self.assertTrue(any(f[:2] == b"\x07\x0c" for f in f1))
+        self.assertTrue(any(f[:2] == b"\x08\x03" for f in f1))
         # Switch to Rest Room 2 (0e/66)
         await a.send(struct.pack("<BBI", 14, 0x66, 2))
         f2 = await self._collect_until_ping(a)
@@ -296,15 +298,13 @@ class Batch1LiveFixes319Test(unittest.IsolatedAsyncioTestCase):
         wk_frame = next(f for f in boot_a if f[:2] == b"\x16\x17")
         wk_pb = protos.get_message_class("command.quest.WeekQuestData")()
         wk_pb.ParseFromString(wk_frame[4:])
-        qd_cls = protos.get_message_class("command.quest.QuestData")
-        pve_qd, pvp_qd = qd_cls(), qd_cls()
-        pve_qd.ParseFromString(wk_pb.questDataPVE)
-        pvp_qd.ParseFromString(wk_pb.questDataPVP)
         pve_qb, pvp_qb = qb_cls(), qb_cls()
-        pve_qb.ParseFromString(pve_qd.questBaseData)
-        pvp_qb.ParseFromString(pvp_qd.questBaseData)
+        pve_qb.ParseFromString(wk_pb.questDataPVE)
+        pvp_qb.ParseFromString(wk_pb.questDataPVP)
         self.assertEqual(pve_qb.type, 3)
         self.assertEqual(pvp_qb.type, 4)
+        self.assertIn("32001", pve_qb.title)
+        self.assertIn("32002", pvp_qb.title)
 
         # 2. 07/60 -> 07/61 UserDailyData
         await a.send(b"\x07\x60")
@@ -440,6 +440,11 @@ class Batch1LiveFixes319Test(unittest.IsolatedAsyncioTestCase):
         self.assertIn(struct.pack("<BBI", 4, 0x1C, cid_b), rev_res)
         self.assertTrue(any(f[:2] == b"\x08\x12" and struct.unpack_from("<H", f, 7)[0] == 8 for f in rev_res))
         self.assertTrue(any(f[:2] == b"\x04\x01" and struct.unpack_from("<I", f, 2)[0] == cid_b for f in rev_res))
+        # Stale/in-flight 08/24 (cliff fall) during 3s Status 8 invincibility must NOT insta-kill again!
+        await b.send(b"\x08\x24")
+        cliff_guard = await self._collect_until_ping(b)
+        self.assertTrue(combat.combatants[cid_b].alive)
+        self.assertFalse(any(f[:2] == b"\x04\x15" for f in cliff_guard))
         self._assert_zero_violations()
 
 

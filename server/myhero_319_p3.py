@@ -530,31 +530,69 @@ class P3Service319:
     def encode_match_team_user(self, char_id: int, expert_prof: int = 0) -> bytes:
         return self.encode_common_list_data(char_id) + struct.pack("<HB", 0, expert_prof & 0xFF)
 
-    def _encode_watched_data(self, char_id: int) -> bytes:
-        """Exact 16B command::relation::WatchedData: sex(B), flower(I), egg(I), elo(H), eloGroup(B), num(I)."""
-        prof = self.store.get_char_profile(char_id) or {"sex": 1}
-        flowers, eggs = 0, 0
-        elo_val, elo_grp = 1000, 2
-        if self.b3 is not None:
-            with self.b3.store._connect() as db:
-                row = db.execute("SELECT flowers, eggs FROM social_popularity_319 WHERE char_id=?", (char_id,)).fetchone()
-                if row:
-                    flowers, eggs = int(row[0]), int(row[1])
-            elo = self.b3.store.get_elo(char_id)
-            elo_val = elo["common_elo"]
-            elo_grp = self.b3.elo_group_for_value(elo_val)
-        return struct.pack("<BIIHBI", prof["sex"] & 0xFF, flowers, eggs, elo_val & 0xFFFF, elo_grp & 0xFF, 0)
-
-    def encode_user_data_0721(self, char_id: int) -> bytes:
-        """Exact 131B S2C_SendUserDataCommand (07/21: 113B BaseRoleInfoData + 16B WatchedData)."""
-        prof = self.store.get_char_profile(char_id) or {
+    def _read_user_snapshot(self, char_id: int) -> tuple[dict[str, Any], int, dict[str, int], int, int]:
+        """Single read-only SQLite snapshot for 07/21 & 0d/21 (avoids N*6 writes during Square fan-out)."""
+        prof = {
             "char_id": char_id, "char_name": f"Hero_{char_id}", "sex": 1,
             "level": 1, "vip_level": 0, "vip_type": 0, "club_name": "", "club_title": 0,
         }
-        label_id = self.b2.store.get_labels(char_id)[0] if self.b2 is not None else 0
-        elo = self.b3.store.get_elo(char_id) if self.b3 is not None else {
-            "wins": 0, "losses": 0, "draws": 0, "run_offs": 0
-        }
+        label_id = 0
+        elo = {"common_elo": 1000, "wins": 0, "losses": 0, "draws": 0, "run_offs": 0}
+        flowers, eggs = 0, 0
+        with self.store._connect() as db:
+            row = db.execute(
+                "SELECT c.char_id, c.char_name, c.sex, COALESCE(l.level, 1), "
+                "COALESCE(v.vip_level, 0), COALESCE(v.vip_type, 0), "
+                "COALESCE(cl.name, ''), COALESCE(cm.title, 0) "
+                "FROM characters c "
+                "LEFT JOIN character_levels l ON l.char_id = c.char_id "
+                "LEFT JOIN vip_state_319 v ON v.char_id = c.char_id "
+                "LEFT JOIN club_members_319 cm ON cm.char_id = c.char_id "
+                "LEFT JOIN clubs_319 cl ON cl.club_id = cm.club_id "
+                "WHERE c.char_id = ?",
+                (char_id,),
+            ).fetchone()
+            if row is not None:
+                prof = {
+                    "char_id": int(row[0]), "char_name": str(row[1]), "sex": int(row[2]),
+                    "level": int(row[3]), "vip_level": int(row[4]), "vip_type": int(row[5]),
+                    "club_name": str(row[6]), "club_title": int(row[7]),
+                }
+            if self.b2 is not None:
+                lrow = db.execute(
+                    "SELECT selected_label FROM user_labels_319 WHERE char_id=?", (char_id,)
+                ).fetchone()
+                if lrow is not None:
+                    label_id = int(lrow[0])
+            if self.b3 is not None:
+                erow = db.execute(
+                    "SELECT common_elo, wins, losses, draws, run_offs FROM player_elo_319 WHERE char_id=?",
+                    (char_id,),
+                ).fetchone()
+                if erow is not None:
+                    elo = {
+                        "common_elo": int(erow[0]), "wins": int(erow[1]), "losses": int(erow[2]),
+                        "draws": int(erow[3]), "run_offs": int(erow[4]),
+                    }
+                prow = db.execute(
+                    "SELECT flowers, eggs FROM social_popularity_319 WHERE char_id=?", (char_id,)
+                ).fetchone()
+                if prow is not None:
+                    flowers, eggs = int(prow[0]), int(prow[1])
+        return prof, label_id, elo, flowers, eggs
+
+    def _pack_watched_data(self, sex: int, flowers: int, eggs: int, elo_val: int) -> bytes:
+        """Exact 16B command::relation::WatchedData: sex(B), flower(I), egg(I), elo(H), eloGroup(B), num(I)."""
+        elo_grp = self.b3.elo_group_for_value(elo_val) if self.b3 is not None else 2
+        return struct.pack("<BIIHBI", sex & 0xFF, flowers, eggs, elo_val & 0xFFFF, elo_grp & 0xFF, 0)
+
+    def _encode_watched_data(self, char_id: int) -> bytes:
+        prof, _label, elo, flowers, eggs = self._read_user_snapshot(char_id)
+        return self._pack_watched_data(prof["sex"], flowers, eggs, elo["common_elo"])
+
+    def encode_user_data_0721(self, char_id: int) -> bytes:
+        """Exact 131B S2C_SendUserDataCommand (07/21: 113B BaseRoleInfoData + 16B WatchedData)."""
+        prof, label_id, elo, flowers, eggs = self._read_user_snapshot(char_id)
         has_club = bool(prof["club_name"])
         base = struct.pack(
             "<IB32sBHIIIIIIIHHB?B???32sHB",
@@ -574,7 +612,7 @@ class P3Service319:
             prof["club_title"] & 0xFFFF,
             1 if has_club else 0,
         )
-        return b"\x07\x21" + base + self._encode_watched_data(char_id)
+        return b"\x07\x21" + base + self._pack_watched_data(prof["sex"], flowers, eggs, elo["common_elo"])
 
     def encode_watched_user_data_0d21(self, char_id: int, watch_type: int = 0) -> bytes:
         """Exact 19B S2C_SendWatchedUserDataCommand (0d/21)."""
