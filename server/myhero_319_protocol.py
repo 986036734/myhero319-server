@@ -320,11 +320,16 @@ class ProtoRegistry319:
             self.pool.Add(fdp)
             self.files[fdp.name] = fdp
 
+        factory = None if hasattr(message_factory, "GetMessageClass") else message_factory.MessageFactory(self.pool)
         for fdp in parsed:
             fdesc = self.pool.FindFileByName(fdp.name)
             def _register_messages(msg_map):
                 for mdesc in msg_map.values():
-                    cls = message_factory.GetMessageClass(mdesc)
+                    cls = (
+                        message_factory.GetMessageClass(mdesc)
+                        if factory is None
+                        else factory.GetPrototype(mdesc)
+                    )
                     self.messages[mdesc.full_name] = cls
                     _register_messages(mdesc.nested_types_by_name)
             _register_messages(fdesc.message_types_by_name)
