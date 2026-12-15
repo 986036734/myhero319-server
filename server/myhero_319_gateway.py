@@ -16,6 +16,7 @@ from server import myhero_accounts as accounts
 from server import myhero_postauth_codec as post
 from server import myhero_characters as chars
 from server.myhero_319_p2 import P2Service319
+from server.myhero_319_p3 import P3Service319
 from server.myhero_319_protocol import default_protocol319
 from server.myhero_319_rooms import Rooms319
 from server.myhero_319_scene import MOVES
@@ -238,13 +239,14 @@ class Launcher319(gw.LauncherSession):
 class Game319(gw.GameHandshakeSession):
     """Reuse v3's account store, character store, tickets, TCP lifecycle and common codecs."""
 
-    def __init__(self, *args, rooms319, wallet319, p2_service=None, protocol319=None,
-                 quiet_movement_logs=False, push_p2_on_login=False, **kwargs):
+    def __init__(self, *args, rooms319, wallet319, p2_service=None, p3_service=None,
+                 protocol319=None, quiet_movement_logs=False, push_p2_on_login=False, **kwargs):
         super().__init__(*args, **kwargs)
         # Reuse the owner-checked wallet codec without initializing v3 shop/loot systems.
         self.wallet_store = wallet319
         self.rooms319 = rooms319
         self.p2 = p2_service
+        self.p3 = p3_service
         self.protocol319 = protocol319 or default_protocol319()
         self.quiet_movement_logs = quiet_movement_logs
         self.push_p2_on_login = push_p2_on_login
@@ -254,7 +256,10 @@ class Game319(gw.GameHandshakeSession):
         self.pending_name = None
 
     def close(self):
+        old_cid = self.selected_character_id
         self.rooms319.leave(self)
+        if self.p3 is not None:
+            self.p3.on_disconnect(old_cid)
         super().close()
 
     def poll(self):
@@ -341,11 +346,14 @@ class Game319(gw.GameHandshakeSession):
         if payload == b'\x02\x09':
             return [post.ServerTimeSyncCommand(time.time_ns() // 1_000_000).encode()]
         if payload == b'\x02\x08':
+            old_cid = self.selected_character_id
             self.rooms319.leave(self)
             self.pending_name = None
             self.selected_character_id = None
             self.authenticated_account = None
             machine.phase = PHASE.DISCONNECTED
+            if self.p3 is not None:
+                self.p3.on_disconnect(old_cid)
             return []
         if payload == b'\x03\x0a' and machine.phase in (
                 PHASE.AWAITING_CHAR_LIST, PHASE.CHAR_CREATE, PHASE.CHAR_SELECT):
@@ -409,6 +417,8 @@ class Game319(gw.GameHandshakeSession):
             total = sum(row['expNeeded'] for level, row in self.rooms319.catalog.levels.items()
                         if 1 <= level < role.level)
             sq = self._square()
+            if self.p3 is not None:
+                self.p3.notify_presence(role.char_id, True)
             head = [main_character(role, zone, level=role.level, required=need, total_exp=total),
                     struct.pack('<BB9I', 7, 3, *([0]*9)), self._wallet_snapshot()]
             if self.push_p2_on_login and self.p2 is not None:
@@ -431,6 +441,8 @@ class Game319(gw.GameHandshakeSession):
             return self.rooms319.handle(self, payload)
         if self.p2 is not None and self.p2.handles(key):
             return self.p2.handle(self, payload)
+        if self.p3 is not None and self.p3.handles(key):
+            return self.p3.handle(self, payload)
         insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
         self._log(logging.INFO, 'unmapped_319', command=key.hex(), length=len(payload),
                   command_name=insp.name, expected_size=insp.base_size, size_ok=insp.size_ok)
@@ -492,6 +504,11 @@ class Gateway319(gw.MyHeroGateway):
         self.protocol319 = default_protocol319()
         self.p2 = P2Service319(database, self.wallet319, online_lookup=self._session_by_char_id)
         self.rooms319 = Rooms319(maya_trial=acceptance)
+        self.p3 = P3Service319(
+            database, self.rooms319,
+            sessions_provider=lambda: list(self._sessions.values()),
+            session_by_char=self._session_by_char_id,
+        )
 
     def _session_by_char_id(self, char_id: int):
         for sess in tuple(self._sessions.values()):
@@ -523,7 +540,8 @@ class Gateway319(gw.MyHeroGateway):
                           self.config, self.logger, account_store=self.account_store,
                           auth_tickets=self.auth_tickets, character_store=self.character_store,
                           level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
-                          p2_service=self.p2, protocol319=self.protocol319, sessions_registry=self._sessions,
+                          p2_service=self.p2, p3_service=self.p3, protocol319=self.protocol319,
+                          sessions_registry=self._sessions,
                           quiet_movement_logs=self.quiet_movement_logs,
                           push_p2_on_login=self.push_p2_on_login)
         session._writer = writer
