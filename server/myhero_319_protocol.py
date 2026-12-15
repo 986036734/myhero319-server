@@ -346,7 +346,9 @@ class ProtoRegistry319:
         from google.protobuf.descriptor import FieldDescriptor as FD
 
         for fld in msg.DESCRIPTOR.fields:
-            if fld.is_repeated:
+            is_rep = (fld.label == FD.LABEL_REPEATED)
+            is_req = (fld.label == FD.LABEL_REQUIRED)
+            if is_rep:
                 if depth >= 2 and fld.type == FD.TYPE_MESSAGE:
                     continue
                 if fld.type == FD.TYPE_MESSAGE:
@@ -355,7 +357,7 @@ class ProtoRegistry319:
                 else:
                     getattr(msg, fld.name).append(_sample_scalar(fld))
             elif fld.type == FD.TYPE_MESSAGE:
-                if depth < 2 or fld.is_required:
+                if depth < 2 or is_req:
                     sub = getattr(msg, fld.name)
                     cls.populate_sample(sub, depth + 1)
             else:
