@@ -530,6 +530,56 @@ class P3Service319:
     def encode_match_team_user(self, char_id: int, expert_prof: int = 0) -> bytes:
         return self.encode_common_list_data(char_id) + struct.pack("<HB", 0, expert_prof & 0xFF)
 
+    def _encode_watched_data(self, char_id: int) -> bytes:
+        """Exact 16B command::relation::WatchedData: sex(B), flower(I), egg(I), elo(H), eloGroup(B), num(I)."""
+        prof = self.store.get_char_profile(char_id) or {"sex": 1}
+        flowers, eggs = 0, 0
+        elo_val, elo_grp = 1000, 2
+        if self.b3 is not None:
+            with self.b3.store._connect() as db:
+                row = db.execute("SELECT flowers, eggs FROM social_popularity_319 WHERE char_id=?", (char_id,)).fetchone()
+                if row:
+                    flowers, eggs = int(row[0]), int(row[1])
+            elo = self.b3.store.get_elo(char_id)
+            elo_val = elo["common_elo"]
+            elo_grp = self.b3.elo_group_for_value(elo_val)
+        return struct.pack("<BIIHBI", prof["sex"] & 0xFF, flowers, eggs, elo_val & 0xFFFF, elo_grp & 0xFF, 0)
+
+    def encode_user_data_0721(self, char_id: int) -> bytes:
+        """Exact 131B S2C_SendUserDataCommand (07/21: 113B BaseRoleInfoData + 16B WatchedData)."""
+        prof = self.store.get_char_profile(char_id) or {
+            "char_id": char_id, "char_name": f"Hero_{char_id}", "sex": 1,
+            "level": 1, "vip_level": 0, "vip_type": 0, "club_name": "", "club_title": 0,
+        }
+        label_id = self.b2.store.get_labels(char_id)[0] if self.b2 is not None else 0
+        elo = self.b3.store.get_elo(char_id) if self.b3 is not None else {
+            "wins": 0, "losses": 0, "draws": 0, "run_offs": 0
+        }
+        has_club = bool(prof["club_name"])
+        base = struct.pack(
+            "<IB32sBHIIIIIIIHHB?B???32sHB",
+            char_id,
+            prof["sex"] & 0xFF,
+            post.encode_fixed_cstring(prof["char_name"], 32, encoding="utf-8"),
+            0,  # nickNameColor
+            min(65535, prof["level"]),
+            elo["wins"], elo["losses"], elo["draws"],
+            elo["wins"] + elo["losses"] + elo["draws"], elo["run_offs"],
+            0, 0,  # killNum, killedNum
+            label_id & 0xFFFF,
+            min(65535, prof["vip_level"]),
+            prof["vip_type"] & 0xFF,
+            False, 0, False, False, has_club,
+            post.encode_fixed_cstring(prof["club_name"], 32, encoding="utf-8"),
+            prof["club_title"] & 0xFFFF,
+            1 if has_club else 0,
+        )
+        return b"\x07\x21" + base + self._encode_watched_data(char_id)
+
+    def encode_watched_user_data_0d21(self, char_id: int, watch_type: int = 0) -> bytes:
+        """Exact 19B S2C_SendWatchedUserDataCommand (0d/21)."""
+        return struct.pack("<BBB", 0x0D, 0x21, watch_type & 0xFF) + self._encode_watched_data(char_id)
+
     # ---- Passive online/offline presence notifications (0d/25) ----
 
     def notify_presence(self, char_id: int, is_online: bool) -> None:
@@ -570,7 +620,7 @@ class P3Service319:
         fam, sub = key[0], key[1]
         if fam == 0x05 and sub in (0x03, 0x04):
             return True
-        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x0F, 0x12, 0x14, 0x17, 0x1C, 0x23, 0x27, 0x33):
+        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x0F, 0x12, 0x14, 0x17, 0x1C, 0x20, 0x23, 0x27, 0x33):
             return True
         if fam == 0x0A and sub in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x14, 0x17, 0x19, 0x1B, 0x20, 0x28):
             return True
@@ -751,6 +801,11 @@ class P3Service319:
             target_id, = struct.unpack_from("<I", payload, 2)
             self.store.remove_fighter(char_id, target_id)
             return [struct.pack("<BBI", 0x0D, 0x18, target_id)]
+        if sub == 0x20 and len(payload) == 6:  # C2S_RequestWatchedUserDataCommand -> 07/21 + 0d/21
+            target_id, = struct.unpack_from("<I", payload, 2)
+            if self.store.get_char_profile(target_id) is None:
+                return []
+            return [self.encode_user_data_0721(target_id), self.encode_watched_user_data_0d21(target_id, 0)]
         if sub == 0x23:  # C2S_RequestHallUserListCommand -> 0d/1b
             hall_ids = [
                 s.selected_character_id for s in self.sessions_provider()

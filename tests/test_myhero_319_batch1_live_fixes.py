@@ -356,6 +356,92 @@ class Batch1LiveFixes319Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ren_name_f[2:].split(b"\0", 1)[0].decode("utf-8"), "新勇士公会")
         self._assert_zero_violations()
 
+    async def test_b1_2218_playtest_hotfixes_auto_respawn_rest_lock_0721_0d20_and_start_tip(self):
+        a, cid_a, _ = await self._login_select("b1hf_a", "复活甲")
+        b, cid_b, boot_b = await self._login_select("b1hf_b", "复活乙")
+
+        # 1. Square peer B receives 07/21 (131B) for A BEFORE 04/01 -> eliminates '缺失基本数据!'
+        b_0721 = [f for f in boot_b if f[:2] == b"\x07\x21"]
+        self.assertTrue(any(len(f) == 131 and struct.unpack_from("<I", f, 2)[0] == cid_a for f in b_0721))
+
+        # 2. 0d/20 C2S_RequestWatchedUserDataCommand -> 07/21 (131B) + 0d/21 (19B)
+        await a.send(struct.pack("<BBI", 0x0D, 0x20, cid_b))
+        w_res = await self._collect_until_ping(a)
+        self.assertTrue(any(f[:2] == b"\x07\x21" and len(f) == 131 for f in w_res))
+        self.assertTrue(any(f[:2] == b"\x0d\x21" and len(f) == 19 for f in w_res))
+
+        # 3. Enter Hall, create Maya room, guest joins (not ready) -> host clicks Start -> valid 05/09 tip (no 0e1a!)
+        await a.send(b"\x02\x06")
+        await self._collect_until_ping(a)
+        await b.send(b"\x02\x06")
+        await self._collect_until_ping(b)
+        map_raw = struct.pack("<HIIBBHB", 3, 1200, 6, 1, 0, 0, 0)
+        await a.send(struct.pack("<BBB32s32s", 14, 0, 2, post.encode_fixed_cstring("复活测试房", 32, encoding="utf8"), b"") + map_raw)
+        a_prep = await self._collect_until_ping(a)
+        rid, = struct.unpack_from("<I", next(f for f in a_prep if f[:2] == b"\x0e\x03"), 2)
+        await b.send(struct.pack("<BBIB", 14, 2, rid, 0))
+        await self._collect_until_ping(b)
+        await a.send(b"\x04\x1a")
+        await self._collect_until_ping(a)
+        await b.send(b"\x04\x1a")
+        await self._collect_until_ping(b)
+
+        await a.send(b"\x0e\x17")  # Guest not ready yet -> must send 05/09, NOT 0e/1a!
+        not_ready_res = await self._collect_until_ping(a)
+        self.assertTrue(any(f[:2] == b"\x05\x09" for f in not_ready_res))
+        self.assertFalse(any(f[:2] == b"\x0e\x1a" for f in not_ready_res))
+
+        # Ready + start + load complete -> enter BATTLE
+        await b.send(b"\x0e\x1b")
+        await self._collect_until_ping(b)
+        await asyncio.sleep(0.15)
+        await self._collect_until_ping(a)
+        await a.send(b"\x0e\x17")
+        await self._collect_until_ping(a)
+        await asyncio.sleep(0.15)
+        await self._collect_until_ping(b)
+        await a.send(struct.pack("<BBH", 14, 0x37, 3))
+        await self._collect_until_ping(a)
+        await b.send(struct.pack("<BBH", 14, 0x37, 3))
+        await self._collect_until_ping(b)
+        await asyncio.sleep(0.15)
+        await self._collect_until_ping(a)
+
+        # 4. Target lock (04/0d -> 04/0c) & unlock (04/0e -> 04/0f)
+        await a.send(struct.pack("<BBII", 4, 0x0D, 1, cid_b))
+        lk_res = await self._collect_until_ping(a)
+        self.assertIn(struct.pack("<BBIII", 4, 0x0C, cid_a, 1, cid_b), lk_res)
+        await a.send(b"\x04\x0e")
+        ulk_res = await self._collect_until_ping(a)
+        self.assertIn(struct.pack("<BBI", 4, 0x0F, cid_a), ulk_res)
+
+        # 5. Rest HP regen (08/1d -> Status 11 via 08/12, tick heals, 08/1e -> remove Status 11 via 08/09 + 07/8d)
+        room = self.gateway.rooms319.registry.room_for_character(cid_a)
+        combat = self.gateway.rooms319.settings[room.room_id].current.combat
+        combat.combatants[cid_a].cur_hp = 50
+        await a.send(b"\x08\x1d")
+        rest_on = await self._collect_until_ping(a)
+        self.assertTrue(any(f[:2] == b"\x08\x12" and struct.unpack_from("<H", f, 7)[0] == 11 for f in rest_on))
+        await a.send(b"\x08\x1e")
+        rest_off = await self._collect_until_ping(a)
+        self.assertTrue(any(f[:2] == b"\x08\x09" and struct.unpack_from("<H", f, 7)[0] == 11 for f in rest_off))
+        self.assertTrue(any(f[:2] == b"\x07\x8d" for f in rest_off))
+
+        # 6. Auto-respawn after death! Kill B via suicide (0e/77), fast-forward dead_until -> tick auto-revives with 04/1c + 07/02 + Status 8 + 04/01!
+        await b.send(b"\x0e\x77")
+        die_res = await self._collect_until_ping(b)
+        self.assertTrue(any(f[:2] == b"\x04\x15" for f in die_res))
+        self.assertFalse(combat.combatants[cid_b].alive)
+        combat.combatants[cid_b].dead_until = 1.0  # trigger immediate auto-respawn on next 0.25s server tick
+        await asyncio.sleep(0.4)
+        rev_res = await self._collect_until_ping(b)
+        self.assertTrue(combat.combatants[cid_b].alive)
+        self.assertEqual(combat.combatants[cid_b].cur_hp, combat.combatants[cid_b].max_hp)
+        self.assertIn(struct.pack("<BBI", 4, 0x1C, cid_b), rev_res)
+        self.assertTrue(any(f[:2] == b"\x08\x12" and struct.unpack_from("<H", f, 7)[0] == 8 for f in rev_res))
+        self.assertTrue(any(f[:2] == b"\x04\x01" and struct.unpack_from("<I", f, 2)[0] == cid_b for f in rev_res))
+        self._assert_zero_violations()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -229,7 +229,7 @@ class B4MechanicsService319:
         fam, sub = key[0], key[1]
         if fam == 0x07 and sub == 0x3F:
             return True
-        if fam == 0x04 and sub in (0x25, 0x26, 0x42, 0x43, 0x5F, 0x61, 0x6C, 0x7C, 0x7F, 0x81, 0xAC):
+        if fam == 0x04 and sub in (0x0D, 0x0E, 0x25, 0x26, 0x42, 0x43, 0x5F, 0x61, 0x6C, 0x7C, 0x7F, 0x81, 0xAC):
             return True
         if fam == 0x09 and sub == 0x03:
             return True
@@ -284,6 +284,13 @@ class B4MechanicsService319:
         return list(frames) if include_self else []
 
     def _handle_scene_gizmo(self, session: Any, cid: int, sub: int, payload: bytes) -> list[bytes]:
+        if sub == 0x0D and len(payload) == 10:  # C2S_RequestUserLockUserCommand -> 04/0c
+            target_type, target_id = struct.unpack_from("<II", payload, 2)
+            return self._broadcast_peers(session, cid, [struct.pack("<BBIII", 4, 0x0C, cid, target_type, target_id)])
+
+        if sub == 0x0E:  # C2S_RequestUserUnLockUserCommand -> 04/0f
+            return self._broadcast_peers(session, cid, [struct.pack("<BBI", 4, 0x0F, cid)])
+
         if sub == 0xAC and len(payload) == 4:  # C2S_RequestPlayFacialActionCommand -> 04/ad
             action_id, = struct.unpack_from("<H", payload, 2)
             row = self.chat_motions.get(action_id)

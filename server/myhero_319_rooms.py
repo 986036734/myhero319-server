@@ -15,6 +15,7 @@ from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
 from server.myhero_319_map_editor import AdminMapEditor319, MapLayoutStore319
 from server.myhero_319_maya import preview_frames
+from server.myhero_319_p2 import encode_system_message
 from server.myhero_319_p4_combat import BattleCombat319, ENTITY_NPC, OFFLINE_PROTECT_SECONDS
 from server.myhero_319_p5_world import (
     BattleWorld319,
@@ -329,6 +330,8 @@ class Rooms319:
             machine = self.members[player.char_id].postauth_machine
             if (machine.phase != PHASE.PREPARE_ROOM or not machine.scene_sync_acked
                     or (player.char_id != room.host_char_id and not player.ready)):
+                if self.full_p5_world:
+                    return [encode_system_message("请等待房间内所有玩家准备就绪后再开始游戏")]
                 return [b'\x0e\x1a']
         # Resolve random map IDs (9000/9001/9002) to concrete maps on battle start
         eff_map_id = {9000: 3, 9001: 101, 9002: 503}.get(room.map_id, room.map_id)
@@ -469,7 +472,7 @@ class Rooms319:
                 dt = now - settings.current.last_tick_mono if settings.current.last_tick_mono > 0 else 0.25
                 settings.current.last_tick_mono = now
                 if settings.current.combat is not None:
-                    bc, priv = settings.current.combat.tick(now)
+                    bc, priv = settings.current.combat.tick(now, positions=settings.current.positions)
                     self._broadcast_battle(room, bc, priv)
                 if settings.current.world is not None:
                     w = settings.current.world
@@ -541,10 +544,21 @@ class Rooms319:
                 return self._broadcast_battle(room, bc, priv, exclude=cid)
             if key == b'\x08\x05':
                 frames, pos = combat.handle_relive(cid)
+                priv_relive = {}
                 if pos is not None:
                     settings.current.positions[cid] = pos
                     frames.append(scene319.actor(cid, pos))
-                return self._broadcast_battle(room, frames, {}, exclude=cid)
+                    c_obj = combat.combatants.get(cid)
+                    if c_obj is not None:
+                        sk = combat.catalog.skills_for_profession(c_obj.prof_id, c_obj.prof_level)
+                        priv_relive[cid] = [combat.encode_skills(sk)]
+                return self._broadcast_battle(room, frames, priv_relive, exclude=cid)
+            if key == b'\x08\x1d':
+                bc = combat.handle_rest(cid, True)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x08\x1e':
+                bc = combat.handle_rest(cid, False)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
             if key == b'\x08\x16' and len(payload) == 4:
                 skill_id, = struct.unpack_from('<H', payload, 2)
                 bc = [struct.pack('<BBIBHB', 8, 0x17, cid, 1, skill_id, 1)]
@@ -750,10 +764,16 @@ class Rooms319:
                     and peer.postauth_machine.scene_sync_acked):
                 peer.pending_frames.append(frame)
         if machine.phase == PHASE.BATTLE and not turn and settings.current and settings.current.combat is not None:
+            extra_frames = []
+            c_obj = settings.current.combat.combatants.get(cid)
+            if c_obj is not None and c_obj.resting:
+                extra_frames.extend(settings.current.combat.handle_rest(cid, False))
             water_frames = settings.current.combat.check_water_hazard(cid, start[0], start[1], start[2])
             if water_frames:
-                self._broadcast_battle(room, water_frames, {}, exclude=cid)
-                return [frame, *water_frames]
+                extra_frames.extend(water_frames)
+            if extra_frames:
+                self._broadcast_battle(room, extra_frames, {}, exclude=cid)
+                return [frame, *extra_frames]
         return [] if turn else [frame]
 
     def _set_map(self, session, room, settings, payload):

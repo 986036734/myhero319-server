@@ -387,30 +387,47 @@ class P6QuestActivityService319:
     def encode_active_boxes(opened: list[int]) -> bytes:
         return struct.pack("<BBH", 7, 0x81, len(opened)) + b"".join(struct.pack("<H", b) for b in opened)
 
+    @staticmethod
+    def _pb_varint(val: int) -> bytes:
+        out = bytearray()
+        v = val
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    @classmethod
+    def _pb_len_field(cls, field_num: int, data: bytes) -> bytes:
+        tag = (field_num << 3) | 2
+        return cls._pb_varint(tag) + cls._pb_varint(len(data)) + data
+
     def encode_all_activities(self) -> bytes:
-        all_cls = self.protos.get_message_class("command.activity.AllActivtyData")
-        item_cls = self.protos.get_message_class("command.activity.ActivityListData")
         base_cls = self.protos.get_message_class("command.activity.ActivityListBaseData")
-        entries = []
+        raw_all = bytearray()
         for idx, act in enumerate(FREE_ACTIVITIES, start=1):
-            base = base_cls(
+            base_bytes = base_cls(
                 id=act["id"],
                 icon=act["icon"],
                 timeType=1,
                 showPriority=idx,
                 tipsInfo=act["tipsInfo"],
                 activityType=1,
-            )
-            entries.append(item_cls(baseData=base.SerializeToString().decode("latin1"), isOpen=True))
-        pb = all_cls(activityList=entries).SerializeToString()
+            ).SerializeToString()
+            # ActivityListData: field 1 = baseData (raw serialized PB), field 2 = isOpen (varint 1)
+            item_bytes = self._pb_len_field(1, base_bytes) + b"\x10\x01"
+            raw_all.extend(self._pb_len_field(1, item_bytes))
+        pb = bytes(raw_all)
         return struct.pack("<BBI", 0x0F, 0x01, len(pb)) + pb
 
     def encode_activity_detail(self, act: dict[str, Any]) -> bytes:
-        det_cls = self.protos.get_message_class("command.activity.ActivityDetailData")
         base_cls = self.protos.get_message_class("command.activity.ActivityBaseData")
         rew_cls = self.protos.get_message_class("command.activity.ActivityReward")
         ri_cls = self.protos.get_message_class("command.activity.RewardItem")
-        base = base_cls(
+        base_bytes = base_cls(
             id=act["id"],
             name=act["name"],
             timeDesc=act["timeDesc"],
@@ -426,8 +443,9 @@ class P6QuestActivityService319:
             ),
             needLevel=1,
             maxEffectTimes=1,
-        )
-        pb = det_cls(baseData=base.SerializeToString().decode("latin1")).SerializeToString()
+        ).SerializeToString()
+        # ActivityDetailData: field 1 = baseData (raw serialized PB, avoids latin1 UTF-8 double-encoding)
+        pb = self._pb_len_field(1, base_bytes)
         return struct.pack("<BBI", 0x0F, 0x08, len(pb)) + pb
 
     # ---- Login Bootstrap & Cross-Module P5 Match Hook ----

@@ -294,8 +294,11 @@ class Game319(gw.GameHandshakeSession):
         for peer in self._square_peers():
             peer.pending_frames.append(rem)
 
-    def _square_actor_frames(self, cid: int, pos: tuple[float, float, float]) -> list[bytes]:
-        frames = [scene319.actor(cid, pos)]
+    def _square_actor_frames(self, cid: int, pos: tuple[float, float, float], *, include_user_data: bool = False) -> list[bytes]:
+        frames: list[bytes] = []
+        if include_user_data and self.p3 is not None:
+            frames.append(self.p3.encode_user_data_0721(cid))
+        frames.append(scene319.actor(cid, pos))
         if self.p2 is not None:
             frames.append(self.p2.encode_scene_equips(cid, self.p2.store.list_items(cid)))
         return frames
@@ -514,7 +517,7 @@ class Game319(gw.GameHandshakeSession):
                                    b'\x0e\x26', b'\x0e\x27', b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
             return self.rooms319.handle(self, payload)
         if key in (b'\x08\x01', b'\x08\x05', b'\x08\x16', b'\x08\x18', b'\x08\x1c',
-                   b'\x08\x24', b'\x08\x26', b'\x08\x27', b'\x08\x29', b'\x08\x2a', b'\x0e\x77'):
+                   b'\x08\x1d', b'\x08\x1e', b'\x08\x24', b'\x08\x26', b'\x08\x27', b'\x08\x29', b'\x08\x2a', b'\x0e\x77'):
             return self.rooms319.handle_combat(self, payload)
         if key in (b'\x04\x10', b'\x04\x11', b'\x04\x13', b'\x04\x1d', b'\x04\x2b',
                    b'\x04\x3d', b'\x04\x3e', b'\x04\x41', b'\x04\x72', b'\x04\x74',
@@ -577,12 +580,13 @@ class Game319(gw.GameHandshakeSession):
         sx = (slot_idx % 4 - 1.5) * 2.0
         sz = (slot_idx // 4) * 2.0
         self._square_pos = (sx, 1.5, sz)
-        self_frames = self._square_actor_frames(self.selected_character_id, self._square_pos)
+        self_frames = self._square_actor_frames(self.selected_character_id, self._square_pos, include_user_data=False)
+        self_peer_frames = self._square_actor_frames(self.selected_character_id, self._square_pos, include_user_data=True)
         frames = [post.EnterSquareCommand(1).encode(), *self_frames]
         for peer in peers:
             ppos = getattr(peer, '_square_pos', (0.0, 1.5, 0.0))
-            frames.extend(self._square_actor_frames(peer.selected_character_id, ppos))
-            peer.pending_frames.extend(self_frames)
+            frames.extend(self._square_actor_frames(peer.selected_character_id, ppos, include_user_data=True))
+            peer.pending_frames.extend(self_peer_frames)
         frames.append(post.SceneSyncFinishCommand(1).encode())
         return frames
 

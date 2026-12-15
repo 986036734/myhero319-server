@@ -63,7 +63,7 @@ def clock_frames(mode, seconds, bouts, lives, bout_seconds, now):
     # The remaining protection time was 19 in four player logs. 20 seconds
     # from initialization is a provisional policy, not a captured timestamp.
     frames = [encode_runoff_cooldown_s2c(now+20)]
-    ready = now+5
+    ready = now+8
     end = ready + (seconds or bout_seconds)
     if mode == 2:
         frames.append(encode_game_time_sync_s2c(now, ready, end, subcmd=0x36))

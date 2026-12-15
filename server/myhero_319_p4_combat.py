@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from server import myhero_postauth_codec as post
+from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
 from server.myhero_319_world_index import WorldIndex319
 
@@ -32,6 +33,8 @@ ENTITY_NPC = 2
 STATUS_DEAD = 2
 STATUS_WATER = 3
 STATUS_STUN_GENERIC = 6
+STATUS_REVIVE_INVINCIBLE = 8
+STATUS_REST = 11
 STATUS_BURN_BASE = 303
 STATUS_DRAIN_A = 345
 STATUS_FARMER_STUN = 346
@@ -122,6 +125,7 @@ class Combatant319:
     alive: bool = True
     shielding: bool = False
     tree_form: bool = False
+    resting: bool = False
     in_water: bool = False
     water_immune: bool = False
     dead_until: float = 0.0
@@ -209,6 +213,10 @@ class BattleCombat319:
         return struct.pack("<BBIIBI", 4, 0x4D, attacker_id, defender_id, kill_type, skill_id)
 
     @staticmethod
+    def encode_relive(char_id: int) -> bytes:
+        return struct.pack("<BBI", 4, 0x1C, char_id)
+
+    @staticmethod
     def encode_relive_options(wait_sec: int = 5) -> bytes:
         return struct.pack("<BBBBHH", 8, 0x0C, 1, 1, wait_sec, 0)
 
@@ -266,6 +274,9 @@ class BattleCombat319:
         private: dict[int, list[bytes]] = {}
         total_drain_heal = 0
 
+        if attacker.resting:
+            broadcast.extend(self.handle_rest(attacker_id, False))
+
         for did, dtype in explicit_defs:
             if dtype != ENTITY_USER or did not in self.combatants:
                 continue
@@ -285,6 +296,14 @@ class BattleCombat319:
             # Friendly-fire guard in team modes only (FFA mode 2 allows hitting all players)
             if self.mode_type in (1, 8, 15, 16) and attacker.camp and target.camp == attacker.camp and did != attacker_id:
                 continue
+
+            # Revive invincibility (Status 8: 无敌金身) ignores damage and debuffs
+            if STATUS_REVIVE_INVINCIBLE in target.statuses:
+                def_results.append(struct.pack("<IB?IH", did, ENTITY_USER, True, 0, 1))
+                continue
+
+            if target.resting:
+                broadcast.extend(self.handle_rest(did, False))
 
             blocked = bool(target.shielding and is_can_shield)
             raw_dmg = max(5, attacker.attack + (skill_lv * 4) - target.defence // 2)
@@ -346,6 +365,7 @@ class BattleCombat319:
         victim.cur_hp = 0
         victim.shielding = False
         victim.tree_form = False
+        victim.resting = False
         victim.dead_until = now + 5.0
         victim.deaths += 1
         victim.statuses.clear()
@@ -369,20 +389,46 @@ class BattleCombat319:
             return [], {}
         return self._kill_combatant(victim, char_id, skill_id, time.monotonic())
 
-    def handle_relive(self, char_id: int) -> tuple[list[bytes], tuple[float, float, float] | None]:
-        """Handle C2S 08/05 (relive request)."""
+    def handle_relive(self, char_id: int, now: float | None = None) -> tuple[list[bytes], tuple[float, float, float] | None]:
+        """Handle C2S 08/05 or automatic 5s respawn: emit 08/09, 04/1c NotifyUserRelive, 07/02 HP & 08/08 Status 8."""
         c = self.combatants.get(char_id)
         if c is None or c.alive:
             return [], None
+        t = time.monotonic() if now is None else now
         c.alive = True
         c.cur_hp = c.max_hp
+        c.resting = False
         c.statuses.clear()
+        c.statuses[STATUS_REVIVE_INVINCIBLE] = (char_id, t + 3.0, t + 999.0)
         pos = self.spawns.get(char_id, (0.0, 10.0, 0.0))
         frames = [
             self.encode_remove_status(char_id, STATUS_DEAD),
+            self.encode_relive(char_id),
             self.encode_hp(c),
+            self.encode_add_status(char_id, STATUS_REVIVE_INVINCIBLE, char_id, 3),
         ]
         return frames, pos
+
+    def handle_rest(self, char_id: int, active: bool) -> list[bytes]:
+        """Handle C2S 08/1d (start sit/rest HP regen, Status 11) and 08/1e (end rest)."""
+        c = self.combatants.get(char_id)
+        if c is None or not c.alive:
+            return []
+        if active:
+            if c.resting:
+                return []
+            now = time.monotonic()
+            c.resting = True
+            c.statuses[STATUS_REST] = (char_id, now + 30.0, now + 1.0)
+            return [self.encode_add_status(char_id, STATUS_REST, char_id, 30)]
+        if not c.resting:
+            return []
+        c.resting = False
+        c.statuses.pop(STATUS_REST, None)
+        return [
+            self.encode_remove_status(char_id, STATUS_REST),
+            struct.pack("<BBI", 7, 0x8D, 0),
+        ]
 
     def handle_shield(self, char_id: int, up: bool) -> list[bytes]:
         """Handle C2S 08/29 (shield up) and 08/2a (shield down) with 378/538 statuses."""
@@ -481,22 +527,42 @@ class BattleCombat319:
             return [self.encode_remove_status(char_id, STATUS_WATER)]
         return []
 
-    def tick(self, now: float | None = None) -> tuple[list[bytes], dict[int, list[bytes]]]:
-        """Advance DOTs (burn 303..314, water 3) and expire finished buffs."""
+    def tick(self, now: float | None = None, positions: dict[int, tuple[float, float, float]] | None = None) -> tuple[list[bytes], dict[int, list[bytes]]]:
+        """Advance auto-respawn timers, rest HP regen (Status 11), DOTs (burn/water) and expire finished buffs."""
         t = time.monotonic() if now is None else now
         broadcast: list[bytes] = []
         private: dict[int, list[bytes]] = {}
         for c in self.combatants.values():
             if not c.alive:
+                if c.dead_until > 0.0 and t >= c.dead_until:
+                    relive_frames, pos = self.handle_relive(c.char_id, now=t)
+                    broadcast.extend(relive_frames)
+                    if pos is not None:
+                        if positions is not None:
+                            positions[c.char_id] = pos
+                        broadcast.append(scene319.actor(c.char_id, pos))
+                    skills = self.catalog.skills_for_profession(c.prof_id, c.prof_level)
+                    private.setdefault(c.char_id, []).append(self.encode_skills(skills))
                 continue
             expired = []
             for st_id, (att_id, exp_ts, next_dot) in list(c.statuses.items()):
                 if t >= exp_ts:
                     expired.append(st_id)
                     continue
+                if st_id == STATUS_REST and t >= next_dot:
+                    c.statuses[st_id] = (att_id, exp_ts, t + 1.0)
+                    if c.cur_hp < c.max_hp:
+                        c.cur_hp = min(c.max_hp, c.cur_hp + 12)
+                        broadcast.append(self.encode_hp(c))
+                    if c.cur_hp >= c.max_hp:
+                        expired.append(st_id)
+                    continue
                 is_burn = 301 <= st_id <= 314
                 is_water = st_id == STATUS_WATER and not c.water_immune
                 if (is_burn or is_water) and t >= next_dot:
+                    if STATUS_REVIVE_INVINCIBLE in c.statuses:
+                        c.statuses[st_id] = (att_id, exp_ts, t + 1.0)
+                        continue
                     dot = BURN_DOT_DAMAGE if is_burn else WATER_DOT_DAMAGE
                     c.cur_hp = max(0, c.cur_hp - dot)
                     c.statuses[st_id] = (att_id, exp_ts, t + 1.0)
@@ -513,6 +579,9 @@ class BattleCombat319:
                     c.shielding = False
                 if st_id == STATUS_TREE_FORM:
                     c.tree_form = False
+                if st_id == STATUS_REST:
+                    c.resting = False
+                    broadcast.append(struct.pack("<BBI", 7, 0x8D, 0))
                 broadcast.append(self.encode_remove_status(c.char_id, st_id))
         return broadcast, private
 
