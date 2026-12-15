@@ -179,6 +179,8 @@ async def run_server(args) -> None:
         acceptance=args.acceptance,
         bind_host=args.bind,
         public_host=args.public_host,
+        initial_level=args.initial_level,
+        initial_unbind=args.initial_diamonds,
     )
     for spec in args.seed_account:
         if ":" not in spec:
@@ -228,6 +230,8 @@ def main() -> None:
     parser.add_argument("--http-port", type=int, default=HTTP_PORT)
     parser.add_argument("--db", default="data/accounts.sqlite3")
     parser.add_argument("--acceptance", action="store_true", default=True)
+    parser.add_argument("--initial-level", type=int, default=None)
+    parser.add_argument("--initial-diamonds", type=int, default=0)
     parser.add_argument("--seed-account", action="append", default=[])
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")

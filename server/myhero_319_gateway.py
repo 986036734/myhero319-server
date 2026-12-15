@@ -127,8 +127,10 @@ def login_account(store, payload, *, zone=None):
 class Characters319(chars.CharacterStore):
     """Only a role created with a temporary name can use the guide rename once."""
 
-    def __init__(self, database, *, acceptance=False):
+    def __init__(self, database, *, acceptance=False, initial_level: int | None = None, initial_unbind: int = 0):
         self.acceptance = acceptance
+        self.initial_level = initial_level
+        self.initial_unbind = initial_unbind
         super().__init__(database)
 
     def _initialize_schema(self):
@@ -149,8 +151,24 @@ class Characters319(chars.CharacterStore):
                 if chars._character_id_for_name(db, name) is not None:
                     raise chars.CharacterNameTakenError('name taken')
                 role = chars._insert_character_row(db, owner, sex, name)
-            if self.acceptance:
-                db.execute('INSERT INTO character_levels VALUES (?, 2, ?)', (role.char_id, chars._utc_now()))
+            start_level = self.initial_level if self.initial_level is not None else (2 if self.acceptance else None)
+            now = chars._utc_now()
+            if start_level is not None:
+                db.execute(
+                    'INSERT INTO character_levels VALUES (?, ?, ?) '
+                    'ON CONFLICT(char_id) DO UPDATE SET level=excluded.level, updated_at=excluded.updated_at',
+                    (role.char_id, start_level, now),
+                )
+            if self.initial_unbind > 0:
+                db.execute(
+                    'INSERT INTO character_wallets(char_id, cash, bind, unbind, updated_at) VALUES (?, 0, 0, ?, ?) '
+                    'ON CONFLICT(char_id) DO UPDATE SET unbind=excluded.unbind, updated_at=excluded.updated_at',
+                    (role.char_id, self.initial_unbind, now),
+                )
+                db.execute(
+                    'INSERT OR IGNORE INTO wallet_operations VALUES (?, ?, 0, 0, ?, ?, 0, 0, ?, ?)',
+                    (role.char_id, 'initial_test_grant', self.initial_unbind, 'initial test diamond grant', self.initial_unbind, now),
+                )
             return role
 
     def finish_guide_name(self, account, name):
@@ -438,14 +456,18 @@ class Game319(gw.GameHandshakeSession):
 
 class Gateway319(gw.MyHeroGateway):
     def __init__(self, database: Path, login_port=LOGIN_PORT, game_port=GAME_PORT, logger=None,
-                 *, acceptance=False, bind_host=HOST, public_host=HOST):
+                 *, acceptance=False, bind_host=HOST, public_host=HOST,
+                 initial_level: int | None = None, initial_unbind: int = 0):
         super().__init__(
             local_config(database, login_port, game_port, bind_host=bind_host, public_host=public_host),
             logger,
         )
         self.public_host = public_host
         self.account_store = Accounts319(database)
-        self.character_store = Characters319(database, acceptance=acceptance)
+        self.character_store = Characters319(
+            database, acceptance=acceptance,
+            initial_level=initial_level, initial_unbind=initial_unbind,
+        )
         self.level_store = LevelStore(database)
         self.wallet319 = WalletStore(database)
         self.protocol319 = default_protocol319()
