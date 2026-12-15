@@ -184,6 +184,7 @@ async def run_server(args) -> None:
         initial_unbind=args.initial_diamonds,
         quiet_movement_logs=not args.verbose_movement_logs,
         push_p2_on_login=True,
+        invite_only=args.invite_only,
     )
     for spec in args.seed_account:
         if ":" not in spec:
@@ -237,6 +238,7 @@ def main() -> None:
     parser.add_argument("--initial-diamonds", type=int, default=0)
     parser.add_argument("--log-file", default="")
     parser.add_argument("--verbose-movement-logs", action="store_true", default=False)
+    parser.add_argument("--invite-only", action="store_true", default=False)
     parser.add_argument("--seed-account", action="append", default=[])
     args = parser.parse_args()
     handlers: list[logging.Handler] = []

@@ -17,11 +17,13 @@ from server import myhero_postauth_codec as post
 from server import myhero_characters as chars
 from server.myhero_319_p2 import P2Service319
 from server.myhero_319_p3 import P3Service319
+from server.myhero_319_p6_quests import P6QuestActivityService319
 from server.myhero_319_protocol import default_protocol319
 from server.myhero_319_rooms import Rooms319
 from server.myhero_319_scene import MOVES
 from server.myhero_levels import LevelStore
 from server.myhero_wallets import WalletStore
+from tools.myhero_319_ops import InviteWhitelist319
 
 # Evidence: MyHeroes!00408D4B, EngineCore!10032680 and NetWorkService!1012AA12.
 PLATFORM_VERSION = 0x77FCE3D5
@@ -240,13 +242,16 @@ class Game319(gw.GameHandshakeSession):
     """Reuse v3's account store, character store, tickets, TCP lifecycle and common codecs."""
 
     def __init__(self, *args, rooms319, wallet319, p2_service=None, p3_service=None,
-                 protocol319=None, quiet_movement_logs=False, push_p2_on_login=False, **kwargs):
+                 p6_service=None, invite_whitelist=None, protocol319=None,
+                 quiet_movement_logs=False, push_p2_on_login=False, **kwargs):
         super().__init__(*args, **kwargs)
         # Reuse the owner-checked wallet codec without initializing v3 shop/loot systems.
         self.wallet_store = wallet319
         self.rooms319 = rooms319
         self.p2 = p2_service
         self.p3 = p3_service
+        self.p6 = p6_service
+        self.invite_whitelist = invite_whitelist
         self.protocol319 = protocol319 or default_protocol319()
         self.quiet_movement_logs = quiet_movement_logs
         self.push_p2_on_login = push_p2_on_login
@@ -320,6 +325,9 @@ class Game319(gw.GameHandshakeSession):
                 if len(payload) == 90 and gw.parse_login_like_request(payload).magic != PLATFORM_VERSION:
                     return [b'\x01\x02\x01']
                 account = login_account(self.account_store, payload, zone=zone.index)
+                if account and self.invite_whitelist is not None and not self.invite_whitelist.is_allowed(account):
+                    self._log(logging.WARNING, 'invite_only_rejected_319', account=account)
+                    return [b'\x01\x02\x04']
                 if not account:
                     self._log(logging.INFO, 'game_319_login_rejected',
                               layout_ok=len(payload) == 90,
@@ -425,7 +433,9 @@ class Game319(gw.GameHandshakeSession):
                 return [*head, *reconn]
             sq = self._square()
             if self.push_p2_on_login and self.p2 is not None:
-                return [*head, *sq[:-1], *self.p2.login_bootstrap_frames(role.char_id), sq[-1]]
+                p2_frames = self.p2.login_bootstrap_frames(role.char_id)
+                p6_frames = self.p6.login_bootstrap_frames(role.char_id) if self.p6 is not None else []
+                return [*head, *sq[:-1], *p2_frames, *p6_frames, sq[-1]]
             return [*head, *sq]
         if self.selected_character_id is None:
             return []
@@ -453,6 +463,8 @@ class Game319(gw.GameHandshakeSession):
             return self.p2.handle(self, payload)
         if self.p3 is not None and self.p3.handles(key):
             return self.p3.handle(self, payload)
+        if self.p6 is not None and self.p6.handles(key):
+            return self.p6.handle(self, payload)
         insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
         self._log(logging.INFO, 'unmapped_319', command=key.hex(), length=len(payload),
                   command_name=insp.name, expected_size=insp.base_size, size_ok=insp.size_ok)
@@ -496,7 +508,8 @@ class Gateway319(gw.MyHeroGateway):
     def __init__(self, database: Path, login_port=LOGIN_PORT, game_port=GAME_PORT, logger=None,
                  *, acceptance=False, bind_host=HOST, public_host=HOST,
                  initial_level: int | None = None, initial_unbind: int = 0,
-                 quiet_movement_logs: bool = False, push_p2_on_login: bool = False):
+                 quiet_movement_logs: bool = False, push_p2_on_login: bool = False,
+                 invite_only: bool = False):
         super().__init__(
             local_config(database, login_port, game_port, bind_host=bind_host, public_host=public_host),
             logger,
@@ -504,6 +517,7 @@ class Gateway319(gw.MyHeroGateway):
         self.public_host = public_host
         self.quiet_movement_logs = quiet_movement_logs
         self.push_p2_on_login = push_p2_on_login
+        self.invite_whitelist = InviteWhitelist319(database) if invite_only else None
         self.account_store = Accounts319(database)
         self.character_store = Characters319(
             database, acceptance=acceptance,
@@ -513,12 +527,16 @@ class Gateway319(gw.MyHeroGateway):
         self.wallet319 = WalletStore(database)
         self.protocol319 = default_protocol319()
         self.p2 = P2Service319(database, self.wallet319, online_lookup=self._session_by_char_id)
+        self.p6 = P6QuestActivityService319(
+            database, self.wallet319, self.p2, session_by_char=self._session_by_char_id,
+        )
         self.rooms319 = Rooms319(
             maya_trial=acceptance,
             p2_service=self.p2,
             full_p5_world=push_p2_on_login,
             level_store=self.level_store,
             wallet_store=self.wallet319,
+            on_match_settled=self.p6.on_match_settled,
         )
         self.p3 = P3Service319(
             database, self.rooms319,
@@ -556,7 +574,8 @@ class Gateway319(gw.MyHeroGateway):
                           self.config, self.logger, account_store=self.account_store,
                           auth_tickets=self.auth_tickets, character_store=self.character_store,
                           level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
-                          p2_service=self.p2, p3_service=self.p3, protocol319=self.protocol319,
+                          p2_service=self.p2, p3_service=self.p3, p6_service=self.p6,
+                          invite_whitelist=self.invite_whitelist, protocol319=self.protocol319,
                           sessions_registry=self._sessions,
                           quiet_movement_logs=self.quiet_movement_logs,
                           push_p2_on_login=self.push_p2_on_login)
