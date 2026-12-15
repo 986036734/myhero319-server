@@ -385,10 +385,15 @@ class P1LobbyRoom319Test(unittest.IsolatedAsyncioTestCase):
 
         b_cli2, b_id2 = await self._login_to_square("p1st_b", "重连乙", create_if_missing=False)
         self.assertEqual(b_id2, b_id)
-        # Stale Conn 1 of B must be evicted cleanly -> A receives 0e/2e(B) + 0e/2f(A)
+        # Stale Conn 1 of B must be evicted AND closed at TCP transport level -> A receives 0e/2e(B) + 0e/2f(A)
         self.assertEqual(await a_cli.receive(), b"\x0e\x2e" + b_id)
         self.assertEqual(await a_cli.receive(), b"\x0e\x2f" + a_id)
         await c_cli.receive()
+        with self.assertRaises(asyncio.IncompleteReadError):
+            await asyncio.wait_for(b_cli.reader.readexactly(4), timeout=2.0)
+        # Verify no stale session remains for account p1st_b (only Conn 2 active)
+        b_sessions = [s for s in self.gateway._sessions.values() if s.authenticated_account == "p1st_b"]
+        self.assertEqual(len(b_sessions), 1)
         # Reconnected B (Conn 2) is NOT blocked by ghost membership and can enter Hall & rejoin Room 1!
         await self._enter_hall(b_cli2)
         await b_cli2.send(b"\x0e\x02" + rid1 + b"\x00")

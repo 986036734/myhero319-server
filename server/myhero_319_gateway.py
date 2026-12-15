@@ -1,6 +1,7 @@
 """3.19 local protocol profile. The v3 gateway and its default wire format stay untouched."""
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hmac
 import logging
@@ -223,6 +224,8 @@ class Game319(gw.GameHandshakeSession):
         self.wallet_store = wallet319
         self.rooms319 = rooms319
         self.protocol319 = protocol319 or default_protocol319()
+        self._writer = None
+        self._loop = None
         self.list_changed = False
         self.pending_name = None
 
@@ -412,6 +415,13 @@ class Game319(gw.GameHandshakeSession):
                 other.authenticated_account = None
                 other.postauth_machine.phase = PHASE.DISCONNECTED
                 other.postauth_machine.scene_sync_acked = False
+                writer = getattr(other, '_writer', None)
+                loop = getattr(other, '_loop', None)
+                if writer is not None and not writer.is_closing():
+                    if loop is not None and not loop.is_closed():
+                        loop.call_soon_threadsafe(writer.close)
+                    else:
+                        writer.close()
                 self._log(logging.INFO, 'evicted_stale_session_319', evicted_conn_id=other.conn_id, char_id=char_id)
 
     def _square(self):
@@ -461,5 +471,7 @@ class Gateway319(gw.MyHeroGateway):
                           auth_tickets=self.auth_tickets, character_store=self.character_store,
                           level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
                           protocol319=self.protocol319, sessions_registry=self._sessions)
+        session._writer = writer
+        session._loop = asyncio.get_running_loop()
         self.last_game_session = session
         await self._run_session_loop('game', session, reader, writer)
