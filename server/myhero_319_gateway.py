@@ -15,6 +15,7 @@ from server import myhero_gateway as gw
 from server import myhero_accounts as accounts
 from server import myhero_postauth_codec as post
 from server import myhero_characters as chars
+from server.myhero_319_p2 import P2Service319
 from server.myhero_319_protocol import default_protocol319
 from server.myhero_319_rooms import Rooms319
 from server.myhero_319_scene import MOVES
@@ -237,13 +238,16 @@ class Launcher319(gw.LauncherSession):
 class Game319(gw.GameHandshakeSession):
     """Reuse v3's account store, character store, tickets, TCP lifecycle and common codecs."""
 
-    def __init__(self, *args, rooms319, wallet319, protocol319=None, quiet_movement_logs=False, **kwargs):
+    def __init__(self, *args, rooms319, wallet319, p2_service=None, protocol319=None,
+                 quiet_movement_logs=False, push_p2_on_login=False, **kwargs):
         super().__init__(*args, **kwargs)
         # Reuse the owner-checked wallet codec without initializing v3 shop/loot systems.
         self.wallet_store = wallet319
         self.rooms319 = rooms319
+        self.p2 = p2_service
         self.protocol319 = protocol319 or default_protocol319()
         self.quiet_movement_logs = quiet_movement_logs
+        self.push_p2_on_login = push_p2_on_login
         self._writer = None
         self._loop = None
         self.list_changed = False
@@ -404,8 +408,12 @@ class Game319(gw.GameHandshakeSession):
             need = self.rooms319.catalog.levels.get(role.level, {}).get("expNeeded", 0)
             total = sum(row['expNeeded'] for level, row in self.rooms319.catalog.levels.items()
                         if 1 <= level < role.level)
-            return [main_character(role, zone, level=role.level, required=need, total_exp=total),
-                    struct.pack('<BB9I', 7, 3, *([0]*9)), self._wallet_snapshot(), *self._square()]
+            sq = self._square()
+            head = [main_character(role, zone, level=role.level, required=need, total_exp=total),
+                    struct.pack('<BB9I', 7, 3, *([0]*9)), self._wallet_snapshot()]
+            if self.push_p2_on_login and self.p2 is not None:
+                return [*head, *sq[:-1], *self.p2.login_bootstrap_frames(role.char_id), sq[-1]]
+            return [*head, *sq]
         if self.selected_character_id is None:
             return []
         if payload == b'\x04\x1a' and machine.phase in (PHASE.SQUARE, PHASE.PREPARE_ROOM, PHASE.BATTLE):
@@ -421,6 +429,8 @@ class Game319(gw.GameHandshakeSession):
         if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x11', b'\x0e\x1b', b'\x0e\x20',
                                    b'\x0e\x26', b'\x0e\x27', b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
             return self.rooms319.handle(self, payload)
+        if self.p2 is not None and self.p2.handles(key):
+            return self.p2.handle(self, payload)
         insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
         self._log(logging.INFO, 'unmapped_319', command=key.hex(), length=len(payload),
                   command_name=insp.name, expected_size=insp.base_size, size_ok=insp.size_ok)
@@ -464,13 +474,14 @@ class Gateway319(gw.MyHeroGateway):
     def __init__(self, database: Path, login_port=LOGIN_PORT, game_port=GAME_PORT, logger=None,
                  *, acceptance=False, bind_host=HOST, public_host=HOST,
                  initial_level: int | None = None, initial_unbind: int = 0,
-                 quiet_movement_logs: bool = False):
+                 quiet_movement_logs: bool = False, push_p2_on_login: bool = False):
         super().__init__(
             local_config(database, login_port, game_port, bind_host=bind_host, public_host=public_host),
             logger,
         )
         self.public_host = public_host
         self.quiet_movement_logs = quiet_movement_logs
+        self.push_p2_on_login = push_p2_on_login
         self.account_store = Accounts319(database)
         self.character_store = Characters319(
             database, acceptance=acceptance,
@@ -479,7 +490,14 @@ class Gateway319(gw.MyHeroGateway):
         self.level_store = LevelStore(database)
         self.wallet319 = WalletStore(database)
         self.protocol319 = default_protocol319()
+        self.p2 = P2Service319(database, self.wallet319, online_lookup=self._session_by_char_id)
         self.rooms319 = Rooms319(maya_trial=acceptance)
+
+    def _session_by_char_id(self, char_id: int):
+        for sess in tuple(self._sessions.values()):
+            if getattr(sess, 'selected_character_id', None) == char_id:
+                return sess
+        return None
 
     async def start(self):
         try:
@@ -505,8 +523,9 @@ class Gateway319(gw.MyHeroGateway):
                           self.config, self.logger, account_store=self.account_store,
                           auth_tickets=self.auth_tickets, character_store=self.character_store,
                           level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
-                          protocol319=self.protocol319, sessions_registry=self._sessions,
-                          quiet_movement_logs=self.quiet_movement_logs)
+                          p2_service=self.p2, protocol319=self.protocol319, sessions_registry=self._sessions,
+                          quiet_movement_logs=self.quiet_movement_logs,
+                          push_p2_on_login=self.push_p2_on_login)
         session._writer = writer
         session._loop = asyncio.get_running_loop()
         self.last_game_session = session

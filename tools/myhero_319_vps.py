@@ -183,6 +183,7 @@ async def run_server(args) -> None:
         initial_level=args.initial_level,
         initial_unbind=args.initial_diamonds,
         quiet_movement_logs=not args.verbose_movement_logs,
+        push_p2_on_login=True,
     )
     for spec in args.seed_account:
         if ":" not in spec:

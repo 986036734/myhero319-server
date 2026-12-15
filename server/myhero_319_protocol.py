@@ -116,7 +116,14 @@ class Protocol319:
             fam = int(item["family"])
             sub = int(item["subcmd"])
             fields = tuple(item.get("fields", ()))
-            is_var = any(str(f.get("type", "")).endswith("[0]") for f in fields)
+            def _has_var(flist) -> bool:
+                for f in flist:
+                    if str(f.get("type", "")).endswith("[0]"):
+                        return True
+                    if f.get("fields") and _has_var(f["fields"]):
+                        return True
+                return False
+            is_var = bool(item.get("variable_tail")) or _has_var(fields)
             cmd = CommandSpec319(
                 family=fam,
                 subcmd=sub,
