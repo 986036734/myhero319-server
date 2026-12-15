@@ -461,6 +461,8 @@ class P3Service319:
         self.sessions_provider = sessions_provider
         self.session_by_char = session_by_char
         self.protos = protos or default_proto_registry319()
+        self.b2: Any = None
+        self.b3: Any = None
         self._lock = threading.RLock()
         self._next_team_id = 1
         self._teams: dict[int, MatchTeam319] = {}
@@ -498,6 +500,12 @@ class P3Service319:
             if room is not None:
                 room_id = room.room_id
                 map_id = room.map_id
+        label_id = self.b2.store.get_labels(char_id)[0] if self.b2 is not None else 0
+        elo = self.b3.store.get_elo(char_id) if self.b3 is not None else {
+            "common_elo": 0, "rank_elo": 0, "wins": 0, "losses": 0, "draws": 0, "run_offs": 0
+        }
+        c_grp = self.b3.elo_group_for_value(elo["common_elo"]) if self.b3 is not None else 1
+        r_grp = self.b3.elo_group_for_value(elo["rank_elo"]) if self.b3 is not None else 1
         return COMMON_LIST_STRUCT.pack(
             char_id,
             1 if online else 0,
@@ -505,14 +513,14 @@ class P3Service319:
             min(255, prof["level"]),
             min(255, prof["vip_level"]),
             min(255, prof["vip_type"]),
-            0,  # label
+            label_id & 0xFFFF,
             post.encode_fixed_cstring(prof["char_name"], 32, encoding="utf-8"),
             0,  # nickNameColor
-            0, 0, 0, 0, 0,  # win/lose/draw/pvpAll/runOff
+            elo["wins"], elo["losses"], elo["draws"], elo["wins"] + elo["losses"] + elo["draws"], elo["run_offs"],
             False, 0, False,  # blue VIP
             place, room_id, map_id, False,
             post.encode_fixed_cstring(prof["club_name"], 32, encoding="utf-8"),
-            1, 0, 1, 0,  # common/rank ELO
+            c_grp & 0xFF, elo["common_elo"] & 0xFFFF, r_grp & 0xFF, elo["rank_elo"] & 0xFFFF,
             prof["club_title"] & 0xFF,
         )
 
@@ -765,23 +773,30 @@ class P3Service319:
                 for r in rows
             )
             return [struct.pack("<BBBH", 0x0D, 0x1D, seq_type, len(rows)) + body]
-        if sub == 0x33 and len(payload) == 7:  # C2S_RequestCommonMatchUserDataCommand -> 0d/34 (CommonMatchUserData PB)
+        if sub == 0x33 and len(payload) == 7:  # C2S_RequestCommonMatchUserDataCommand -> 0d/34 (+ 0d/36 RankMatchData)
             target_id, open_type = struct.unpack_from("<IB", payload, 2)
             prof = self.store.get_char_profile(target_id) or {"char_name": ""}
+            elo = self.b3.store.get_elo(target_id) if self.b3 is not None else {
+                "common_elo": 1000, "max_common_elo": 1000, "wins": 0, "draws": 0, "losses": 0, "run_offs": 0
+            }
+            c_grp = self.b3.elo_group_for_value(elo["common_elo"]) if self.b3 is not None else 1
             cls = self.protos.get_message_class("command.userdata.CommonMatchUserData")
             msg = cls(
                 name=prof["char_name"],
-                commonEloValue=1000,
-                commonEloGroup=1,
+                commonEloValue=elo["common_elo"],
+                commonEloGroup=c_grp,
                 commonEloRank=1,
-                winTimes=0,
-                drawTimes=0,
-                loseTimes=0,
-                runOffTimes=0,
-                maxCommonEloValue=1000,
+                winTimes=elo["wins"],
+                drawTimes=elo["draws"],
+                loseTimes=elo["losses"],
+                runOffTimes=elo["run_offs"],
+                maxCommonEloValue=elo["max_common_elo"],
             )
             pb = msg.SerializeToString()
-            return [struct.pack("<BBHB", 0x0D, 0x34, len(pb), open_type) + pb]
+            out = [struct.pack("<BBHB", 0x0D, 0x34, len(pb), open_type) + pb]
+            if self.b3 is not None:
+                out.append(self.b3.encode_rank_match_data(target_id))
+            return out
         if sub == 0x27:  # C2S_RequestRecommandUserListCommand -> 0d/28
             existing = {fid for fid, _ in self.store.list_friends(char_id)} | {char_id}
             rec_ids = [

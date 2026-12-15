@@ -755,6 +755,7 @@ class P2Service319:
         self.protos = protos or default_proto_registry319()
         self.online_lookup = online_lookup
         self.b2: Any = None
+        self.b3: Any = None
 
     # ---- Wire encoders ([原版已验证] against 3.19 spec & .proto files) ----
 
@@ -1025,6 +1026,10 @@ class P2Service319:
                 opened = self.b2.open_gift_or_fudai(account, char_id, item.base_id, use_cnt)
                 if opened:
                     frames.extend(opened)
+            if self.b3 is not None:
+                social_fx = self.b3.handle_use_flower_or_egg(char_id, item.base_id, use_cnt, payload[12:])
+                if social_fx:
+                    frames.extend(social_fx)
             return frames
         if sub == 0x24:  # C2S_FetchTempPackageAllItemsCommand
             frames: list[bytes] = []

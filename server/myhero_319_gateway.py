@@ -16,6 +16,7 @@ from server import myhero_accounts as accounts
 from server import myhero_postauth_codec as post
 from server import myhero_characters as chars
 from server.myhero_319_b2_progression import B2ProgressionService319
+from server.myhero_319_b3_social_ladder import B3SocialLadderService319
 from server.myhero_319_p2 import P2Service319
 from server.myhero_319_p3 import P3Service319
 from server.myhero_319_p6_quests import P6QuestActivityService319
@@ -244,7 +245,7 @@ class Game319(gw.GameHandshakeSession):
     """Reuse v3's account store, character store, tickets, TCP lifecycle and common codecs."""
 
     def __init__(self, *args, rooms319, wallet319, p2_service=None, b2_service=None, p3_service=None,
-                 p6_service=None, invite_whitelist=None, protocol319=None,
+                 b3_service=None, p6_service=None, invite_whitelist=None, protocol319=None,
                  quiet_movement_logs=False, push_p2_on_login=False, **kwargs):
         super().__init__(*args, **kwargs)
         # Reuse the owner-checked wallet codec without initializing v3 shop/loot systems.
@@ -253,6 +254,7 @@ class Game319(gw.GameHandshakeSession):
         self.p2 = p2_service
         self.b2 = b2_service
         self.p3 = p3_service
+        self.b3 = b3_service
         self.p6 = p6_service
         self.invite_whitelist = invite_whitelist
         self.protocol319 = protocol319 or default_protocol319()
@@ -523,6 +525,8 @@ class Game319(gw.GameHandshakeSession):
             return self.b2.handle(self, payload)
         if self.p3 is not None and self.p3.handles(key):
             return self.p3.handle(self, payload)
+        if self.b3 is not None and self.b3.handles(key):
+            return self.b3.handle(self, payload)
         if self.p6 is not None and self.p6.handles(key):
             return self.p6.handle(self, payload)
         insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
@@ -613,13 +617,21 @@ class Gateway319(gw.MyHeroGateway):
             full_p5_world=push_p2_on_login,
             level_store=self.level_store,
             wallet_store=self.wallet319,
-            on_match_settled=self.p6.on_match_settled,
+            on_match_settled=self._on_match_settled,
         )
         self.p3 = P3Service319(
             database, self.rooms319,
             sessions_provider=lambda: list(self._sessions.values()),
             session_by_char=self._session_by_char_id,
         )
+        self.b3 = B3SocialLadderService319(database, self.p2, self.p3)
+        self.p2.b3 = self.b3
+        self.p3.b2 = self.b2
+        self.p3.b3 = self.b3
+
+    def _on_match_settled(self, room, world, win_camp: int) -> None:
+        self.p6.on_match_settled(room, world, win_camp)
+        self.b3.on_match_settled(room, world, win_camp)
 
     def _session_by_char_id(self, char_id: int):
         for sess in tuple(self._sessions.values()):
@@ -651,7 +663,7 @@ class Gateway319(gw.MyHeroGateway):
                           self.config, self.logger, account_store=self.account_store,
                           auth_tickets=self.auth_tickets, character_store=self.character_store,
                           level_store=self.level_store, rooms319=self.rooms319, wallet319=self.wallet319,
-                          p2_service=self.p2, b2_service=self.b2, p3_service=self.p3, p6_service=self.p6,
+                          p2_service=self.p2, b2_service=self.b2, p3_service=self.p3, b3_service=self.b3, p6_service=self.p6,
                           invite_whitelist=self.invite_whitelist, protocol319=self.protocol319,
                           sessions_registry=self._sessions,
                           quiet_movement_logs=self.quiet_movement_logs,
