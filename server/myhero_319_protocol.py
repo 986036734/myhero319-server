@@ -346,8 +346,12 @@ class ProtoRegistry319:
         from google.protobuf.descriptor import FieldDescriptor as FD
 
         for fld in msg.DESCRIPTOR.fields:
-            is_rep = (fld.label == FD.LABEL_REPEATED)
-            is_req = (fld.label == FD.LABEL_REQUIRED)
+            is_rep = getattr(fld, "is_repeated", None)
+            if is_rep is None:
+                is_rep = (fld.label == FD.LABEL_REPEATED)
+            is_req = getattr(fld, "is_required", None)
+            if is_req is None:
+                is_req = (fld.label == FD.LABEL_REQUIRED)
             if is_rep:
                 if depth >= 2 and fld.type == FD.TYPE_MESSAGE:
                     continue
