@@ -310,6 +310,22 @@ class Game319(gw.GameHandshakeSession):
         for peer in self._square_peers():
             peer.pending_frames.append(rem)
 
+    def _encode_fight_data_0703(self, char_id: int) -> bytes:
+        """[原版已验证] 38B 07/03 S2C_SendUserFightDataCommand feeding UserDataManager & 0x4eb Square hover card."""
+        if self.b3 is not None and self.push_p2_on_login:
+            elo = self.b3.store.get_elo(char_id)
+            wins = max(0, int(elo.get('wins', 0)))
+            losses = max(0, int(elo.get('losses', 0)))
+            draws = max(0, int(elo.get('draws', 0)))
+            run_offs = max(0, int(elo.get('run_offs', 0)))
+            pvp_all = wins + losses + draws
+            return struct.pack(
+                '<BB9I', 7, 3,
+                wins, losses, draws, pvp_all, run_offs,
+                0, 0, wins, losses,
+            )
+        return struct.pack('<BB9I', 7, 3, *([0] * 9))
+
     def _square_actor_frames(self, cid: int, pos: tuple[float, float, float], *, include_user_data: bool = False) -> list[bytes]:
         frames: list[bytes] = []
         if include_user_data and self.p3 is not None:
@@ -500,7 +516,7 @@ class Game319(gw.GameHandshakeSession):
             total = sum(row['expNeeded'] for level, row in self.rooms319.catalog.levels.items()
                         if 1 <= level < role.level)
             head = [main_character(role, zone, level=role.level, required=need, total_exp=total),
-                    struct.pack('<BB9I', 7, 3, *([0]*9)), self._wallet_snapshot()]
+                    self._encode_fight_data_0703(role.char_id), self._wallet_snapshot()]
             if self.p3 is not None:
                 self.p3.notify_presence(role.char_id, True)
             reconn = self.rooms319.try_reconnect_battle(self)
@@ -634,15 +650,23 @@ class Game319(gw.GameHandshakeSession):
             return [post.EnterSquareCommand(1).encode(), actor.encode(),
                     post.SceneSyncFinishCommand(1).encode()]
         peers = self._square_peers()
-        slot_idx = len(peers) % 8
-        sx = (slot_idx % 4 - 1.5) * 2.0
-        sz = (slot_idx // 4) * 2.0
-        self._square_pos = (sx, 1.5, sz)
+        # [原版已验证] myhero.ini:193-197 SquareNPC origin (-24, -3, -46); verified square.osm floor y=-2.603
+        square_slots = (
+            (-24.0, -1.10, -46.0),
+            (-22.0, -1.10, -46.0),
+            (-26.0, -1.10, -46.0),
+            (-24.0, -1.10, -50.0),
+            (-22.0, -1.10, -50.0),
+            (-26.0, -1.10, -50.0),
+            (-20.0, -1.10, -46.0),
+            (-28.0, -1.10, -46.0),
+        )
+        self._square_pos = square_slots[len(peers) % len(square_slots)]
         self_frames = self._square_actor_frames(self.selected_character_id, self._square_pos, include_user_data=False)
         self_peer_frames = self._square_actor_frames(self.selected_character_id, self._square_pos, include_user_data=True)
         frames = [post.EnterSquareCommand(1).encode(), *self_frames]
         for peer in peers:
-            ppos = getattr(peer, '_square_pos', (0.0, 1.5, 0.0))
+            ppos = getattr(peer, '_square_pos', square_slots[0])
             frames.extend(self._square_actor_frames(peer.selected_character_id, ppos, include_user_data=True))
             peer.pending_frames.extend(self_peer_frames)
         frames.append(post.SceneSyncFinishCommand(1).encode())
@@ -704,6 +728,11 @@ class Gateway319(gw.MyHeroGateway):
     def _on_match_settled(self, room, world, win_camp: int) -> None:
         self.p6.on_match_settled(room, world, win_camp)
         self.b3.on_match_settled(room, world, win_camp)
+        # Push refreshed 07/03 UserFightData so SquareDataManager hover tooltip (0x4eb) updates immediately
+        for cid in world.combat.combatants:
+            sess = self._session_by_char_id(cid)
+            if sess is not None:
+                sess.pending_frames.append(sess._encode_fight_data_0703(cid))
 
     def _session_by_char_id(self, char_id: int):
         for sess in tuple(self._sessions.values()):

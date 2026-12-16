@@ -79,6 +79,8 @@ BOMB_SKILLS = frozenset({28, 29, 30, 31})
 HEAL_SKILLS = frozenset({8, 9, 10, 38})
 REPAIR_SKILLS = frozenset({15})
 DRAIN_SKILLS = frozenset({23, 24, 25, 39})
+# [原版已验证] MainPlayer.cpp:3788,3815,6358-6369 continuous lock/channel skills (Priest 0x26=38, 0x27=39, Drain 23..25)
+LOCK_SKILLS = frozenset({23, 24, 25, 38, 39})
 
 
 def _parse_status_list(raw: str) -> list[tuple[int, int]]:
@@ -161,6 +163,11 @@ class Combatant319:
     score: int = 0
     # status_id -> (attacker_id, expire_mono, next_dot_mono)
     statuses: dict[int, tuple[int, float, float]] = field(default_factory=dict)
+    # Continuous lock-skill state (MainPlayer.cpp:3788, 3815, 6353-6546 -> C2S 08/1b)
+    active_lock_skill_id: int = 0
+    lock_target_id: int = 0
+    lock_target_type: int = 0
+    skill_cooldowns: dict[int, float] = field(default_factory=dict)
 
     def apply_profession(self, prof_id: int, prof_level: int, *, keep_ratio: bool = True) -> None:
         old_max = max(1, self.max_hp)
@@ -245,8 +252,10 @@ class BattleCombat319:
 
     @staticmethod
     def encode_skills(skill_ids: list[int]) -> bytes:
-        body = b"".join(struct.pack("<HBI", sid & 0xFFFF, 1, 0) for sid in skill_ids)
-        return struct.pack("<BBH", 8, 3, len(skill_ids)) + body
+        # Guard against invalid skill_id=0 (SkillManager.cpp:1827-1855, 4715-4752)
+        valid = [sid for sid in skill_ids if int(sid) > 0] or [2]
+        body = b"".join(struct.pack("<HBI", sid & 0xFFFF, 1, 0) for sid in valid)
+        return struct.pack("<BBH", 8, 3, len(valid)) + body
 
     @staticmethod
     def encode_die(char_id: int, auto_relive_sec: int = 5) -> bytes:
@@ -320,6 +329,13 @@ class BattleCombat319:
 
         if attacker.resting:
             broadcast.extend(self.handle_rest(attacker_id, False))
+
+        if skill_id in LOCK_SKILLS:
+            attacker.active_lock_skill_id = skill_id
+            if explicit_defs:
+                attacker.lock_target_id, attacker.lock_target_type = explicit_defs[0]
+            else:
+                attacker.lock_target_id, attacker.lock_target_type = 0, 0
 
         for did, dtype in explicit_defs:
             if dtype != ENTITY_USER or did not in self.combatants:
@@ -414,6 +430,9 @@ class BattleCombat319:
         victim.resting = False
         victim.dead_until = now + float(wait_sec)
         victim.deaths += 1
+        victim.active_lock_skill_id = 0
+        victim.lock_target_id = 0
+        victim.lock_target_type = 0
         victim.statuses.clear()
         self.recent_deaths.append((victim.char_id, killer_id))
         if killer_id != victim.char_id and killer_id in self.combatants:
@@ -469,6 +488,37 @@ class BattleCombat319:
             c.move_speed = round(c.move_speed * 1.25, 3)
             frames.append(self.encode_add_status(char_id, STATUS_SUITE_REVIVE_BOOST, char_id, inv_sec))
         return frames, pos
+
+    def handle_end_lock_skill(self, char_id: int) -> list[bytes]:
+        """[原版已验证] MainPlayer.cpp:3788,3815,6353-6546 C2S 08/1b end continuous lock/channel skill.
+
+        Clears active lock skill & target, removes channeling drain statuses (345/505), records brief CD,
+        emits 04/0c S2C_NotifyEndUserLockUserCommand if a target was locked, and emits 04/0f unlock notify.
+        """
+        c = self.combatants.get(char_id)
+        if c is None:
+            return [struct.pack("<BBI", 4, 0x0F, char_id)]
+        frames: list[bytes] = []
+        now = time.monotonic()
+        prev_skill = c.active_lock_skill_id
+        prev_tid = c.lock_target_id
+        prev_ttype = c.lock_target_type
+        c.active_lock_skill_id = 0
+        c.lock_target_id = 0
+        c.lock_target_type = 0
+        if prev_skill:
+            c.skill_cooldowns[prev_skill] = now + 0.65
+        if STATUS_DRAIN_B in c.statuses:
+            c.statuses.pop(STATUS_DRAIN_B, None)
+            frames.append(self.encode_remove_status(char_id, STATUS_DRAIN_B))
+        if prev_tid and prev_tid in self.combatants:
+            tgt = self.combatants[prev_tid]
+            if STATUS_DRAIN_A in tgt.statuses:
+                tgt.statuses.pop(STATUS_DRAIN_A, None)
+                frames.append(self.encode_remove_status(prev_tid, STATUS_DRAIN_A))
+            frames.append(struct.pack("<BBIII", 4, 0x0C, char_id, prev_ttype or ENTITY_USER, prev_tid))
+        frames.append(struct.pack("<BBI", 4, 0x0F, char_id))
+        return frames
 
     def handle_rest(self, char_id: int, active: bool) -> list[bytes]:
         """Handle C2S 08/1d (start sit/rest HP regen, Status 11) and 08/1e (end rest)."""

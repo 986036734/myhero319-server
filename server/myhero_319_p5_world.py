@@ -31,6 +31,7 @@ from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
 from server.myhero_319_map_editor import MapLayoutStore319
 from server.myhero_319_p4_combat import (
+    BOMB_SKILLS,
     BattleCombat319,
     ENTITY_NPC,
     ENTITY_USER,
@@ -104,6 +105,12 @@ class WorldNpc319:
     spawned_item_id: int = 0
     # Cake rest room degree
     cake_degree: int = 0
+    # Kick-off physics velocity & trigger dedup (SceneObject.cpp:4086-4302, CollisionEventManager.cpp:2087-2113)
+    lv_x: float = 0.0
+    lv_y: float = 0.0
+    lv_z: float = 0.0
+    kick_stopped: bool = True
+    last_trigger_npc_id: int = 0
 
 
 @dataclass
@@ -117,6 +124,24 @@ class SceneItem319:
     camp: int = 0
     source_npc_id: int = 0
     carried_by: int = 0
+    lv_x: float = 0.0
+    lv_y: float = 0.0
+    lv_z: float = 0.0
+    kick_stopped: bool = True
+    last_trigger_npc_id: int = 0
+
+
+@dataclass
+class FlyObjProxy319:
+    """Tracked proxy projectile for 04/aa S2C_StartFlyObjCommand -> 04/ab C2S_EndFlyObjProxyCommand."""
+    operation_id: int
+    owner_char_id: int
+    skill_id: int
+    skill_level: int = 1
+    created_at: float = 0.0
+    dest_x: float = 0.0
+    dest_y: float = 0.0
+    dest_z: float = 0.0
 
 
 @dataclass
@@ -167,6 +192,8 @@ class BattleWorld319:
         # char_id -> (obj_type, obj_id, base_id, camp)
         self.carrying: dict[int, tuple[int, int, int, int]] = {}
         self.pending_pickups: dict[int, PendingWeaponPickup] = {}
+        self._next_fly_op_id: int = 1
+        self.active_fly_objs: dict[int, FlyObjProxy319] = {}
         # Match end / box draw state
         self.finished: bool = False
         self.win_camp: int = 0
@@ -868,39 +895,135 @@ class BattleWorld319:
             frames.append(self.encode_add_item(it))
         return frames
 
-    # ---- Batch A: real-time scene item/NPC pos sync, trigger NPC & fly-obj collision ----
+    # ---- Batch A / Deep-1: source-aligned scene item/NPC physics sync, trigger NPC (subtypes 7/20/26) & fly-obj lifecycle ----
 
-    def handle_scene_item_pos(self, item_id: int, pos_x: float, pos_z: float) -> list[bytes]:
-        """Handle C2S 04/51 (54B) -> update dropped/movable item pos and broadcast 04/23 (14B)."""
+    def _resolve_server_y(self, x: float, z: float, y_hint: float) -> float:
+        """Resolve Y from server scene geometry (never read posY from 04/50 or 04/51's lvY velocity field)."""
+        wi = getattr(self.combat, "world", None)
+        if wi is not None and self.osm_file:
+            stem = self.osm_file[:-4] if self.osm_file.lower().endswith(".osm") else self.osm_file
+            try:
+                h = wi.height_at(stem, x, z, y_hint)
+                if h is not None and math.isfinite(h):
+                    return float(h)
+            except KeyError:
+                pass
+        return y_hint
+
+    @staticmethod
+    def _parse_phy_move_54b(payload: bytes) -> tuple[int, float, float, float, float, float] | None:
+        """[原版已验证] SceneObject.cpp:4262-4295 54B 04/50 & 04/51: (id, posX, posZ, lvX, lvY, lvZ).
+        Rejects NaN/Inf or out-of-bounds positions; lvY is linear velocity Y, never position Y.
+        """
+        if len(payload) != 54:
+            return None
+        obj_id, px, pz, lv_x, lv_y, lv_z, av_x, av_y, av_z, ox, oy, oz, ow = struct.unpack_from("<I12f", payload, 2)
+        if not all(math.isfinite(v) for v in (px, pz, lv_x, lv_y, lv_z, av_x, av_y, av_z, ox, oy, oz, ow)):
+            return None
+        if abs(px) > 600.0 or abs(pz) > 600.0:
+            return None
+        return obj_id, px, pz, lv_x, lv_y, lv_z
+
+    def handle_scene_item_pos(self, item_id: int, pos_x: float, pos_z: float, raw_payload: bytes | None = None) -> list[bytes]:
+        """Handle C2S 04/51 (54B, SceneObject.cpp:4280-4295) -> validate physics state & broadcast 04/23 (14B)."""
+        lv_x = lv_y = lv_z = 0.0
+        if raw_payload is not None:
+            parsed = self._parse_phy_move_54b(raw_payload)
+            if parsed is None:
+                return []
+            item_id, pos_x, pos_z, lv_x, lv_y, lv_z = parsed
+        elif not (math.isfinite(pos_x) and math.isfinite(pos_z)) or abs(pos_x) > 600.0 or abs(pos_z) > 600.0:
+            return []
         it = self.items.get(item_id)
         if it is not None:
             it.x = pos_x
             it.z = pos_z
+            it.y = self._resolve_server_y(pos_x, pos_z, it.y)
+            it.lv_x, it.lv_y, it.lv_z = lv_x, lv_y, lv_z
+            it.kick_stopped = (lv_x * lv_x + lv_y * lv_y + lv_z * lv_z) < 0.0004
             return [struct.pack("<BBIff", 4, 0x23, item_id, it.x, it.z)]
         return [struct.pack("<BBIff", 4, 0x23, item_id, pos_x, pos_z)]
 
-    def handle_npc_pos(self, npc_id: int, pos_x: float, pos_z: float) -> list[bytes]:
-        """Handle C2S 04/50 (54B) -> update movable NPC pos (e.g. princess) and broadcast 04/22 (14B)."""
+    def handle_npc_pos(self, npc_id: int, pos_x: float, pos_z: float, raw_payload: bytes | None = None) -> list[bytes]:
+        """Handle C2S 04/50 (54B, SceneObject.cpp:4263-4277) -> validate physics state & broadcast 04/22 (14B)."""
+        lv_x = lv_y = lv_z = 0.0
+        if raw_payload is not None:
+            parsed = self._parse_phy_move_54b(raw_payload)
+            if parsed is None:
+                return []
+            npc_id, pos_x, pos_z, lv_x, lv_y, lv_z = parsed
+        elif not (math.isfinite(pos_x) and math.isfinite(pos_z)) or abs(pos_x) > 600.0 or abs(pos_z) > 600.0:
+            return []
         npc = self.npcs.get(npc_id)
         if npc is not None:
             npc.x = pos_x
             npc.z = pos_z
+            npc.y = self._resolve_server_y(pos_x, pos_z, npc.y)
+            npc.lv_x, npc.lv_y, npc.lv_z = lv_x, lv_y, lv_z
+            npc.kick_stopped = (lv_x * lv_x + lv_y * lv_y + lv_z * lv_z) < 0.0004
             return [struct.pack("<BBIff", 4, 0x22, npc_id, npc.x, npc.z)]
         return [struct.pack("<BBIff", 4, 0x22, npc_id, pos_x, pos_z)]
 
     def handle_trigger_npc(
         self, char_id: int, obj_id: int, obj_type: int, npc_id: int, positions: dict[int, tuple[float, float, float]]
     ) -> list[bytes]:
-        """Handle C2S 04/64 (11B C2S_RequestObjTriggerNpcCommand): springs, portals, towers."""
+        """[原版已验证] Handle C2S 04/64 (11B, CollisionEventManager.cpp:2087-2113):
+        - objType=3 (SceneItem) or objType=2 (NPC) hitting trigger NPC subtypes 7 (Bunker/building), 20 (JingKou), 26 (Passage)
+          with per-object dedup (last_trigger_npc_id) and 04/65 S2C_NotifyBuildingAcceptObjCommand.
+        - objType=1 (Player) interacting with tower/portal/passage/spring/gold/box.
+        """
         npc = self.npcs.get(npc_id)
         if npc is None:
             return []
-        if npc.kind in ("tower", "portal"):
+
+        # SceneItem (objType=3) kicked/thrown into Bunker(7)/weapon_building or JingKou(20)/Passage(26)
+        if obj_type == 3:
+            it = self.items.get(obj_id)
+            if it is None or it.last_trigger_npc_id == npc_id:
+                return []
+            it.last_trigger_npc_id = npc_id
+            if npc.kind in ("weapon_building", "bunker"):
+                if it.base_id in (ITEM_WOOD, ITEM_ORE):
+                    camp = npc.camp or (self.combat.combatants[char_id].camp if char_id in self.combat.combatants else 1)
+                    if it.base_id == ITEM_WOOD:
+                        self.camp_wood[camp] = self.camp_wood.get(camp, 0) + 1
+                    else:
+                        self.camp_mineral[camp] = self.camp_mineral.get(camp, 0) + 1
+                    self.items.pop(obj_id, None)
+                    return [
+                        self.encode_remove_item(obj_id, 4),  # eRemoveSceneObjType_OnBeAccept = 4
+                        struct.pack("<BBI", 4, 0x65, npc_id),
+                        self.encode_camp_data(camp),
+                    ]
+                return [struct.pack("<BBI", 4, 0x65, npc_id)]
+            if npc.kind in ("portal", "passage", "jingkou") and npc.pair_id in self.npcs:
+                dest = self.npcs[npc.pair_id]
+                it.x, it.y, it.z = dest.x, dest.y, dest.z
+                return [struct.pack("<BBIff", 4, 0x23, obj_id, it.x, it.z)]
+            return []
+
+        # Movable NPC (objType=2, e.g. kicked princess/bomb) hitting Passage(26)/JingKou(20)/Bunker(7)
+        if obj_type == 2:
+            moved = self.npcs.get(obj_id)
+            if moved is None or moved.last_trigger_npc_id == npc_id:
+                return []
+            moved.last_trigger_npc_id = npc_id
+            if npc.kind in ("portal", "passage", "jingkou") and npc.pair_id in self.npcs:
+                dest = self.npcs[npc.pair_id]
+                moved.x, moved.y, moved.z = dest.x, dest.y, dest.z
+                return [self.encode_npc_pos(obj_id, moved.x, moved.z)]
+            if npc.kind in ("weapon_building", "bunker"):
+                return [struct.pack("<BBI", 4, 0x65, npc_id)]
+            return []
+
+        # Player (objType=1) trigger fallback
+        if npc.kind in ("tower", "portal", "passage", "jingkou"):
             return self.handle_into_tower(char_id, npc_id, positions)
         if npc.kind == "spring":
             pos = positions.get(char_id, (npc.x, npc.y, npc.z))
+            # [原版已验证] 04/28 S2C_NotifyUserJumpWithHeightCommand: (charID, height, posX, posZ)
             return [
-                struct.pack("<BBIfff", 4, 0x28, char_id, pos[0], pos[1] + 12.0, pos[2]),
+                struct.pack("<BBIfff", 4, 0x28, char_id, 12.0, pos[0], pos[2]),
                 *self._apply_portal_suite_3040(char_id),
             ]
         if npc.kind in ("gold", "box"):
@@ -908,13 +1031,70 @@ class BattleWorld319:
             return frames
         return []
 
+    def spawn_fly_obj(
+        self,
+        proxy_user_id: int,
+        skill_id: int,
+        start_pos: tuple[float, float, float],
+        dest_pos: tuple[float, float, float],
+        *,
+        skill_level: int = 1,
+        fly_speed: float = 28.0,
+        gravity: float = 18.0,
+    ) -> tuple[int, bytes]:
+        """[原版已验证] Emit 44B 04/aa S2C_StartFlyObjCommand and register operationID for 04/ab."""
+        op_id = self._next_fly_op_id
+        self._next_fly_op_id += 1
+        self.active_fly_objs[op_id] = FlyObjProxy319(
+            operation_id=op_id,
+            owner_char_id=proxy_user_id,
+            skill_id=skill_id,
+            skill_level=max(1, skill_level),
+            created_at=time.monotonic(),
+            dest_x=dest_pos[0],
+            dest_y=dest_pos[1],
+            dest_z=dest_pos[2],
+        )
+        frame = struct.pack(
+            "<BBIIHffffffff",
+            4, 0xAA,
+            proxy_user_id, op_id, skill_id & 0xFFFF,
+            float(fly_speed), float(gravity),
+            float(start_pos[0]), float(start_pos[1]), float(start_pos[2]),
+            float(dest_pos[0]), float(dest_pos[1]), float(dest_pos[2]),
+        )
+        return op_id, frame
+
     def handle_end_fly_obj(
         self, char_id: int, op_id: int, cx: float, cy: float, cz: float,
         collide_type: int, collide_id: int, positions: dict[int, tuple[float, float, float]],
     ) -> tuple[list[bytes], dict[int, list[bytes]]]:
-        """Handle C2S 04/ab (23B C2S_EndFlyObjProxyCommand): resolve projectile/bomb impact at collidePos."""
-        synth_0801 = struct.pack("<BBHBfffB", 8, 1, 28, 1, cx, cz, cy, 0)
-        return self.combat.handle_skill_cast(char_id, synth_0801, positions)
+        """[原版已验证] Handle C2S 04/ab (23B, SkillManager.cpp:2407-2430, 5959-5965).
+
+        Client zeroes collideSceneObjType & collideSceneObjID on proxy termination, so 04/ab alone does NOT
+        blindly imply hit/damage. Only tracked operationIDs are consumed (one-shot), and damage is resolved
+        strictly when the tracked skill is an AoE impact skill or carries an explicit non-zero target.
+        """
+        if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(cz)):
+            return [], {}
+        fly = self.active_fly_objs.pop(op_id, None)
+        if fly is None:
+            return [], {}
+        if fly.owner_char_id != char_id:
+            # Re-store if reported by non-owner proxy mismatch
+            self.active_fly_objs[op_id] = fly
+            return [], {}
+        skill_row = self.combat.catalog.skills.get(fly.skill_id)
+        radius = float(skill_row.get("attackRadius", 0.0) or 0.0) if skill_row else 0.0
+        is_aoe_impact = (fly.skill_id in BOMB_SKILLS) or (radius >= 5.0)
+        if collide_type != 0 and collide_id != 0:
+            synth = struct.pack("<BBHBfffB", 8, 1, fly.skill_id & 0xFFFF, fly.skill_level, cx, cz, cy, 1) + struct.pack("<IB?", collide_id, collide_type & 0xFF, False)
+            return self.combat.handle_skill_cast(char_id, synth, positions)
+        if is_aoe_impact:
+            synth = struct.pack("<BBHBfffB", 8, 1, fly.skill_id & 0xFFFF, fly.skill_level, cx, cz, cy, 0)
+            return self.combat.handle_skill_cast(char_id, synth, positions)
+        # Non-AoE proxy fly-object ended with zeroed collide target -> lifecycle cleanup only, no invented damage
+        return [], {}
 
 
 class SettlementService319:

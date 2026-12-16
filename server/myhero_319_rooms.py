@@ -650,8 +650,9 @@ class Rooms319:
                 out = self._broadcast_battle(room, bc, priv, exclude=cid)
                 out.extend(self._process_recent_deaths(room, settings, exclude=cid))
                 return out
-            if key == b'\x08\x1b':  # C2S_EndLockSkillCommand -> unlock notify 04/0f
-                return self._broadcast_battle(room, [struct.pack('<BBI', 4, 0x0F, cid)], {}, exclude=cid)
+            if key == b'\x08\x1b':  # C2S_EndLockSkillCommand (MainPlayer.cpp:3788,3815,6353-6546) -> 04/0c + 04/0f + cleanup
+                bc = combat.handle_end_lock_skill(cid)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
             if key == b'\x08\x1c':
                 bc, priv_self = combat.handle_change_profession_level(cid)
                 return self._broadcast_battle(room, bc, {cid: priv_self}, exclude=cid)
@@ -837,13 +838,13 @@ class Rooms319:
             if session.postauth_machine.phase != PHASE.BATTLE or settings.current is None or settings.current.world is None:
                 return []
             world = settings.current.world
-            if key == b'\x04\x51' and len(payload) == 54:  # C2S_RequestSceneItemPosCommand -> 04/23
+            if key == b'\x04\x51' and len(payload) == 54:  # C2S_RequestSceneItemPosCommand (SceneObject.cpp:4280-4295) -> 04/23
                 item_id, px, pz = struct.unpack_from('<Iff', payload, 2)
-                bc = world.handle_scene_item_pos(item_id, px, pz)
+                bc = world.handle_scene_item_pos(item_id, px, pz, raw_payload=payload)
                 return self._broadcast_battle(room, bc, {}, exclude=cid)
-            if key == b'\x04\x50' and len(payload) == 54:  # C2S_RequestNpcPosCommand -> 04/22
+            if key == b'\x04\x50' and len(payload) == 54:  # C2S_RequestNpcPosCommand (SceneObject.cpp:4263-4277) -> 04/22
                 npc_id, px, pz = struct.unpack_from('<Iff', payload, 2)
-                bc = world.handle_npc_pos(npc_id, px, pz)
+                bc = world.handle_npc_pos(npc_id, px, pz, raw_payload=payload)
                 return self._broadcast_battle(room, bc, {}, exclude=cid)
             if key == b'\x04\x64' and len(payload) == 11:  # C2S_RequestObjTriggerNpcCommand
                 obj_id, obj_type, npc_id = struct.unpack_from('<IBI', payload, 2)
