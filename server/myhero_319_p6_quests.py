@@ -236,21 +236,22 @@ class P6Store319:
     def turn_in_quest(self, char_id: int, quest_id: int, *, day_key: str | None = None) -> dict[str, Any] | None:
         day = day_key or _utc_day()
         with self._connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT state, reward_id, day_key FROM quests_319 WHERE char_id=? AND quest_id=?",
-                (char_id, quest_id),
+                "SELECT reward_id, day_key FROM quests_319 "
+                "WHERE char_id=? AND quest_id=? AND state=? AND (day_key=? OR day_key=?)",
+                (char_id, quest_id, QUEST_STATE_COMPLETED, day, GROWTH_DAY_KEY),
             ).fetchone()
-            if row is None or int(row[0]) != QUEST_STATE_COMPLETED:
+            if row is None:
                 return None
-            q_day = str(row[2])
-            if q_day != GROWTH_DAY_KEY and q_day != day:
-                # Reject stale previous-day daily quests atomically inside the transaction
-                return None
-            db.execute(
-                "UPDATE quests_319 SET state=? WHERE char_id=? AND quest_id=?",
-                (QUEST_STATE_TURNED_IN, char_id, quest_id),
+            cur = db.execute(
+                "UPDATE quests_319 SET state=? "
+                "WHERE char_id=? AND quest_id=? AND state=? AND (day_key=? OR day_key=?)",
+                (QUEST_STATE_TURNED_IN, char_id, quest_id, QUEST_STATE_COMPLETED, day, GROWTH_DAY_KEY),
             )
-            return {"quest_id": quest_id, "reward_id": int(row[1]), "day_key": q_day}
+            if cur.rowcount != 1:
+                return None
+            return {"quest_id": quest_id, "reward_id": int(row[0]), "day_key": str(row[1])}
 
     def accept_next_daily(
         self, char_id: int, daily_defs: list[tuple[int, int]], *, day_key: str | None = None

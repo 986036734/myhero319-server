@@ -64,6 +64,7 @@ from server.myhero_319_p6_quests import QUEST_STATE_COMPLETED, QUEST_STATE_TURNE
 from server.myhero_319_rooms import MAP
 from server.myhero_levels import LevelStore
 from tests.test_myhero_319_batch1_live_fixes import _Client
+from tools.myhero_319_vps import resolve_publish_admins
 
 
 class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
@@ -250,12 +251,22 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
         # Brand-new LevelStore instance reads back 80 AND TCP relog main_character() (07/01) carries exp==80!
         fresh_ls = LevelStore(self.db_path)
         self.assertEqual(fresh_ls.get_exp_for_account("fix_cake_a"), 80)
+        # Real battle settlement shares the same SQLite ledger & emits exact 07/0e (curExp, allexp)
+        settle_comb = BattleCombat319(3, "huangjincheng.osm", {cid_a: 1}, {cid_a: (0, 10, 0)}, mode_type=1)
+        settle_w = BattleWorld319(3, "玛雅黄金城", "huangjincheng.osm", 1, settle_comb, layout_store=self.gateway.rooms319.layout_store)
+        _s_bc, s_priv = self.gateway.rooms319.settlement.settle_match(
+            settle_w, 1, {cid_a: self.gateway.rooms319.rest_room.channel_of(cid_a).members[cid_a]},
+            self.gateway.level_store, self.gateway.wallet319,
+        )
+        s070e = next(f for f in s_priv[cid_a] if f[:2] == b"\x07\x0e")
+        # 80 (cake) + 120 (win base_exp) == 200
+        self.assertEqual(struct.unpack_from("<II", s070e, 2), (200, expected_prior + 200))
         ca.writer.close()
         _ca2, _cid_a2, relog_boot = await self._login("fix_cake_a", "烘焙甲", register=False)
         mc = next(f for f in relog_boot if f[:2] == b"\x07\x01")
         # main_character 07/01: <BHIII?II at offset 38 -> sex(38), lv(39), exp(41), req(45), ..., total_exp(58)
         _sex, mc_lv, mc_exp, _mc_req, _, _, _, mc_total = struct.unpack_from("<BHIII?II", mc, 38)
-        self.assertEqual((mc_lv, mc_exp, mc_total), (30, 80, expected_prior + 80))
+        self.assertEqual((mc_lv, mc_exp, mc_total), (30, 200, expected_prior + 200))
 
     def test_3_suite_3031_carry_speed_relive_countdown_and_unified_delivery(self) -> None:
         comb = BattleCombat319(
@@ -300,8 +311,13 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
         need_before = bld.need_ore
         self.assertEqual(world.handle_putdown_end(101, float("nan"), bld.z, bld.npc_id, actor_pos=(bld.x, bld.y, bld.z)), ([], False))
         self.assertEqual(bld.need_ore, need_before)
-        # Actor 40m away submitting forged drop coords near building -> rejected delivery (drops on ground, need_ore unchanged)
-        world.handle_putdown_end(101, bld.x, bld.z, bld.npc_id, actor_pos=(bld.x + 40.0, bld.y, bld.z))
+        # Actor 40m away submitting forged drop coords near building -> rejected delivery, item clamps to actor_pos,
+        # AND subsequent 04/64 ground trigger while actor remains 40m away STILL fails (need_ore stays 2 -> 2 -> 2)!
+        far_pos = (bld.x + 40.0, bld.y, bld.z)
+        world.handle_putdown_end(101, bld.x, bld.z, bld.npc_id, actor_pos=far_pos)
+        self.assertEqual(bld.need_ore, need_before)
+        self.assertAlmostEqual(ore2.x, far_pos[0], places=2)
+        self.assertEqual(world.handle_trigger_npc(101, ore2.item_id, 3, bld.npc_id, {101: far_pos}), [])
         self.assertEqual(bld.need_ore, need_before)
 
     async def test_4_expedition_coop_room_3waves_exact_1_boss_and_timeout_loss(self) -> None:
@@ -371,6 +387,42 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(won_final)
             self.assertEqual((w.pve_killed_bosses, w._pve_boss_total()), (1, 1))
 
+        # P1-C: Even after `/ed clear` + `/ed undo` on Wave 1, Expedition 2000 & 2003 STILL produce exact 1/1 bosses!
+        ed_pve = AdminMapEditor319(store, admin_accounts={"986036734"}, allow_all_registered=True, auto_save=False)
+        for mid, osm, mode in ((2000, "haizeilaixi.osm", 15), (2003, "yuansuwangzuo.osm", 16)):
+            c_u = BattleCombat319(mid, osm, {211: 1}, {211: (0, 10, 0)}, mode_type=mode)
+            w_u = BattleWorld319(mid, "exp", osm, mode, c_u, layout_store=store)
+            ed_pve.handle_command("986036734", 211, "/ed clear", w_u, (0.0, 10.0, 0.0))
+            ed_pve.handle_command("986036734", 211, "/ed undo", w_u, (0.0, 10.0, 0.0))
+            self.assertEqual(sum(1 for n in w_u.npcs.values() if n.kind == "monster" and n.base_id in BOSS_PVE_MONSTERS), 0)
+            for _wave in range(3):
+                for n in list(w_u.npcs.values()):
+                    if n.kind == "monster" and n.cur_hp > 0:
+                        w_u.handle_npc_hit(211, n.npc_id, 99999)
+            self.assertEqual((w_u.pve_killed_bosses, w_u._pve_boss_total()), (1, 1))
+
+        # P1-D: Real Rooms319.tick() Expedition timeout resolves as defeat (win_camp=2) AND preserves 12s box window!
+        await ca.send(b"\x0e\x11" + exp_opts)
+        await self._collect_until_ping(ca)
+        await ca.send(b"\x04\x1a"); await self._collect_until_ping(ca)
+        await cb.send(b"\x04\x1a"); await self._collect_until_ping(cb)
+        await cb.send(b"\x0e\x1b"); await self._collect_until_ping(cb)
+        await ca.send(b"\x0e\x17"); await self._collect_until_ping(ca)
+        await ca.send(struct.pack("<BBH", 14, 0x37, 2003))
+        await cb.send(struct.pack("<BBH", 14, 0x37, 2003))
+        await self._collect_until_ping(ca)
+        await self._collect_until_ping(cb)
+        st.current.deadline = time.monotonic() - 1.0
+        sess_a = self.gateway.rooms319.members[cid_a]
+        self.gateway.rooms319.tick(sess_a)
+        self.assertTrue(st.current.world.finished)
+        self.assertEqual(st.current.world.win_camp, 2)
+        self.assertTrue(any(f == b"\x0e\x30\x02" for f in sess_a.pending_frames))
+        # Next tick BEFORE return_prepare_at MUST NOT call _return() or clear pending settlement frames!
+        self.gateway.rooms319.tick(sess_a)
+        self.assertIsNotNone(st.current)
+        self.assertTrue(any(f == b"\x0e\x30\x02" for f in sess_a.pending_frames))
+
         # P0-1 + P1-5: Two monsters BOTH in melee range of low-HP player 202 -> exact 32B 08/02, only ONE kills 202!
         comb2 = BattleCombat319(
             2003, "yuansuwangzuo.osm", {201: 1, 202: 1},
@@ -396,16 +448,23 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
 
     def test_5_map_editor_publish_guard_blueprint_move_undo_and_validation(self) -> None:
         store = MapLayoutStore319(self.maps_dir)
-        # P0-A: Default editor NEVER grants public publish to shared test accounts!
+        # P0-A: Default editor & VPS resolve_publish_admins NEVER grant public publish to shared/unregistered accounts!
         default_ed = AdminMapEditor319(store, allow_all_registered=True, auto_save=False)
         for shared_acct in ("p1testa", "p1testb", "p1testc", "test6", "test11"):
             self.assertFalse(default_ed.can_publish_public(shared_acct))
+        self.assertEqual(resolve_publish_admins(None, {"p1testa"}, {"986036734", "p1testa"}), set())
+        self.assertEqual(
+            resolve_publish_admins(["986036734", "p1testa", "ghost_unreg"], {"p1testa", "p1testb"}, {"986036734", "p1testa"}),
+            {"986036734"},
+        )
 
         editor = AdminMapEditor319(store, admin_accounts={"986036734"}, allow_all_registered=True, auto_save=False)
         comb_a = BattleCombat319(3, "huangjincheng.osm", {301: 1}, {301: (0.0, 10.0, 0.0)}, mode_type=1)
         comb_b = BattleCombat319(3, "huangjincheng.osm", {302: 1}, {302: (0.0, 10.0, 0.0)}, mode_type=1)
         world_a = BattleWorld319(3, "玛雅黄金城", "huangjincheng.osm", 1, comb_a, layout_store=store)
         world_b = BattleWorld319(3, "玛雅黄金城", "huangjincheng.osm", 1, comb_b, layout_store=store)
+        pub_path = store.path_for(3, "huangjincheng.osm")
+        orig_pub_bytes = pub_path.read_bytes()
 
         # P2-B: Out-of-bounds default player_pos rejected; numeric 12001 resolves kind="bunker"!
         rep_oob, _ = editor.handle_command("friend1", 301, "/ed 放 战士 蓝", world_a, (550.0, 10.0, 0.0))
@@ -413,24 +472,71 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
         rep_12001, _ = editor.handle_command("friend1", 301, "/ed 放 12001 蓝 10 20", world_a, (10.0, 10.0, 20.0))
         self.assertIn("bunker", rep_12001)
 
+        # Draft isolation & non-admin publish deny
+        rep_draft, _ = editor.handle_command("friend1", 301, "/ed 保存", world_a, (10.0, 10.0, 20.0))
+        self.assertIn("个人草稿", rep_draft)
+        self.assertEqual(pub_path.read_bytes(), orig_pub_bytes)
+        rep_deny, _ = editor.handle_command("friend1", 301, "/ed 发布", world_a, (10.0, 10.0, 20.0))
+        self.assertIn("权限不足", rep_deny)
+
         # P1-F: AI/runtime move + `/ed move` + `/ed undo` preserves ORIGINAL static blueprint X!
         npc0 = next(n for n in world_a.npcs.values() if n.kind == "tower")
         orig_bp_x = world_a.editor_get_blueprint_spec(npc0.npc_id)["x"]
-        npc0.x = orig_bp_x + 3.0  # simulated runtime drift
+        npc0.x = orig_bp_x + 3.0
         editor.handle_command("986036734", 301, f"/ed move {npc0.npc_id} 25 25", world_a, (0.0, 10.0, 0.0))
         editor.handle_command("986036734", 301, "/ed undo", world_a, (0.0, 10.0, 0.0))
         self.assertAlmostEqual(world_a.editor_get_blueprint_spec(npc0.npc_id)["x"], orig_bp_x, places=2)
 
-        # P1-F: Carried princess cannot be deleted by `/ed del`
-        princess = next(n for n in world_a.npcs.values() if n.kind == "princess")
-        world_a.handle_carry_request(301, princess.npc_id, 2)
-        rep_del_pr, _ = editor.handle_command("986036734", 301, f"/ed del {princess.npc_id}", world_a, (0.0, 10.0, 0.0))
+        # P1-F + P1-G: Carried princess cannot be `/ed del`, AND `/ed undo` of placed+carried princess releases carry+04/20+speed;
+        # AND `/ed clear` releases carry + resets carry_speed_factor=1.0 + emits 04/20!
+        editor.handle_command("986036734", 301, "/ed 放 公主 蓝 5 5", world_a, (5.0, 10.0, 5.0))
+        placed_pr = max(world_a.npcs.values(), key=lambda n: n.npc_id)
+        world_a.handle_carry_request(301, placed_pr.npc_id, 2)
+        self.assertLess(comb_a.combatants[301].move_speed, 1.0)
+        rep_del_pr, _ = editor.handle_command("986036734", 301, f"/ed del {placed_pr.npc_id}", world_a, (0.0, 10.0, 0.0))
         self.assertIn("正被玩家携带", rep_del_pr)
-        self.assertIn(princess.npc_id, world_a.npcs)
+        _rep_u, u_frames = editor.handle_command("986036734", 301, "/ed undo", world_a, (0.0, 10.0, 0.0))
+        self.assertNotIn(301, world_a.carrying)
+        self.assertAlmostEqual(comb_a.combatants[301].carry_speed_factor, 1.0, places=3)
+        self.assertTrue(any(f[:2] == b"\x04\x20" for f in u_frames))
 
-        # P2-D: Publish conflict when disk revision advances OR file unexpectedly deleted + cleanup_world
+        pr_orig = next(n for n in world_a.npcs.values() if n.kind == "princess")
+        world_a.handle_carry_request(301, pr_orig.npc_id, 2)
+        self.assertAlmostEqual(comb_a.combatants[301].carry_speed_factor, 0.68, places=2)
+        _rep_cl, cl_frames = editor.handle_command("986036734", 301, "/ed clear", world_a, (0.0, 10.0, 0.0))
+        self.assertAlmostEqual(comb_a.combatants[301].carry_speed_factor, 1.0, places=3)
+        self.assertAlmostEqual(comb_a.combatants[301].move_speed, 1.15, places=3)
+        self.assertTrue(any(f[:2] == b"\x04\x20" for f in cl_frames))
+        editor.handle_command("986036734", 301, "/ed undo", world_a, (0.0, 10.0, 0.0))
+
+        # P2-B: Malformed drafts (129 entities, x=999, x=None, missing x) ALL rejected cleanly without wiping world_a!
+        draft_file = store.draft_path_for("friend1", 3, "huangjincheng.osm")
+        npcs_before_bad = len(world_a.npcs)
+        for bad_entities in (
+            [{"id": i, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0} for i in range(129)],
+            [{"id": 1, "kind": "tower", "base_id": 12000, "x": 999.0, "z": 1.0}],
+            [{"id": 1, "kind": "tower", "base_id": 12000, "x": None, "z": 1.0}],
+            [{"id": 1, "kind": "tower", "base_id": 12000, "z": 1.0}],
+        ):
+            draft_file.write_text(json.dumps({"entities": bad_entities}), encoding="utf-8")
+            rep_bad, _ = editor.handle_command("friend1", 301, "/ed 加载草稿", world_a, (0.0, 10.0, 0.0))
+            self.assertIn("拒绝加载", rep_bad)
+            self.assertEqual(len(world_a.npcs), npcs_before_bad)
+
+        # P2-D: Deleting legacy revision=0 public map file MUST trigger conflict on `/ed 发布` (not silently recreate)!
+        pub_path.unlink()
+        rep_del_conf, _ = editor.handle_command("986036734", 302, "/ed 发布", world_b, (0.0, 10.0, 0.0))
+        self.assertIn("发布被拒", rep_del_conf)
+        # Restore & publish from world_a (static blueprint excludes live upgraded weapon), verify .backups/ & world_b conflict!
+        pub_path.write_bytes(orig_pub_bytes)
+        bld_a = next(n for n in world_a.npcs.values() if n.kind == "weapon_building")
+        orig_w = bld_a.weapon_item_id
+        bld_a.weapon_item_id = 16
         rep_pub, _ = editor.handle_command("986036734", 301, "/ed 发布", world_a, (0.0, 10.0, 0.0))
         self.assertIn("已发布", rep_pub)
+        saved_pub = json.loads(pub_path.read_text(encoding="utf-8"))
+        self.assertEqual(next(e for e in saved_pub["entities"] if e["id"] == bld_a.npc_id)["weapon_item_id"], orig_w)
+        self.assertTrue(list((self.maps_dir / ".backups").glob("*.json.bak")))
         rep_conf, _ = editor.handle_command("986036734", 302, "/ed 发布", world_b, (0.0, 10.0, 0.0))
         self.assertIn("发布被拒", rep_conf)
         editor.cleanup_world(world_a)

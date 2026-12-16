@@ -301,6 +301,7 @@ class MapLayoutStore319:
         camp_anchors: dict[str, list[float]] | None = None,
         *,
         expected_revision: int | None = None,
+        expected_existed: bool = False,
         author: str = "admin",
         create_backup: bool = True,
     ) -> Path:
@@ -321,9 +322,9 @@ class MapLayoutStore319:
                     bak_dir.mkdir(parents=True, exist_ok=True)
                     bak_path = bak_dir / f"{p.stem}_r{disk_rev}_{int(time.time())}_{uuid.uuid4().hex[:8]}.json.bak"
                     bak_path.write_bytes(p.read_bytes())
-            elif expected_revision is not None and expected_revision > 0:
+            elif expected_existed or (expected_revision is not None and expected_revision > 0):
                 raise MapLayoutConflictError(
-                    f"公共地图文件已丢失或被删除 (预期版本 r{expected_revision})，请使用 /ed 发布 force 确认重建"
+                    f"公共地图文件已丢失或被删除 (预期基准版本 r{expected_revision or 0})，请使用 /ed 发布 force 确认重建"
                 )
             payload = {
                 "schema_version": 2,
@@ -455,15 +456,19 @@ class AdminMapEditor319:
     def _publish_public(self, account: str, world: Any, *, force: bool = False) -> Path:
         specs = self._blueprint_specs(world)
         exp_rev = None if force else getattr(world, "layout_revision", 0)
+        exp_existed = False if force else bool(getattr(world, "layout_existed_on_disk", False))
         saved = self.store.save(
             world.map_id, world.map_name, world.osm_file, world.mode_type,
             specs, camp_anchors=world.camp_anchors,
             expected_revision=exp_rev,
+            expected_existed=exp_existed,
             author=account,
             create_backup=True,
         )
         if hasattr(world, "layout_revision"):
             world.layout_revision = int(json.loads(saved.read_text(encoding="utf-8")).get("revision", 0))
+        if hasattr(world, "layout_existed_on_disk"):
+            world.layout_existed_on_disk = True
         return saved
 
     @staticmethod
@@ -829,19 +834,51 @@ class AdminMapEditor319:
             target_acct = account
             if len(parts) >= 3 and self.can_publish_public(account):
                 target_acct = parts[2]
-            draft = self.store.load_draft(target_acct, world.map_id, world.osm_file)
-            if draft is None:
+            try:
+                draft = self.store.load_draft(target_acct, world.map_id, world.osm_file)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                return f"[地图编辑器] 草稿文件损坏，已拒绝加载（现场未修改）：{exc}", []
+            if draft is None or not isinstance(draft, dict):
                 return f"[地图编辑器] 未找到账号 {target_acct} 在当前地图的草稿布局。", []
-            draft_entities = draft.get("entities", [])
-            if len(draft_entities) > MAX_EDITOR_NPCS:
-                return f"[地图编辑器] 草稿实体数 ({len(draft_entities)}) 超过上限 ({MAX_EDITOR_NPCS})，已拒绝加载。", []
-            for ent in draft_entities:
-                ce = self._validate_coord_pair(float(ent.get("x", 0.0)), float(ent.get("z", 0.0)))
+            raw_entities = draft.get("entities")
+            if not isinstance(raw_entities, list):
+                return "[地图编辑器] 草稿格式无效（缺少 entities 列表），已拒绝加载。", []
+            if len(raw_entities) > MAX_EDITOR_NPCS:
+                return f"[地图编辑器] 草稿实体数 ({len(raw_entities)}) 超过上限 ({MAX_EDITOR_NPCS})，已拒绝加载。", []
+            validated_entities: list[dict[str, Any]] = []
+            valid_bids = self._npc_base_ids()
+            for idx, ent in enumerate(raw_entities):
+                if not isinstance(ent, dict):
+                    return f"[地图编辑器] 草稿第 {idx + 1} 项不是对象，已拒绝加载（现场未修改）。", []
+                for req_k in ("id", "kind", "base_id", "x", "z"):
+                    if req_k not in ent or ent[req_k] is None:
+                        return f"[地图编辑器] 草稿第 {idx + 1} 项缺少必填字段 {req_k}，已拒绝加载（现场未修改）。", []
+                try:
+                    eid = int(ent["id"])
+                    bid = int(ent["base_id"])
+                    kind = str(ent["kind"]).strip()
+                    ex = float(ent["x"])
+                    ey = float(ent.get("y", 10.0)) if ent.get("y") is not None else 10.0
+                    ez = float(ent["z"])
+                    camp_v = int(ent.get("camp", 0)) if ent.get("camp") is not None else 0
+                    hp_v = max(1, int(ent.get("hp", 500))) if ent.get("hp") is not None else 500
+                    wid_v = int(ent.get("weapon_item_id", 0)) if ent.get("weapon_item_id") is not None else 0
+                    pid_v = int(ent.get("pair_id", 0)) if ent.get("pair_id") is not None else 0
+                except (TypeError, ValueError):
+                    return f"[地图编辑器] 草稿第 {idx + 1} 项字段类型错误，已拒绝加载（现场未修改）。", []
+                if not kind or not (1 <= bid <= 65535) or bid not in valid_bids or not math.isfinite(ey):
+                    return f"[地图编辑器] 草稿第 {idx + 1} 项实体定义非法 (base_id={bid})，已拒绝加载（现场未修改）。", []
+                ce = self._validate_coord_pair(ex, ez)
                 if ce is not None:
-                    return f"[地图编辑器] 草稿包含非法坐标，已拒绝加载：{ce}", []
+                    return f"[地图编辑器] 草稿第 {idx + 1} 项包含非法坐标，已拒绝加载（现场未修改）：{ce}", []
+                validated_entities.append({
+                    "id": eid, "kind": kind, "base_id": bid, "camp": camp_v,
+                    "x": ex, "y": ey, "z": ez, "hp": hp_v,
+                    "weapon_item_id": wid_v, "pair_id": pid_v,
+                })
             prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
             self._push_undo(world, {"op": "restore_clear", "specs": prev_specs})
-            frames = world.editor_restore_snapshot(draft_entities)
+            frames = world.editor_restore_snapshot(validated_entities)
             return f"[地图编辑器] 已加载账号 {target_acct} 的草稿布局，当前实体数={len(world.npcs)}", frames
 
         if sub == "reload":

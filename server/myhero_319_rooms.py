@@ -550,9 +550,15 @@ class Rooms319:
         room = self.registry.room_for_character(cid)
         settings = self.settings[room.room_id]
         if settings.current:
+            w = settings.current.world
+            # Priority 1: If already settled, honor the full post-match box/settlement window before returning!
+            if self.full_p5_world and w is not None and w.finished:
+                if w.return_prepare_at and now >= w.return_prepare_at:
+                    self._broadcast_battle(room, [struct.pack('<BBI', 14, 0x3E, int(time.time()))], {})
+                    self._return(room, settings)
+                return
             if now >= settings.current.deadline:
-                if self.full_p5_world and settings.current.world is not None and not settings.current.world.finished and settings.current.started_ms:
-                    w = settings.current.world
+                if self.full_p5_world and w is not None and settings.current.started_ms:
                     if w.mode_type in (15, 16):
                         # Expedition timeout without clearing all waves = co-op defeat (monster camp 2 wins)
                         win_camp = 2
@@ -571,10 +577,6 @@ class Rooms319:
                     self._process_recent_deaths(room, settings)
                 if settings.current.world is not None:
                     w = settings.current.world
-                    if w.finished and w.return_prepare_at and now >= w.return_prepare_at:
-                        self._broadcast_battle(room, [struct.pack('<BBI', 14, 0x3E, int(time.time()))], {})
-                        self._return(room, settings)
-                        return
                     w_bc, w_priv = w.tick(dt, settings.current.positions, now)
                     self._broadcast_battle(room, w_bc, w_priv)
                     self._process_recent_deaths(room, settings)

@@ -251,6 +251,7 @@ class BattleWorld319:
         self._tower_heal_cd: dict[int, float] = {}
         # Static editor blueprint strictly separated from live combat NPC state
         self.layout_revision: int = 0
+        self.layout_existed_on_disk: bool = False
         self._editor_blueprint: dict[int, dict[str, Any]] = {}
 
         if layout_store is not None:
@@ -280,7 +281,9 @@ class BattleWorld319:
     def _load_layout(self, store: MapLayoutStore319) -> None:
         data = store.load(self.map_id, self.osm_file)
         if data is None:
+            self.layout_existed_on_disk = False
             return
+        self.layout_existed_on_disk = True
         self.layout_revision = int(data.get("revision", 0))
         if data.get("camp_anchors"):
             self.camp_anchors = dict(data["camp_anchors"])
@@ -878,9 +881,12 @@ class BattleWorld319:
                 if deliv:
                     frames.extend(deliv)
                     return frames, False
-            # Otherwise drop back on ground
+            # Otherwise drop back on ground at a validated position (never teleport item to forged far coords!)
+            drop_x, drop_z = dest_x, dest_z
+            if actor_pos is not None and math.hypot(dest_x - actor_pos[0], dest_z - actor_pos[2]) > BUILDING_DELIVER_RANGE:
+                drop_x, drop_z = actor_pos[0], actor_pos[2]
             item.carried_by = 0
-            item.x, item.z = dest_x, dest_z
+            item.x, item.z = drop_x, drop_z
             frames.append(self.encode_add_item(item, 0))
         return frames, False
 
@@ -1373,9 +1379,28 @@ class BattleWorld319:
         return frames
 
     def editor_restore_snapshot(self, specs: list[dict[str, Any]]) -> list[bytes]:
-        """Restore world NPCs from a full snapshot (used only for undo of `/ed clear` or `/ed loaddraft`)."""
+        """Restore world NPCs from a full snapshot (preserves Expedition wave boss filtering on Wave 1/2!)."""
         _, frames = self.editor_clear_all()
+        self._pve_wave_templates = [dict(e) for e in specs if str(e.get("kind")) == "monster"]
+        if self.mode_type in EXPEDITION_MODES:
+            has_boss = any(int(s["base_id"]) in BOSS_PVE_MONSTERS for s in self._pve_wave_templates)
+            has_non_boss = any(int(s["base_id"]) not in BOSS_PVE_MONSTERS for s in self._pve_wave_templates)
+            self.pve_total_waves = 3 if (len(self._pve_wave_templates) >= 3 and has_boss and has_non_boss) else 1
         for ent in specs:
+            nid = int(ent["id"])
+            base_id = int(ent["base_id"])
+            kind = str(ent["kind"])
+            # Always keep full static blueprint intact, but hold Bosses until final wave in 3-wave Expedition!
+            if self.pve_total_waves == 3 and self.pve_wave < self.pve_total_waves and kind == "monster" and base_id in BOSS_PVE_MONSTERS:
+                self._next_npc_id = max(self._next_npc_id, nid + 1)
+                self._editor_blueprint[nid] = self._entity_spec_dict(
+                    nid, kind, base_id, int(ent.get("camp", 0)),
+                    float(ent["x"]), float(ent.get("y", 10.0)), float(ent["z"]),
+                    int(ent.get("hp", 500)),
+                    weapon_item_id=int(ent.get("weapon_item_id", 0)),
+                    pair_id=int(ent.get("pair_id", 0)),
+                )
+                continue
             frames.extend(self.editor_restore_one(ent, add_to_blueprint=True))
         return frames
 
@@ -1405,7 +1430,11 @@ class BattleWorld319:
         self._editor_blueprint.pop(npc_id, None)
         if npc is None:
             return []
-        frames = [self.encode_remove_npc(npc_id, 0)]
+        frames: list[bytes] = []
+        # Release any player currently carrying this NPC (restores carry_speed_factor & emits 04/20)
+        if npc.carrier_id and npc.carrier_id in self.carrying:
+            frames.extend(self._release_carry_state(npc.carrier_id))
+        frames.append(self.encode_remove_npc(npc_id, 0))
         if npc.spawned_item_id and npc.spawned_item_id in self.items:
             self.items.pop(npc.spawned_item_id, None)
             frames.append(self.encode_remove_item(npc.spawned_item_id, 0))
@@ -1413,7 +1442,11 @@ class BattleWorld319:
 
     def editor_clear_all(self) -> tuple[int, list[bytes]]:
         count = len(self.npcs)
-        frames = [self.encode_remove_npc(nid, 0) for nid in list(self.npcs)]
+        frames: list[bytes] = []
+        # Cleanly release ALL carried objects before clearing so carry_speed_factor resets to 1.0 & 04/20 is broadcast
+        for cid in list(self.carrying):
+            frames.extend(self._release_carry_state(cid))
+        frames.extend(self.encode_remove_npc(nid, 0) for nid in list(self.npcs))
         frames.extend(self.encode_remove_item(iid, 0) for iid in list(self.items))
         self.npcs.clear()
         self._editor_blueprint.clear()
@@ -1524,11 +1557,11 @@ class BattleWorld319:
                 return []
             if npc.kind in ("weapon_building", "bunker"):
                 if it.base_id in (ITEM_WOOD, ITEM_ORE):
-                    # Validate actor camp, building alive & proximity via unified helper (also releases carry + 04/20 + speed!)
+                    # Validate actor camp, building alive & authoritative actor proximity (both carried & ground items!)
                     if it.carried_by and it.carried_by != char_id:
                         return []
                     was_carried = (it.carried_by == char_id)
-                    actor_pos = positions.get(char_id) if was_carried else None
+                    actor_pos = positions.get(char_id)
                     deliv = self._deliver_material_to_building(char_id, obj_id, npc, actor_pos=actor_pos)
                     if not deliv:
                         return []

@@ -170,6 +170,37 @@ def make_vps_http(bind_host: str, http_port: int, public_host: str,
     return ThreadingHTTPServer((bind_host, http_port), Handler)
 
 
+def resolve_publish_admins(
+    requested: list[str] | None,
+    seeded_accounts: set[str],
+    registered_accounts: set[str],
+) -> set[str]:
+    """Resolve verified public-map publish admins for VPS startup.
+
+    - Never retains hardcoded defaults when `--publish-admin` is omitted or overridden.
+    - Explicitly excludes all seeded/shared test accounts (e.g. `p1testa`/`p1testb`/`p1testc`).
+    - Requires each publish admin account to already exist in the SQLite `accounts` table
+      before granting public publish rights (prevents unauthenticated pre-registration hijacking).
+    """
+    if not requested:
+        return set()
+    seeded_cf = {a.casefold() for a in seeded_accounts if a}
+    reg_cf = {a.casefold() for a in registered_accounts if a}
+    verified: set[str] = set()
+    for acct in requested:
+        cf = str(acct or "").strip().casefold()
+        if not cf:
+            continue
+        if cf in seeded_cf:
+            logging.warning("Refusing public publish right for shared/seeded test account: %s", acct)
+            continue
+        if cf not in reg_cf:
+            logging.warning("Refusing public publish right for unregistered account (must register first): %s", acct)
+            continue
+        verified.add(cf)
+    return verified
+
+
 async def run_server(args) -> None:
     db_path = Path(args.db)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,10 +217,12 @@ async def run_server(args) -> None:
         push_p2_on_login=True,
         invite_only=args.invite_only,
     )
+    seeded_accts: set[str] = set()
     for spec in args.seed_account:
         if ":" not in spec:
             continue
         acc, pwd = spec.split(":", 1)
+        seeded_accts.add(acc)
         try:
             gateway.account_store.register(acc, pwd)
             logging.info("Seeded test account: %s", acc)
@@ -198,21 +231,25 @@ async def run_server(args) -> None:
             logging.info("Verified existing test account: %s", acc)
 
     # Authorize registered accounts for in-room `/ed` editing & personal drafts.
-    # Public map publish (`/ed 发布`) is STRICTLY restricted to explicit --publish-admin accounts (NEVER shared test accounts!).
+    # Public map publish (`/ed 发布`) requires explicit --publish-admin, excludes seeded/shared accounts,
+    # and requires pre-existing registered identity in SQLite (defaults to disabled if none verified).
     gateway.rooms319.map_editor.allow_all_registered = True
     gateway.rooms319.map_editor.default_auto_save = False
-    gateway.rooms319.map_editor.publish_admins = {a.casefold() for a in args.publish_admin if a}
+    reg_accts: list[str] = []
     try:
         import sqlite3
         with sqlite3.connect(db_path) as _db:
             reg_accts = [r[0] for r in _db.execute("SELECT account FROM accounts").fetchall()]
         gateway.rooms319.map_editor.authorize_accounts(reg_accts)
-        logging.info(
-            "Authorized %d registered accounts for in-room /ed drafts (default_auto_save=False, publish_admins=%s): %s",
-            len(reg_accts), sorted(gateway.rooms319.map_editor.publish_admins), reg_accts,
-        )
     except Exception as exc:
         logging.warning("Could not enumerate registered accounts for map editor: %s", exc)
+    gateway.rooms319.map_editor.publish_admins = resolve_publish_admins(
+        args.publish_admin, seeded_accts, set(reg_accts)
+    )
+    logging.info(
+        "Map editor ready | draft_accounts=%d default_auto_save=False verified_publish_admins=%s",
+        len(reg_accts), sorted(gateway.rooms319.map_editor.publish_admins),
+    )
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -257,7 +294,7 @@ def main() -> None:
     parser.add_argument("--verbose-movement-logs", action="store_true", default=False)
     parser.add_argument("--invite-only", action="store_true", default=False)
     parser.add_argument("--seed-account", action="append", default=[])
-    parser.add_argument("--publish-admin", action="append", default=["986036734"])
+    parser.add_argument("--publish-admin", action="append", default=None)
     args = parser.parse_args()
     handlers: list[logging.Handler] = []
     if args.log_file:
