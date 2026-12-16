@@ -139,6 +139,22 @@ DEFAULT_ADMIN_ACCOUNTS = DEFAULT_PUBLISH_ADMINS
 BASE_ID_TO_PRESET: dict[int, dict[str, Any]] = {
     int(v["base_id"]): v for v in ENTITY_PRESETS.values()
 }
+VALID_ENTITY_KINDS = frozenset({str(v["kind"]) for v in ENTITY_PRESETS.values()} | {"custom", "passage", "jingkou"})
+
+
+def _strict_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError("expected int, not bool/other")
+    return val
+
+
+def _strict_float(val: Any) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError("expected finite number, not bool/other")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError("expected finite float")
+    return f
 
 _SAFE_ACCOUNT_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 
@@ -846,6 +862,7 @@ class AdminMapEditor319:
             if len(raw_entities) > MAX_EDITOR_NPCS:
                 return f"[地图编辑器] 草稿实体数 ({len(raw_entities)}) 超过上限 ({MAX_EDITOR_NPCS})，已拒绝加载。", []
             validated_entities: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
             valid_bids = self._npc_base_ids()
             for idx, ent in enumerate(raw_entities):
                 if not isinstance(ent, dict):
@@ -854,31 +871,46 @@ class AdminMapEditor319:
                     if req_k not in ent or ent[req_k] is None:
                         return f"[地图编辑器] 草稿第 {idx + 1} 项缺少必填字段 {req_k}，已拒绝加载（现场未修改）。", []
                 try:
-                    eid = int(ent["id"])
-                    bid = int(ent["base_id"])
-                    kind = str(ent["kind"]).strip()
-                    ex = float(ent["x"])
-                    ey = float(ent.get("y", 10.0)) if ent.get("y") is not None else 10.0
-                    ez = float(ent["z"])
-                    camp_v = int(ent.get("camp", 0)) if ent.get("camp") is not None else 0
-                    hp_v = max(1, int(ent.get("hp", 500))) if ent.get("hp") is not None else 500
-                    wid_v = int(ent.get("weapon_item_id", 0)) if ent.get("weapon_item_id") is not None else 0
-                    pid_v = int(ent.get("pair_id", 0)) if ent.get("pair_id") is not None else 0
+                    eid = _strict_int(ent["id"])
+                    bid = _strict_int(ent["base_id"])
+                    raw_kind = ent["kind"]
+                    if not isinstance(raw_kind, str):
+                        raise TypeError("kind must be str")
+                    kind = raw_kind.strip()
+                    ex = _strict_float(ent["x"])
+                    ey = _strict_float(ent["y"]) if ("y" in ent and ent["y"] is not None) else 10.0
+                    ez = _strict_float(ent["z"])
+                    camp_v = _strict_int(ent["camp"]) if ("camp" in ent and ent["camp"] is not None) else 0
+                    hp_v = _strict_int(ent["hp"]) if ("hp" in ent and ent["hp"] is not None) else 500
+                    wid_v = _strict_int(ent["weapon_item_id"]) if ("weapon_item_id" in ent and ent["weapon_item_id"] is not None) else 0
+                    pid_v = _strict_int(ent["pair_id"]) if ("pair_id" in ent and ent["pair_id"] is not None) else 0
                 except (TypeError, ValueError):
                     return f"[地图编辑器] 草稿第 {idx + 1} 项字段类型错误，已拒绝加载（现场未修改）。", []
-                if not kind or not (1 <= bid <= 65535) or bid not in valid_bids or not math.isfinite(ey):
-                    return f"[地图编辑器] 草稿第 {idx + 1} 项实体定义非法 (base_id={bid})，已拒绝加载（现场未修改）。", []
+                if not (1 <= eid <= 0xFFFFFFFF) or eid in seen_ids:
+                    return f"[地图编辑器] 草稿第 {idx + 1} 项实体 ID 非法或重复 ({eid})，已拒绝加载（现场未修改）。", []
+                if kind not in VALID_ENTITY_KINDS:
+                    return f"[地图编辑器] 草稿第 {idx + 1} 项实体类型非法 ({kind})，已拒绝加载（现场未修改）。", []
+                if not (1 <= bid <= 0xFFFF) or bid not in valid_bids:
+                    return f"[地图编辑器] 草稿第 {idx + 1} 项 NpcBase ID 非法 ({bid})，已拒绝加载（现场未修改）。", []
+                if camp_v not in (0, 1, 2) or not (1 <= hp_v <= 0xFFFFFFFF):
+                    return f"[地图编辑器] 草稿第 {idx + 1} 项阵营或血量越界，已拒绝加载（现场未修改）。", []
+                if not (0 <= wid_v <= 0xFFFF) or not (0 <= pid_v <= 0xFFFFFFFF) or abs(ey) > 1000.0:
+                    return f"[地图编辑器] 草稿第 {idx + 1} 项扩展字段越界，已拒绝加载（现场未修改）。", []
                 ce = self._validate_coord_pair(ex, ez)
                 if ce is not None:
                     return f"[地图编辑器] 草稿第 {idx + 1} 项包含非法坐标，已拒绝加载（现场未修改）：{ce}", []
+                seen_ids.add(eid)
                 validated_entities.append({
                     "id": eid, "kind": kind, "base_id": bid, "camp": camp_v,
                     "x": ex, "y": ey, "z": ez, "hp": hp_v,
                     "weapon_item_id": wid_v, "pair_id": pid_v,
                 })
             prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
+            try:
+                frames = world.editor_restore_snapshot(validated_entities)
+            except (ValueError, TypeError, KeyError, Exception) as exc:
+                return f"[地图编辑器] 草稿实体构建/编码失败，已拒绝加载（现场未修改）：{exc}", []
             self._push_undo(world, {"op": "restore_clear", "specs": prev_specs})
-            frames = world.editor_restore_snapshot(validated_entities)
             return f"[地图编辑器] 已加载账号 {target_acct} 的草稿布局，当前实体数={len(world.npcs)}", frames
 
         if sub == "reload":

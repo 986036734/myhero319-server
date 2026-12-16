@@ -36,7 +36,9 @@ import logging
 from pathlib import Path
 import struct
 import tempfile
+import threading
 import time
+from typing import Any
 import unittest
 
 from server import myhero_319_gateway as gw319
@@ -202,6 +204,24 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(p1601.dayChallengeQuestCompleteQuestIDVec), 2)
         self.assertEqual((p1601.dayChallengeQuestLoop, p1601.dayChallengeQuestNumInLoop), (2, 1))
 
+        # 8-thread concurrent turn_in_quest race on a single completed quest -> strictly 1 succeeds, 7 return None
+        self.gateway.p6.store.advance_accepted_quests(cid, delta=1)
+        race_qid = int(third["quest_id"])
+        barrier = threading.Barrier(8)
+        race_results: list[Any] = [None] * 8
+
+        def _worker(idx: int) -> None:
+            barrier.wait()
+            race_results[idx] = self.gateway.p6.store.turn_in_quest(cid, race_qid, day_key="2026-12-16")
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(sum(1 for r in race_results if r is not None), 1)
+        self.assertEqual(sum(1 for r in race_results if r is None), 7)
+
     async def test_2_cake_concurrent_dedup_070e_allexp_and_relog_persistence(self) -> None:
         ca, cid_a, _ = await self._login("fix_cake_a", "烘焙甲")
         cb, cid_b, _ = await self._login("fix_cake_b", "烘焙乙")
@@ -304,21 +324,27 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(101, world.carrying)
         self.assertAlmostEqual(c1.move_speed, 1.15, places=3)
 
-        # P1-E: Non-finite coords & out-of-range actor_pos on 04/3e MUST be rejected!
-        ore2 = SceneItem319(item_id=77202, base_id=ITEM_ORE, x=bld.x, y=bld.y, z=bld.z)
+        # P1-E: Fresh building (need_ore == 2) — far-away 04/3e drop AND far-away 04/64 ground trigger
+        # on an ore sitting right at the building MUST BOTH be rejected (need_ore strictly 2 -> 2 -> 2)!
+        bld_fresh = next(
+            n for n in world.npcs.values()
+            if n.kind == "weapon_building" and n.camp == 1 and n.npc_id != bld.npc_id
+        )
+        self.assertEqual(bld_fresh.need_ore, 2)
+        ore2 = SceneItem319(item_id=77202, base_id=ITEM_ORE, x=bld_fresh.x, y=bld_fresh.y, z=bld_fresh.z)
         world.items[ore2.item_id] = ore2
         world.handle_carry_request(101, ore2.item_id, 3, now=t + 11.0)
-        need_before = bld.need_ore
-        self.assertEqual(world.handle_putdown_end(101, float("nan"), bld.z, bld.npc_id, actor_pos=(bld.x, bld.y, bld.z)), ([], False))
-        self.assertEqual(bld.need_ore, need_before)
-        # Actor 40m away submitting forged drop coords near building -> rejected delivery, item clamps to actor_pos,
-        # AND subsequent 04/64 ground trigger while actor remains 40m away STILL fails (need_ore stays 2 -> 2 -> 2)!
-        far_pos = (bld.x + 40.0, bld.y, bld.z)
-        world.handle_putdown_end(101, bld.x, bld.z, bld.npc_id, actor_pos=far_pos)
-        self.assertEqual(bld.need_ore, need_before)
+        self.assertEqual(world.handle_putdown_end(101, float("nan"), bld_fresh.z, bld_fresh.npc_id, actor_pos=(bld_fresh.x, bld_fresh.y, bld_fresh.z)), ([], False))
+        self.assertEqual(bld_fresh.need_ore, 2)
+        far_pos = (bld_fresh.x + 40.0, bld_fresh.y, bld_fresh.z)
+        world.handle_putdown_end(101, bld_fresh.x, bld_fresh.z, bld_fresh.npc_id, actor_pos=far_pos)
+        self.assertEqual(bld_fresh.need_ore, 2)
         self.assertAlmostEqual(ore2.x, far_pos[0], places=2)
-        self.assertEqual(world.handle_trigger_npc(101, ore2.item_id, 3, bld.npc_id, {101: far_pos}), [])
-        self.assertEqual(bld.need_ore, need_before)
+        # Even if a ground ore is already right beside the building, player 40m away CANNOT trigger 04/64 delivery!
+        ore3 = SceneItem319(item_id=77203, base_id=ITEM_ORE, x=bld_fresh.x, y=bld_fresh.y, z=bld_fresh.z)
+        world.items[ore3.item_id] = ore3
+        self.assertEqual(world.handle_trigger_npc(101, ore3.item_id, 3, bld_fresh.npc_id, {101: far_pos}), [])
+        self.assertEqual(bld_fresh.need_ore, 2)
 
     async def test_4_expedition_coop_room_3waves_exact_1_boss_and_timeout_loss(self) -> None:
         # P2-2: Check ALL monsters on Pirate 2000/2001/2002 lie in their exact difficulty tiers
@@ -387,7 +413,8 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(won_final)
             self.assertEqual((w.pve_killed_bosses, w._pve_boss_total()), (1, 1))
 
-        # P1-C: Even after `/ed clear` + `/ed undo` on Wave 1, Expedition 2000 & 2003 STILL produce exact 1/1 bosses!
+        # P1-C: Even after `/ed clear` + `/ed undo` on Wave 1 OR on Wave 3 AFTER killing the Boss,
+        # Expedition 2000 & 2003 MUST STILL produce exact 1/1 bosses (NEVER respawn killed Boss -> 2/1)!
         ed_pve = AdminMapEditor319(store, admin_accounts={"986036734"}, allow_all_registered=True, auto_save=False)
         for mid, osm, mode in ((2000, "haizeilaixi.osm", 15), (2003, "yuansuwangzuo.osm", 16)):
             c_u = BattleCombat319(mid, osm, {211: 1}, {211: (0, 10, 0)}, mode_type=mode)
@@ -395,10 +422,27 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
             ed_pve.handle_command("986036734", 211, "/ed clear", w_u, (0.0, 10.0, 0.0))
             ed_pve.handle_command("986036734", 211, "/ed undo", w_u, (0.0, 10.0, 0.0))
             self.assertEqual(sum(1 for n in w_u.npcs.values() if n.kind == "monster" and n.base_id in BOSS_PVE_MONSTERS), 0)
-            for _wave in range(3):
+            # Clear Wave 1 & Wave 2
+            for _wave in range(2):
                 for n in list(w_u.npcs.values()):
                     if n.kind == "monster" and n.cur_hp > 0:
                         w_u.handle_npc_hit(211, n.npc_id, 99999)
+            self.assertEqual(w_u.pve_wave, 3)
+            # Wave 3: kill ONLY the Boss first (leave non-boss monsters alive)
+            w3_bosses = [n for n in w_u.npcs.values() if n.kind == "monster" and n.cur_hp > 0 and n.base_id in BOSS_PVE_MONSTERS]
+            self.assertEqual(len(w3_bosses), 1)
+            w_u.handle_npc_hit(211, w3_bosses[0].npc_id, 99999)
+            self.assertEqual(w_u.pve_killed_bosses, 1)
+            self.assertFalse(w_u.finished)
+            # Now `/ed clear` + `/ed undo` on Wave 3 -> MUST respawn 0 bosses!
+            ed_pve.handle_command("986036734", 211, "/ed clear", w_u, (0.0, 10.0, 0.0))
+            ed_pve.handle_command("986036734", 211, "/ed undo", w_u, (0.0, 10.0, 0.0))
+            self.assertEqual(sum(1 for n in w_u.npcs.values() if n.kind == "monster" and n.cur_hp > 0 and n.base_id in BOSS_PVE_MONSTERS), 0)
+            # Finish remaining Wave 3 non-boss monsters -> exact 1/1!
+            for n in list(w_u.npcs.values()):
+                if n.kind == "monster" and n.cur_hp > 0:
+                    w_u.handle_npc_hit(211, n.npc_id, 99999)
+            self.assertTrue(w_u.finished)
             self.assertEqual((w_u.pve_killed_bosses, w_u._pve_boss_total()), (1, 1))
 
         # P1-D: Real Rooms319.tick() Expedition timeout resolves as defeat (win_camp=2) AND preserves 12s box window!
@@ -509,19 +553,31 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(f[:2] == b"\x04\x20" for f in cl_frames))
         editor.handle_command("986036734", 301, "/ed undo", world_a, (0.0, 10.0, 0.0))
 
-        # P2-B: Malformed drafts (129 entities, x=999, x=None, missing x) ALL rejected cleanly without wiping world_a!
+        # P2-B: Malformed drafts (129 entities, x=999, x=None, missing x, id=-1, hp=2^32, kind=[], x=False, duplicate id)
+        # ALL rejected cleanly with zero mutation to world_a.npcs; direct editor_restore_snapshot also rejects atomically!
         draft_file = store.draft_path_for("friend1", 3, "huangjincheng.osm")
-        npcs_before_bad = len(world_a.npcs)
+        npc_ids_before_bad = set(world_a.npcs.keys())
         for bad_entities in (
-            [{"id": i, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0} for i in range(129)],
+            [{"id": i + 1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0} for i in range(129)],
             [{"id": 1, "kind": "tower", "base_id": 12000, "x": 999.0, "z": 1.0}],
             [{"id": 1, "kind": "tower", "base_id": 12000, "x": None, "z": 1.0}],
             [{"id": 1, "kind": "tower", "base_id": 12000, "z": 1.0}],
+            [{"id": -1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0}],
+            [{"id": 1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0, "hp": 4294967296}],
+            [{"id": 1, "kind": [], "base_id": 12000, "x": 1.0, "z": 1.0}],
+            [{"id": 1, "kind": "tower", "base_id": 12000, "x": False, "z": 1.0}],
+            [
+                {"id": 1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0},
+                {"id": 1, "kind": "tower", "base_id": 12000, "x": 2.0, "z": 2.0},
+            ],
         ):
             draft_file.write_text(json.dumps({"entities": bad_entities}), encoding="utf-8")
             rep_bad, _ = editor.handle_command("friend1", 301, "/ed 加载草稿", world_a, (0.0, 10.0, 0.0))
-            self.assertIn("拒绝加载", rep_bad)
-            self.assertEqual(len(world_a.npcs), npcs_before_bad)
+            self.assertIn("拒绝加载", rep_bad, f"Expected rejection for {bad_entities!r}, got {rep_bad!r}")
+            self.assertEqual(set(world_a.npcs.keys()), npc_ids_before_bad)
+        with self.assertRaises(ValueError):
+            world_a.editor_restore_snapshot([{"id": -1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0}])
+        self.assertEqual(set(world_a.npcs.keys()), npc_ids_before_bad)
 
         # P2-D: Deleting legacy revision=0 public map file MUST trigger conflict on `/ed 发布` (not silently recreate)!
         pub_path.unlink()

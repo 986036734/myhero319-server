@@ -1379,29 +1379,96 @@ class BattleWorld319:
         return frames
 
     def editor_restore_snapshot(self, specs: list[dict[str, Any]]) -> list[bytes]:
-        """Restore world NPCs from a full snapshot (preserves Expedition wave boss filtering on Wave 1/2!)."""
-        _, frames = self.editor_clear_all()
-        self._pve_wave_templates = [dict(e) for e in specs if str(e.get("kind")) == "monster"]
-        if self.mode_type in EXPEDITION_MODES:
-            has_boss = any(int(s["base_id"]) in BOSS_PVE_MONSTERS for s in self._pve_wave_templates)
-            has_non_boss = any(int(s["base_id"]) not in BOSS_PVE_MONSTERS for s in self._pve_wave_templates)
-            self.pve_total_waves = 3 if (len(self._pve_wave_templates) >= 3 and has_boss and has_non_boss) else 1
+        """Restore world NPCs atomically from a snapshot (validates & pre-encodes BEFORE clearing live scene,
+        and preserves Wave 1/2 boss hold AND already-killed Wave 3 bosses so killed count never exceeds 1/1!).
+        """
+        # Phase 1: Validate & pre-build + pre-encode EVERY entity BEFORE mutating self.npcs!
+        def _req_int(v: Any, field_name: str) -> int:
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise ValueError(f"invalid int for {field_name}: {v!r}")
+            return v
+
+        def _req_float(v: Any, field_name: str) -> float:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"invalid float for {field_name}: {v!r}")
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"non-finite float for {field_name}: {v!r}")
+            return fv
+
+        prepared_entries: list[tuple[dict[str, Any], bool]] = []
+        seen_ids: set[int] = set()
+        new_templates: list[dict[str, Any]] = []
         for ent in specs:
-            nid = int(ent["id"])
-            base_id = int(ent["base_id"])
-            kind = str(ent["kind"])
-            # Always keep full static blueprint intact, but hold Bosses until final wave in 3-wave Expedition!
-            if self.pve_total_waves == 3 and self.pve_wave < self.pve_total_waves and kind == "monster" and base_id in BOSS_PVE_MONSTERS:
+            if not isinstance(ent, dict):
+                raise ValueError("entity spec must be a dict")
+            nid = _req_int(ent["id"], "id")
+            base_id = _req_int(ent["base_id"], "base_id")
+            raw_kind = ent["kind"]
+            if not isinstance(raw_kind, str) or not raw_kind.strip():
+                raise ValueError(f"invalid kind for id={nid}: {raw_kind!r}")
+            kind = raw_kind.strip()
+            camp = _req_int(ent.get("camp", 0), "camp")
+            hp = _req_int(ent.get("hp", 500), "hp")
+            ex = _req_float(ent["x"], "x")
+            ey = _req_float(ent.get("y", 10.0), "y")
+            ez = _req_float(ent["z"], "z")
+            wid = _req_int(ent.get("weapon_item_id", 0), "weapon_item_id")
+            pid = _req_int(ent.get("pair_id", 0), "pair_id")
+            if not (1 <= nid <= 0xFFFFFFFF) or nid in seen_ids:
+                raise ValueError(f"invalid or duplicate npc id: {nid}")
+            if not (1 <= base_id <= 0xFFFF) or not (1 <= hp <= 0xFFFFFFFF) or not (0 <= camp <= 2):
+                raise ValueError(f"out-of-range npc fields for id={nid}")
+            if not (0 <= wid <= 0xFFFF) or not (0 <= pid <= 0xFFFFFFFF):
+                raise ValueError(f"out-of-range weapon/pair id for id={nid}")
+            seen_ids.add(nid)
+            probe_npc = WorldNpc319(
+                npc_id=nid, kind=kind, base_id=base_id, camp=camp,
+                x=ex, y=ey, z=ez, cur_hp=hp, max_hp=hp, weapon_item_id=wid, pair_id=pid,
+            )
+            # Pre-encode wire frames to guarantee zero struct.error AFTER clear
+            _ = self.encode_add_npc(probe_npc)
+            if kind == "weapon_building" and wid:
+                _ = self.encode_add_item(SceneItem319(item_id=1, base_id=wid, x=ex, y=ey, z=ez))
+            clean_spec = self._entity_spec_dict(nid, kind, base_id, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid)
+            if kind == "monster":
+                new_templates.append(dict(clean_spec))
+            prepared_entries.append((clean_spec, True))
+
+        if self.mode_type in EXPEDITION_MODES:
+            has_boss = any(int(s["base_id"]) in BOSS_PVE_MONSTERS for s in new_templates)
+            has_non_boss = any(int(s["base_id"]) not in BOSS_PVE_MONSTERS for s in new_templates)
+            new_total_waves = 3 if (len(new_templates) >= 3 and has_boss and has_non_boss) else 1
+            boss_total = sum(1 for s in new_templates if int(s["base_id"]) in BOSS_PVE_MONSTERS)
+            bosses_allowed = 0 if (new_total_waves == 3 and self.pve_wave < new_total_waves) else max(0, boss_total - self.pve_killed_bosses)
+        else:
+            new_total_waves = 1
+            bosses_allowed = 999999
+
+        # Decide which bosses may instantiate without exceeding bosses_allowed
+        final_entries: list[tuple[dict[str, Any], bool]] = []
+        bosses_instantiated = 0
+        for clean_spec, _ in prepared_entries:
+            is_boss = (clean_spec["kind"] == "monster" and int(clean_spec["base_id"]) in BOSS_PVE_MONSTERS)
+            should_spawn = True
+            if self.mode_type in EXPEDITION_MODES and is_boss:
+                if bosses_instantiated >= bosses_allowed:
+                    should_spawn = False
+                else:
+                    bosses_instantiated += 1
+            final_entries.append((clean_spec, should_spawn))
+
+        # Phase 2: Atomic swap once all entries passed build & wire encoding
+        _, frames = self.editor_clear_all()
+        self._pve_wave_templates = new_templates
+        self.pve_total_waves = new_total_waves
+        for clean_spec, should_spawn in final_entries:
+            nid = int(clean_spec["id"])
+            if not should_spawn:
                 self._next_npc_id = max(self._next_npc_id, nid + 1)
-                self._editor_blueprint[nid] = self._entity_spec_dict(
-                    nid, kind, base_id, int(ent.get("camp", 0)),
-                    float(ent["x"]), float(ent.get("y", 10.0)), float(ent["z"]),
-                    int(ent.get("hp", 500)),
-                    weapon_item_id=int(ent.get("weapon_item_id", 0)),
-                    pair_id=int(ent.get("pair_id", 0)),
-                )
+                self._editor_blueprint[nid] = dict(clean_spec)
                 continue
-            frames.extend(self.editor_restore_one(ent, add_to_blueprint=True))
+            frames.extend(self.editor_restore_one(clean_spec, add_to_blueprint=True))
         return frames
 
     def editor_move_npc(
