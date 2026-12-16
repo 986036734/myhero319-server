@@ -282,7 +282,9 @@ class Rooms319:
                 if settings.current and not settings.current.started_ms:
                     self._finish_loading(departure.after, settings)
             else:
-                del self.settings[rid]
+                old_settings = self.settings.pop(rid, None)
+                if old_settings is not None and old_settings.current is not None and old_settings.current.world is not None:
+                    self.map_editor.cleanup_world(old_settings.current.world)
             self.refresh()
 
     def try_reconnect_battle(self, session) -> list[bytes] | None:
@@ -341,10 +343,14 @@ class Rooms319:
         session.postauth_machine.phase = PHASE.PREPARE_ROOM
         session.postauth_machine.scene_sync_acked = False
         settings.levels[cid] = session.postauth_machine.character.level
-        counts = Counter(settings.camps.values())
-        # [原版已验证] PrepareRoomPlayerList.lua only renders campType==1 (Blue) and campType==2 (Red).
-        # Always assign balanced camp 1 or 2 so every player appears in the prepare room UI across all modes.
-        camp = 1 if counts[1] <= counts[2] else 2
+        if room.game_mode in (15, 16):
+            # Co-op Expedition (Pirate/Elemental): all players share player camp 1 against camp 2 monsters
+            camp = 1
+        else:
+            counts = Counter(settings.camps.values())
+            # [原版已验证] PrepareRoomPlayerList.lua only renders campType==1 (Blue) and campType==2 (Red).
+            # Always assign balanced camp 1 or 2 so every player appears in the prepare room UI across all modes.
+            camp = 1 if counts[1] <= counts[2] else 2
         settings.camps[cid] = camp
         encoded = {p.char_id: player_data(p, settings) for p in room.players}
         slot_idx = max(0, len(room.players) - 1)
@@ -477,6 +483,8 @@ class Rooms319:
         self.refresh()
 
     def _return(self, room, settings):
+        if settings.current is not None and settings.current.world is not None:
+            self.map_editor.cleanup_world(settings.current.world)
         settings.current = None
         for player in room.players:
             if player.ready:
@@ -832,7 +840,9 @@ class Rooms319:
                 return self.handle(session, struct.pack('<BBB32s32s', 14, 0, 2, rand_name, b'') + opts)
             if key == b'\x04\x72' and len(payload) == 6:
                 cake_npc_id, = struct.unpack_from('<I', payload, 2)
-                return self.rest_room.start_construct_cake(cid, cake_npc_id)
+                return self.rest_room.start_construct_cake(
+                    cid, cake_npc_id, scene_ready=bool(session.postauth_machine.scene_sync_acked)
+                )
             if key == b'\x04\x74':
                 return self.rest_room.end_construct_cake(cid)
 
@@ -1022,10 +1032,15 @@ class Rooms319:
         settings.raw = raw
         notices = [b'\x0e\x12' + raw]
         # Clear non-host ready flags when map/mode changes so guests re-confirm on the new map.
-        # Also ensure every player has a valid Blue(1)/Red(2) camp so PrepareRoomPlayerList renders them.
+        # In Expedition co-op (15, 16) unify all players to camp 1; otherwise ensure valid Blue(1)/Red(2) camp.
+        is_coop_pve = updated.game_mode in (15, 16)
         counts = Counter(c for c in settings.camps.values() if c in (1, 2))
         for player in updated.players:
-            if settings.camps.get(player.char_id) not in (1, 2):
+            if is_coop_pve:
+                if settings.camps.get(player.char_id) != 1:
+                    settings.camps[player.char_id] = 1
+                    notices.append(struct.pack('<BBIB', 14, 0x28, player.char_id, 1))
+            elif settings.camps.get(player.char_id) not in (1, 2):
                 new_camp = 1 if counts[1] <= counts[2] else 2
                 settings.camps[player.char_id] = new_camp
                 counts[new_camp] += 1
@@ -1044,6 +1059,8 @@ class Rooms319:
         cid = session.selected_character_id
         if (settings.current is not None or len(payload) != 3
                 or session.postauth_machine.phase != PHASE.PREPARE_ROOM):
+            return []
+        if room.game_mode in (15, 16):
             return []
         camp = payload[2]
         if camp not in (1, 2):

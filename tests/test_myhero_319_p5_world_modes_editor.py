@@ -220,7 +220,9 @@ class P5WorldModesEditor319Test(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(combat.combatants[a_id].cur_hp, 100)
         self.assertTrue(any(f[:2] == b"\x04\x21" for f in tw_frames))
 
-        # Neutral portal 9301 -> teleports to paired 9302!
+        # Neutral portal 9301 -> move within range & teleport to paired 9302!
+        p9301 = world.npcs[9301]
+        settings.current.positions[a_id] = (p9301.x, p9301.y, p9301.z)
         await a_cli.send(struct.pack("<BBI", 4, 0x2B, 9301))
         pt_frames = await self._collect_until_ping(a_cli)
         self.assertTrue(any(f[:2] == b"\x04\x21" for f in pt_frames))
@@ -266,13 +268,16 @@ class P5WorldModesEditor319Test(unittest.IsolatedAsyncioTestCase):
         adm_cli, adm_id = await self._login_hall("admin", "管地图")
         usr_cli, usr_id = await self._login_hall("p5guest", "普通玩")
 
-        # 1) Cake Rest Room (0e/47 -> Map 301 rest_cake.osm) + construct cake (04/72)
+        # 1) Cake Rest Room (0e/47 -> Map 301 rest_cake.osm -> C2S 04/1a -> 04/05+04/77) + construct cake (04/72)
         await usr_cli.send(b"\x0e\x47")
         cake_enter = await self._collect_until_ping(usr_cli)
         self.assertTrue(any(f[:2] == b"\x04\x14" and struct.unpack_from("<H", f, 2)[0] == 301 for f in cake_enter))
         self.assertTrue(any(f[:2] == b"\x04\x7a" for f in cake_enter))
-        self.assertTrue(any(f[:2] == b"\x04\x77" and len(f) == 19 for f in cake_enter))
         self.assertTrue(any(f[:2] == b"\x0e\x48" and len(f) == 117 for f in cake_enter))
+        await usr_cli.send(b"\x04\x1a")
+        cake_ack = await self._collect_until_ping(usr_cli)
+        self.assertTrue(any(f[:2] == b"\x04\x05" for f in cake_ack))
+        self.assertTrue(any(f[:2] == b"\x04\x77" and len(f) == 19 for f in cake_ack))
         await usr_cli.send(struct.pack("<BBI", 4, 0x72, 88001))
         cake_build = await self._collect_until_ping(usr_cli)
         self.assertTrue(any(f[:2] == b"\x04\x76" for f in cake_build))
@@ -335,9 +340,9 @@ class P5WorldModesEditor319Test(unittest.IsolatedAsyncioTestCase):
         await self._collect_until_ping(adm_cli)
         self.assertEqual(len(world.npcs), 2)
 
-        await adm_cli.send(_encode_chat("/ed save"))
+        await adm_cli.send(_encode_chat("/ed publish"))
         sv = await self._collect_until_ping(adm_cli)
-        self.assertTrue(any("已保存 2 个实体" in f.decode("utf-8", "ignore") for f in sv))
+        self.assertTrue(any("已发布 2 个静态布局实体" in f.decode("utf-8", "ignore") for f in sv))
         self.assertTrue((self.maps_dir / "jiangshisenlin_id401.json").is_file())
 
         await adm_cli.send(_encode_chat("/ed clear"))

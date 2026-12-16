@@ -75,14 +75,15 @@ def build_share_client(
 
     # Replace README with direct ready-to-play friend instructions
     readme = (
-        f"疯狂勇士 3.19 联机测试客户端（服务器：{public_host}）\r\n"
+        f"疯狂勇士 3.19 联机测试客户端（香港服务器：{public_host}）\r\n"
         f"======================================================\r\n"
         f"【启动步骤】\r\n"
         f"1. 将整个压缩包完整解压到任意纯英文或中文路径（不要在压缩包内直接双击运行）。\r\n"
-        f"2. 双击目录里的 MyHeroes.exe 即可启动游戏（配置已全部预设完毕，无需手动修改）。\r\n"
+        f"2. 推荐双击目录里的【启动游戏.bat】运行（会自动清理上次残留的日志文件，保持目录清爽）；\r\n"
+        f"   也可直接双击 MyHeroes.exe 启动（配置已全部预设完毕，无需手动修改）。\r\n"
         f"3. 如果本机开了加速器 / 梯子（TUN 或全局代理模式），请将 {public_host} 设为直连，避免延迟过高。\r\n"
         f"\r\n"
-        f"【测试账号】（已预置 2 级起步，选一个和朋友错开使用）\r\n"
+        f"【测试账号】（已预置 30 级起步，选一个和朋友错开使用）\r\n"
         f"- 账号 1：p1testa   密码：Test319!\r\n"
         f"- 账号 2：p1testb   密码：Test319!\r\n"
         f"- 账号 3：p1testc   密码：Test319!\r\n"
@@ -94,6 +95,15 @@ def build_share_client(
         f"- 登录端口：{login_port} / 游戏端口：{game_port} / 注册与列表：{http_port}\r\n"
     )
     (out_dir / "联机测试说明.txt").write_text(readme, encoding="utf-8", newline="\r\n")
+
+    # Auto-clean residual engine logs launcher script
+    bat_content = (
+        "@echo off\r\n"
+        "cd /d \"%~dp0\"\r\n"
+        "del /q /f exe_*.log core_*.log ui_*.log log_*.txt 2>nul\r\n"
+        "start \"\" \"%~dp0MyHeroes.exe\"\r\n"
+    )
+    (out_dir / "启动游戏.bat").write_text(bat_content, encoding="gb18030", newline="")
 
     # Verify pinned binaries & patched configs
     for name, expected_sha in PINNED.items():
@@ -124,7 +134,7 @@ def build_share_client(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--public-host", default="20.102.249.199")
+    parser.add_argument("--public-host", default="156.233.228.234")
     parser.add_argument("--login-port", type=int, default=17319)
     parser.add_argument("--game-port", type=int, default=17320)
     parser.add_argument("--http-port", type=int, default=18319)

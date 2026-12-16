@@ -50,6 +50,12 @@ class LevelStore:
                         CHECK (typeof(level)='integer' AND level BETWEEN 1 AND 65535),
                     updated_at TEXT NOT NULL
                 )''')
+                db.execute('''CREATE TABLE IF NOT EXISTS character_exp (
+                    char_id INTEGER PRIMARY KEY REFERENCES characters(char_id),
+                    exp INTEGER NOT NULL DEFAULT 0
+                        CHECK (typeof(exp)='integer' AND exp >= 0),
+                    updated_at TEXT NOT NULL
+                )''')
 
     @contextlib.contextmanager
     def _connection(self):
@@ -100,3 +106,54 @@ class LevelStore:
                        'updated_at=excluded.updated_at',
                        (char_id, level, datetime.now(timezone.utc).isoformat(timespec='seconds')))
             return CharacterLevel(char_id, level)
+
+    def get_exp_for_account(self, account: str) -> int:
+        """Return persisted current-level EXP carry (shared across battle settlement & cake room)."""
+        with self._connection() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            char_id = self._character_id(db, account)
+            now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
+            db.execute('INSERT INTO character_exp(char_id,exp,updated_at) VALUES (?,0,?) '
+                       'ON CONFLICT(char_id) DO NOTHING', (char_id, now_iso))
+            row = db.execute('SELECT exp FROM character_exp WHERE char_id=?', (char_id,)).fetchone()
+            return int(row[0]) if row else 0
+
+    def add_exp_for_account(
+        self,
+        account: str,
+        gain_exp: int,
+        level_table: dict[int, dict],
+        *,
+        max_level: int = 199,
+    ) -> tuple[int, int, int, int]:
+        """Atomically add EXP into the unified SQLite ledger and apply any level-ups.
+
+        Returns `(old_level, new_level, new_exp, next_level_need_exp)`.
+        """
+        _level(max_level)
+        gain = max(0, int(gain_exp))
+        now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        with self._connection() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            char_id = self._character_id(db, account)
+            db.execute('INSERT INTO character_levels VALUES (?,1,?) '
+                       'ON CONFLICT(char_id) DO NOTHING', (char_id, now_iso))
+            db.execute('INSERT INTO character_exp(char_id,exp,updated_at) VALUES (?,0,?) '
+                       'ON CONFLICT(char_id) DO NOTHING', (char_id, now_iso))
+            old_lv = int(db.execute('SELECT level FROM character_levels WHERE char_id=?', (char_id,)).fetchone()[0])
+            cur_exp = int(db.execute('SELECT exp FROM character_exp WHERE char_id=?', (char_id,)).fetchone()[0])
+            new_lv = max(1, min(max_level, old_lv))
+            new_exp = cur_exp + gain
+            while new_lv < max_level:
+                need = int(level_table.get(new_lv, {}).get('expNeeded', 99999999))
+                if need <= 0 or new_exp < need:
+                    break
+                new_exp -= need
+                new_lv += 1
+            if new_lv > old_lv:
+                db.execute('UPDATE character_levels SET level=?, updated_at=? WHERE char_id=?',
+                           (new_lv, now_iso, char_id))
+            db.execute('UPDATE character_exp SET exp=?, updated_at=? WHERE char_id=?',
+                       (new_exp, now_iso, char_id))
+            next_need = int(level_table.get(new_lv, {}).get('expNeeded', 99999999))
+            return old_lv, new_lv, new_exp, next_need

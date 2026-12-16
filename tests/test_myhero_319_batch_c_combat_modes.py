@@ -66,12 +66,12 @@ class BatchCCombatModes319Test(unittest.IsolatedAsyncioTestCase):
         init_suites = combat.initial_suite_status_frames()
         self.assertGreaterEqual(len(init_suites), 5)
 
-        # Captain America (3030): revive gives 6s invincibility (Status 8) + speed boost + 3030 status!
+        # Captain America (3030): revive gives 6s invincibility (Status 8) + timed 3031 haste!
         combat.handle_suicide(1, allow_during_invincible=True)
         rev1, _ = combat.handle_relive(1)
         inv_frame = next(f for f in rev1 if f[:2] == b"\x08\x12" and struct.unpack_from("<H", f, 7)[0] == STATUS_REVIVE_INVINCIBLE)
         self.assertEqual(struct.unpack_from("<H", inv_frame, 14)[0], 6)
-        self.assertTrue(any(f[:2] == b"\x08\x12" and struct.unpack_from("<H", f, 7)[0] == STATUS_SUITE_REVIVE_BOOST for f in rev1))
+        self.assertTrue(any(f[:2] == b"\x08\x12" and struct.unpack_from("<H", f, 7)[0] == 3031 for f in rev1))
 
         # Mercenary (3050): death respawn countdown is 3s instead of 5s!
         die2, _ = combat.handle_suicide(2, allow_during_invincible=True)
@@ -128,19 +128,20 @@ class BatchCCombatModes319Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(w_z.win_camp, 2)
         self.assertIn(1, w_z.zombie_chars)
 
-        # 2. Mode 16 Elemental Throne PVE: 04/a0 initial -> kill all monsters & boss -> 04/a2 + PVE victory!
+        # 2. Mode 16 Elemental Throne PVE: 04/a0 initial -> clear 3 waves -> 04/a2 + Co-op PVE victory!
         c_pve = BattleCombat319(2003, "yuansuwangzuo.osm", {1: 1}, {1: (0, 80, 0)}, mode_type=16)
         w_pve = BattleWorld319(2003, "元素王座", "yuansuwangzuo.osm", 16, c_pve, layout_store=MapLayoutStore319())
         init_f = w_pve.initial_scene_frames(1, 1, int(time.time()))
         self.assertTrue(any(f[:2] == b"\x04\xa0" and len(f) == 22 for f in init_f))
-        monsters = [n for n in w_pve.npcs.values() if n.kind == "monster"]
-        self.assertGreaterEqual(len(monsters), 5)
         won_pve = False
-        for m in monsters:
-            m.cur_hp = 10
-            nf, wflag = w_pve.handle_npc_hit(1, m.npc_id, 50)
-            self.assertTrue(any(f[:2] == b"\x04\xa2" and len(f) == 11 for f in nf))
-            won_pve = won_pve or wflag
+        for _wave in range(w_pve.pve_total_waves):
+            monsters = [n for n in list(w_pve.npcs.values()) if n.kind == "monster" and n.cur_hp > 0]
+            self.assertGreaterEqual(len(monsters), 5)
+            for m in monsters:
+                m.cur_hp = 10
+                nf, wflag = w_pve.handle_npc_hit(1, m.npc_id, 50)
+                self.assertTrue(any(f[:2] == b"\x04\xa2" and len(f) == 11 for f in nf))
+                won_pve = won_pve or wflag
         self.assertTrue(won_pve)
         self.assertEqual(w_pve.win_camp, 1)
 

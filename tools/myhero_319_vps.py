@@ -197,15 +197,18 @@ async def run_server(args) -> None:
             gateway.account_store.enable_native(acc, pwd)
             logging.info("Verified existing test account: %s", acc)
 
-    # Authorize all currently registered accounts (and future registered players) for live `/ed` map building placement
+    # Authorize registered accounts for in-room `/ed` editing & personal drafts (public publish stays admin-only)
     gateway.rooms319.map_editor.allow_all_registered = True
-    gateway.rooms319.map_editor.auto_save = True
+    gateway.rooms319.map_editor.default_auto_save = False
     try:
         import sqlite3
         with sqlite3.connect(db_path) as _db:
             reg_accts = [r[0] for r in _db.execute("SELECT account FROM accounts").fetchall()]
         gateway.rooms319.map_editor.authorize_accounts(reg_accts)
-        logging.info("Authorized %d registered accounts for /ed map editor (auto_save=True): %s", len(reg_accts), reg_accts)
+        logging.info(
+            "Authorized %d registered accounts for in-room /ed drafts (default_auto_save=False, publish_admins=%s): %s",
+            len(reg_accts), sorted(gateway.rooms319.map_editor.publish_admins), reg_accts,
+        )
     except Exception as exc:
         logging.warning("Could not enumerate registered accounts for map editor: %s", exc)
 

@@ -13,7 +13,7 @@ Evidence & policy boundaries:
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import struct
@@ -28,6 +28,10 @@ from server.myhero_319_protocol import ProtoRegistry319, default_proto_registry3
 QUEST_STATE_ACCEPTED = 1
 QUEST_STATE_COMPLETED = 2
 QUEST_STATE_TURNED_IN = 3
+MAX_DAILY_ACTIVE = 100
+DAILY_QUESTS_PER_LOOP = 2
+MAX_DAILY_LOOPS = 8
+GROWTH_DAY_KEY = "forever"
 
 # [重构版自定] Daily active value box thresholds & rewards (virtual currency / verified item 9401 only)
 ACTIVE_BOX_CONFIG: dict[int, dict[str, Any]] = {
@@ -54,8 +58,19 @@ FREE_ACTIVITIES: tuple[dict[str, Any], ...] = (
 )
 
 
-def _utc_day() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+def _utc_day(now_dt: datetime | None = None) -> str:
+    dt = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _fixed_cycle_boundaries(now_dt: datetime | None = None) -> tuple[int, int]:
+    """Fixed UTC calendar boundaries: (next_midnight_epoch, next_monday_midnight_epoch)."""
+    dt = (now_dt if now_dt is not None else datetime.now(timezone.utc)).astimezone(timezone.utc)
+    day_start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    next_day = day_start + timedelta(days=1)
+    days_until_monday = (7 - day_start.weekday()) % 7 or 7
+    next_monday = day_start + timedelta(days=days_until_monday)
+    return int(next_day.timestamp()), int(next_monday.timestamp())
 
 
 def _parse_reward_items(raw: str) -> list[tuple[int, int]]:
@@ -122,28 +137,66 @@ class P6Store319:
                 """
             )
 
-    def ensure_daily_quests(self, char_id: int, daily_defs: list[tuple[int, int]]) -> list[dict[str, Any]]:
-        day = _utc_day()
+    def ensure_daily_quests(
+        self, char_id: int, daily_defs: list[tuple[int, int]], *, day_key: str | None = None
+    ) -> list[dict[str, Any]]:
+        day = day_key or _utc_day()
+        growth_qid = daily_defs[0][0] if daily_defs else -1
         with self._connect() as db, db:
+            # Cross-day refresh: purge stale daily quests from previous days (preserve persistent growth quest)
+            db.execute(
+                "DELETE FROM quests_319 WHERE char_id=? AND quest_id!=? AND day_key!=? AND day_key!=?",
+                (char_id, growth_qid, day, GROWTH_DAY_KEY),
+            )
             rows = db.execute(
                 "SELECT quest_id, state, completed_num, need_num, reward_id, day_key "
                 "FROM quests_319 WHERE char_id=? ORDER BY quest_id",
                 (char_id,),
             ).fetchall()
             existing = {int(r[0]): r for r in rows}
-            if not existing:
-                # Seed initial Grow + Daily Challenge quests from 3.19 DailyTaskConfig.tbl32 (leaving remaining for 16/11)
-                for qid, rid in daily_defs[:2]:
-                    db.execute(
-                        "INSERT OR IGNORE INTO quests_319(char_id,quest_id,state,completed_num,need_num,reward_id,day_key) "
-                        "VALUES (?,?,?,0,1,?,?)",
-                        (char_id, qid, QUEST_STATE_ACCEPTED, rid, day),
-                    )
-                rows = db.execute(
-                    "SELECT quest_id, state, completed_num, need_num, reward_id, day_key "
-                    "FROM quests_319 WHERE char_id=? ORDER BY quest_id",
-                    (char_id,),
-                ).fetchall()
+            # Ensure persistent growth quest exists once
+            if daily_defs and growth_qid not in existing:
+                db.execute(
+                    "INSERT OR IGNORE INTO quests_319(char_id,quest_id,state,completed_num,need_num,reward_id,day_key) "
+                    "VALUES (?,?,?,0,1,?,?)",
+                    (char_id, growth_qid, QUEST_STATE_ACCEPTED, daily_defs[0][1], GROWTH_DAY_KEY),
+                )
+            # Ensure today has at least one seeded daily challenge quest
+            has_today_daily = any(
+                int(r[0]) != growth_qid and str(r[5]) == day
+                for r in rows
+            )
+            if not has_today_daily and len(daily_defs) >= 2:
+                qid, rid = daily_defs[1]
+                db.execute(
+                    "INSERT OR IGNORE INTO quests_319(char_id,quest_id,state,completed_num,need_num,reward_id,day_key) "
+                    "VALUES (?,?,?,0,1,?,?)",
+                    (char_id, qid, QUEST_STATE_ACCEPTED, rid, day),
+                )
+            rows = db.execute(
+                "SELECT quest_id, state, completed_num, need_num, reward_id, day_key "
+                "FROM quests_319 WHERE char_id=? ORDER BY quest_id",
+                (char_id,),
+            ).fetchall()
+        return [
+            {
+                "quest_id": int(r[0]),
+                "state": int(r[1]),
+                "completed_num": int(r[2]),
+                "need_num": int(r[3]),
+                "reward_id": int(r[4]),
+                "day_key": str(r[5]),
+            }
+            for r in rows
+        ]
+
+    def list_quests(self, char_id: int) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT quest_id, state, completed_num, need_num, reward_id, day_key "
+                "FROM quests_319 WHERE char_id=? ORDER BY quest_id",
+                (char_id,),
+            ).fetchall()
         return [
             {
                 "quest_id": int(r[0]),
@@ -194,25 +247,40 @@ class P6Store319:
             )
             return {"quest_id": quest_id, "reward_id": int(row[1])}
 
-    def accept_next_daily(self, char_id: int, daily_defs: list[tuple[int, int]]) -> dict[str, Any] | None:
-        day = _utc_day()
+    def accept_next_daily(
+        self, char_id: int, daily_defs: list[tuple[int, int]], *, day_key: str | None = None
+    ) -> dict[str, Any] | None:
+        day = day_key or _utc_day()
+        growth_qid = daily_defs[0][0] if daily_defs else -1
+        # Refresh stale days first so yesterday's rows never block today's daily pool
+        self.ensure_daily_quests(char_id, daily_defs, day_key=day)
         with self._connect() as db, db:
             have = {
                 int(r[0])
-                for r in db.execute("SELECT quest_id FROM quests_319 WHERE char_id=?", (char_id,)).fetchall()
+                for r in db.execute(
+                    "SELECT quest_id FROM quests_319 WHERE char_id=? AND (day_key=? OR quest_id=?)",
+                    (char_id, day, growth_qid),
+                ).fetchall()
             }
-            for qid, rid in daily_defs:
+            for qid, rid in daily_defs[1:]:
                 if qid not in have:
                     db.execute(
                         "INSERT INTO quests_319(char_id,quest_id,state,completed_num,need_num,reward_id,day_key) "
                         "VALUES (?,?,?,0,1,?,?)",
                         (char_id, qid, QUEST_STATE_ACCEPTED, rid, day),
                     )
-                    return {"quest_id": qid, "state": QUEST_STATE_ACCEPTED, "completed_num": 0, "need_num": 1, "reward_id": rid}
+                    return {
+                        "quest_id": qid,
+                        "state": QUEST_STATE_ACCEPTED,
+                        "completed_num": 0,
+                        "need_num": 1,
+                        "reward_id": rid,
+                        "day_key": day,
+                    }
         return None
 
-    def get_active(self, char_id: int) -> tuple[int, list[int], bool]:
-        day = _utc_day()
+    def get_active(self, char_id: int, *, day_key: str | None = None) -> tuple[int, list[int], bool]:
+        day = day_key or _utc_day()
         with self._connect() as db, db:
             row = db.execute(
                 "SELECT active_value, opened_boxes, daily_bonus_claimed "
@@ -227,12 +295,12 @@ class P6Store319:
                 )
                 return 0, [], False
             opened = [int(x) for x in str(row[1]).split(",") if x.strip().isdigit()]
-            return int(row[0]), opened, bool(row[2])
+            return min(MAX_DAILY_ACTIVE, int(row[0])), opened, bool(row[2])
 
-    def add_active(self, char_id: int, delta: int) -> int:
-        day = _utc_day()
-        val, _, _ = self.get_active(char_id)
-        new_val = min(999, val + max(0, delta))
+    def add_active(self, char_id: int, delta: int, *, day_key: str | None = None) -> int:
+        day = day_key or _utc_day()
+        val, _, _ = self.get_active(char_id, day_key=day)
+        new_val = min(MAX_DAILY_ACTIVE, val + max(0, delta))
         with self._connect() as db, db:
             db.execute(
                 "UPDATE daily_active_319 SET active_value=? WHERE char_id=? AND day_key=?",
@@ -383,39 +451,74 @@ class P6QuestActivityService319:
         ).SerializeToString()
         return struct.pack("<BBH", 0x16, 0x17, len(pb)) + pb
 
-    def _all_quest_envelope(self, quest_protos: list[Any], completed_daily_ids: list[int] | None = None) -> bytes:
-        """[原版已验证] family_16_task.cpp:134,198 AllQuestData with required loop & fresh-time fields."""
+    def _completed_daily_ids(self, quests: list[dict[str, Any]], *, day_key: str | None = None) -> list[int]:
+        """Only count today's turned-in Daily Challenge quests (type==2), excluding persistent Growth quests (type==1)."""
+        day = day_key or _utc_day()
+        out: list[int] = []
+        for q in quests:
+            qid = int(q["quest_id"])
+            if int(q["state"]) != QUEST_STATE_TURNED_IN:
+                continue
+            if self._quest_type_for_id(qid) != 2:
+                continue
+            q_day = str(q.get("day_key") or day)
+            if q_day != day:
+                continue
+            out.append(qid)
+        return out
+
+    def _all_quest_envelope(
+        self,
+        quest_protos: list[Any],
+        completed_daily_ids: list[int] | None = None,
+        *,
+        now_dt: datetime | None = None,
+    ) -> bytes:
+        """[原版已验证] family_16_task.cpp:134,198 AllQuestData with shared loop & fixed calendar fresh-time fields."""
         all_cls = self.protos.get_message_class("command.quest.AllQuestData")
-        now_sec = int(time.time())
-        next_day_sec = ((now_sec // 86400) + 1) * 86400
-        next_week_sec = now_sec + 7 * 86400
-        done_ids = completed_daily_ids or []
+        next_day_sec, next_week_sec = _fixed_cycle_boundaries(now_dt)
+        done_ids = list(completed_daily_ids or ())
+        done_cnt = len(done_ids)
+        loop_idx = min(MAX_DAILY_LOOPS, (done_cnt // DAILY_QUESTS_PER_LOOP) + 1)
+        num_in_loop = (done_cnt % DAILY_QUESTS_PER_LOOP) + 1
         return all_cls(
             questData=quest_protos,
             freshDayChallengeQuestTimeInSec=next_day_sec,
             freshWeekChallengePveQuestTimeInSec=next_week_sec,
             freshWeekChallengePvpQuestTimeInSec=next_week_sec,
-            dayChallengeQuestLoop=1,
-            dayChallengeQuestNumInLoop=max(1, min(8, len(done_ids) + 1)),
+            dayChallengeQuestLoop=loop_idx,
+            dayChallengeQuestNumInLoop=num_in_loop,
             dayChallengeQuestCompleteQuestIDVec=done_ids,
             blueVipFreshHardTimes=3,
         ).SerializeToString()
 
-    def encode_all_quests(self, quests: list[dict[str, Any]]) -> bytes:
+    def encode_all_quests(
+        self, quests: list[dict[str, Any]], *, day_key: str | None = None, now_dt: datetime | None = None
+    ) -> bytes:
         active_qs = [self._build_quest_proto(q) for q in quests if q["state"] != QUEST_STATE_TURNED_IN]
-        done_ids = [int(q["quest_id"]) for q in quests if q["state"] == QUEST_STATE_TURNED_IN]
-        pb = self._all_quest_envelope(active_qs, completed_daily_ids=done_ids)
+        done_ids = self._completed_daily_ids(quests, day_key=day_key)
+        pb = self._all_quest_envelope(active_qs, completed_daily_ids=done_ids, now_dt=now_dt)
         return struct.pack("<BBH", 0x16, 0x03, len(pb)) + pb
 
-    def encode_add_quest(self, q: dict[str, Any]) -> bytes:
-        # [原版已验证] family_16_task.cpp:134 parses 16/01 as AllQuestData
-        pb = self._all_quest_envelope([self._build_quest_proto(q)])
+    def encode_add_quest(
+        self,
+        q: dict[str, Any],
+        *,
+        all_quests: list[dict[str, Any]] | None = None,
+        day_key: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> bytes:
+        # [原版已验证] family_16_task.cpp:134 parses 16/01 as AllQuestData; preserve cycle metadata from full list
+        done_ids = self._completed_daily_ids(all_quests or [], day_key=day_key)
+        pb = self._all_quest_envelope([self._build_quest_proto(q)], completed_daily_ids=done_ids, now_dt=now_dt)
         return struct.pack("<BBH", 0x16, 0x01, len(pb)) + pb
 
     @staticmethod
-    def encode_active_value(value: int, max_value: int = 100) -> bytes:
-        """[原版已验证] 10B 07/80 S2C_SendActiveValueCommand."""
-        return struct.pack("<BBII", 7, 0x80, max(0, int(value)), max(1, int(max_value)))
+    def encode_active_value(value: int, max_value: int = MAX_DAILY_ACTIVE) -> bytes:
+        """[原版已验证] 10B 07/80 S2C_SendActiveValueCommand (clamped to 0..max_value)."""
+        cap = max(1, int(max_value))
+        cur = max(0, min(cap, int(value)))
+        return struct.pack("<BBII", 7, 0x80, cur, cap)
 
     @staticmethod
     def encode_active_boxes(opened: list[int]) -> bytes:
@@ -573,14 +676,14 @@ class P6QuestActivityService319:
             active_gain = max(20, int(rew.get("activeValue", 20) or 20))
             self.wallet_store.apply_for_account(
                 account, {"cash": star_gain},
-                operation_id=f"p6_quest_{cid}_{qid}",
+                operation_id=f"p6_quest_{cid}_{qid}_{_utc_day()}",
                 reason=f"quest {qid} reward",
             )
             new_active = self.store.add_active(cid, active_gain)
             frames = [
                 struct.pack("<BBH", 0x16, 0x0B, qid),
                 struct.pack("<BBH", 0x16, 0x07, qid),
-                self.encode_active_value(new_active, 100),
+                self.encode_active_value(new_active, MAX_DAILY_ACTIVE),
                 *self.p2.encode_money_delta(account, star_delta=star_gain, source_type=2),
             ]
             items = _parse_reward_items(rew.get("itemList", "")) or [(9401, 1)]
@@ -592,7 +695,8 @@ class P6QuestActivityService319:
             nq = self.store.accept_next_daily(cid, self.daily_defs)
             if nq is None:
                 return [struct.pack("<BBH", 0x16, 0x13, 2)]
-            return [self.encode_add_quest(nq)]
+            all_qs = self.store.list_quests(cid)
+            return [self.encode_add_quest(nq, all_quests=all_qs)]
 
         if sub == 0x12:  # C2S_RequestDailyRewardCommand
             if not self.store.mark_daily_bonus_claimed(cid):

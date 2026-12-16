@@ -45,10 +45,57 @@ STATUS_DRAIN_B = 505
 STATUS_SHIELD_UP = 538
 STATUS_ZOMBIE_RAGE = 540          # [原版已验证] StatusBase 540: 暴怒僵尸（无视伤害+加速）
 STATUS_SUITE_REVIVE_BOOST = 3030  # [原版已验证] 美国队长/SWAT/铁头套装: 复活额外无敌+加速
+STATUS_SUITE_REVIVE_HASTE = 3031  # [原版已验证] StatusBase.json:4736 复活移动加速表现
 STATUS_SUITE_PORTAL_BUFF = 3040   # [原版已验证] 橄榄球员/洛克人套装: 传送机关随机增益
 STATUS_SUITE_FAST_RESPAWN = 3050  # [原版已验证] 佣兵邪眼套装: 减少复活时间
 STATUS_SUITE_WATER_IMMUNE = 3060  # [原版已验证] 喵里奥/艾斯套装: 忽略水域/熔岩影响
 STATUS_TREE_FORM = 3080           # [原版已验证] 阿呆套装/StatusBase 3080: 站立变成大树
+
+
+def encode_defencer_result(
+    defencer_id: int,
+    defencer_type: int,
+    defend_by_shield: bool,
+    hurt: int,
+    attack_ret: int = 1,
+) -> bytes:
+    """[原版已验证] 12B DefencerResult (SkillManager.cpp:894-910, spec:13930-13971): <IB?IH."""
+    return struct.pack(
+        "<IB?IH",
+        defencer_id & 0xFFFFFFFF,
+        defencer_type & 0xFF,
+        bool(defend_by_shield),
+        max(0, int(hurt)) & 0xFFFFFFFF,
+        attack_ret & 0xFFFF,
+    )
+
+
+def encode_attack_skill_down(
+    attacker_id: int,
+    attacker_type: int,
+    skill_id: int,
+    skill_lv: int,
+    dest_x: float,
+    dest_z: float,
+    yaw_byte: int,
+    def_results: list[bytes],
+) -> bytes:
+    """[原版已验证] (20 + 12*N)B 08/02 S2C_AttackSkillDownUserCommand."""
+    return (
+        struct.pack(
+            "<BBIBHBffBB",
+            8, 2,
+            attacker_id & 0xFFFFFFFF,
+            attacker_type & 0xFF,
+            skill_id & 0xFFFF,
+            skill_lv & 0xFF,
+            float(dest_x),
+            float(dest_z),
+            yaw_byte & 0xFF,
+            len(def_results) & 0xFF,
+        )
+        + b"".join(def_results)
+    )
 
 # [重构版自定] Base profession stat table (max_hp, base_atk, base_def, move_speed)
 PROFESSION_STATS: dict[tuple[int, int], tuple[int, int, int, float]] = {
@@ -150,6 +197,7 @@ class Combatant319:
     cur_hp: int = 100
     attack: int = 15
     defence: int = 5
+    base_move_speed: float = 1.15
     move_speed: float = 1.15
     alive: bool = True
     shielding: bool = False
@@ -173,24 +221,29 @@ class Combatant319:
     skill_cooldowns: dict[int, float] = field(default_factory=dict)
     last_prof_switch_ts: float = 0.0
 
+    def recompute_move_speed(self) -> float:
+        """Recompute move_speed from base profession speed + active timed statuses (never compounds)."""
+        mult = 1.25 if STATUS_SUITE_REVIVE_HASTE in self.statuses else 1.0
+        self.move_speed = round(self.base_move_speed * mult, 3)
+        return self.move_speed
+
     def apply_profession(self, prof_id: int, prof_level: int, *, keep_ratio: bool = True) -> None:
         old_max = max(1, self.max_hp)
         ratio = self.cur_hp / old_max
         hp, atk, dfn, spd = PROFESSION_STATS.get((prof_id, prof_level), (100, 15, 5, 1.0))
-        # [原版已验证] Apply equipped EquipBase.tbl32 `addHPValue` (global prof 0 + active profession bonus)
+        # Apply equipped EquipBase.tbl32 `addHPValue` when populated (global prof 0 + active profession bonus).
+        # Note: in installed 3.19 EquipBase.json all 354 rows currently have empty addHPValue; kept for table fidelity.
         bonus_hp = int(self.equip_hp_by_prof.get(0, 0)) + int(self.equip_hp_by_prof.get(prof_id, 0))
         hp = hp + max(0, bonus_hp)
-        # [原版已验证] Suite 3030 (S.W.A.T/美国队长/铁头): attack boost; Suite 3050 (佣兵邪眼): speed boost
-        if STATUS_SUITE_REVIVE_BOOST in self.suite_buffs:
-            atk = int(round(atk * 1.15))
-        if STATUS_SUITE_FAST_RESPAWN in self.suite_buffs:
-            spd = round(spd * 1.08, 3)
+        # [原版已验证] StatusBase.json:4721-4856: 3030 grants timed post-revive invuln + 3031 haste (not permanent atk),
+        # 3050 reduces respawn wait time (not permanent speed).
         self.prof_id = prof_id
         self.prof_level = prof_level
         self.max_hp = hp
         self.attack = atk
         self.defence = dfn
-        self.move_speed = spd
+        self.base_move_speed = spd
+        self.recompute_move_speed()
         if self.alive:
             self.cur_hp = max(1, min(hp, int(round(hp * ratio)))) if keep_ratio else hp
 
@@ -382,7 +435,7 @@ class BattleCombat319:
 
             # Revive invincibility (Status 8: 无敌金身) ignores damage and debuffs
             if STATUS_REVIVE_INVINCIBLE in target.statuses:
-                def_results.append(struct.pack("<IB?IH", did, ENTITY_USER, True, 0, 1))
+                def_results.append(encode_defencer_result(did, ENTITY_USER, True, 0, 1))
                 continue
 
             if target.resting:
@@ -395,7 +448,7 @@ class BattleCombat319:
             final_dmg = max(1, int(round(raw_dmg * (1.0 - SHIELD_DAMAGE_REDUCTION)))) if blocked else raw_dmg
 
             target.cur_hp = max(0, target.cur_hp - final_dmg)
-            def_results.append(struct.pack("<IB?IH", did, ENTITY_USER, blocked, final_dmg, 1))
+            def_results.append(encode_defencer_result(did, ENTITY_USER, blocked, final_dmg, 1))
             broadcast.append(self.encode_hp(target))
 
             # Apply SkillBase status procs (e.g. Skill 2 -> 346 farmer stun, Fire 6/7 -> 301/306 burn)
@@ -431,20 +484,21 @@ class BattleCombat319:
             attacker.cur_hp = min(attacker.max_hp, attacker.cur_hp + total_drain_heal)
             broadcast.append(self.encode_hp(attacker))
 
-        down_frame = (
-            struct.pack(
-                "<BBIBHBffBB",
-                8, 2, attacker_id, ENTITY_USER, skill_id & 0xFFFF, skill_lv,
-                dest_x, dest_z, yaw_byte & 0xFF, len(def_results),
-            )
-            + b"".join(def_results)
+        down_frame = encode_attack_skill_down(
+            attacker_id, ENTITY_USER, skill_id, skill_lv, dest_x, dest_z, yaw_byte, def_results
         )
         return [down_frame, *broadcast], private
 
     def _kill_combatant(
-        self, victim: Combatant319, killer_id: int, skill_id: int, now: float
+        self,
+        victim: Combatant319,
+        killer_id: int,
+        skill_id: int,
+        now: float,
+        *,
+        killer_is_npc: bool = False,
     ) -> tuple[list[bytes], dict[int, list[bytes]]]:
-        # Suite 3050 (佣兵邪眼套装): reduces death respawn time from 5s -> 3s!
+        # Suite 3050 (佣兵邪眼套装): reduces death respawn time from 5s -> 3s across both PvP & PVE kills
         wait_sec = 3 if STATUS_SUITE_FAST_RESPAWN in victim.suite_buffs else 5
         victim.alive = False
         victim.cur_hp = 0
@@ -457,8 +511,10 @@ class BattleCombat319:
         victim.lock_target_id = 0
         victim.lock_target_type = 0
         victim.statuses.clear()
-        self.recent_deaths.append((victim.char_id, killer_id))
-        if killer_id != victim.char_id and killer_id in self.combatants:
+        victim.recompute_move_speed()
+        is_player_killer = (not killer_is_npc) and killer_id != victim.char_id and killer_id in self.combatants
+        self.recent_deaths.append((victim.char_id, killer_id if is_player_killer else 0))
+        if is_player_killer:
             self.combatants[killer_id].kills += 1
             self.combatants[killer_id].score += 10
         if victim.camp in self.camp_lives and self.camp_lives[victim.camp] > 0:
@@ -469,7 +525,7 @@ class BattleCombat319:
             self.encode_kill_notice(killer_id, victim.char_id, skill_id),
         ]
         private: dict[int, list[bytes]] = {victim.char_id: [self.encode_relive_options(wait_sec)]}
-        if killer_id != victim.char_id and killer_id in self.combatants:
+        if is_player_killer:
             # [原版已验证] family_04_scene.cpp:914 (04/4b First Blood) & :941 (04/4c FreshKillData)
             if not self.first_blood_awarded:
                 self.first_blood_awarded = True
@@ -478,6 +534,16 @@ class BattleCombat319:
                 struct.pack("<BBH", 4, 0x4C, self.combatants[killer_id].kills & 0xFFFF)
             )
         return broadcast, private
+
+    def kill_combatant_by_npc(
+        self, victim_id: int, npc_id: int, skill_id: int, now: float | None = None
+    ) -> tuple[list[bytes], dict[int, list[bytes]]]:
+        """Unified death entry for Expedition/PVE NPC kills (preserves 3050 fast respawn & full status cleanup)."""
+        victim = self.combatants.get(victim_id)
+        if victim is None or not victim.alive:
+            return [], {}
+        t = time.monotonic() if now is None else now
+        return self._kill_combatant(victim, npc_id, skill_id, t, killer_is_npc=True)
 
     def handle_suicide(
         self, char_id: int, *, skill_id: int = 0, allow_during_invincible: bool = False
@@ -504,7 +570,7 @@ class BattleCombat319:
         c.cur_hp = c.max_hp
         c.resting = False
         c.statuses.clear()
-        # Suite 3030 (美国队长/SWAT/铁头套装): extra revive invincibility (6s vs 3s) + haste!
+        # Suite 3030 (美国队长/SWAT/铁头套装): extra revive invincibility (6s vs 3s) + timed Status 3031 haste!
         inv_sec = 6 if STATUS_SUITE_REVIVE_BOOST in c.suite_buffs else 3
         c.statuses[STATUS_REVIVE_INVINCIBLE] = (char_id, t + float(inv_sec), t + 999.0)
         pos = self.spawns.get(char_id, (0.0, 10.0, 0.0))
@@ -516,8 +582,9 @@ class BattleCombat319:
             self.encode_add_status(char_id, STATUS_REVIVE_INVINCIBLE, char_id, inv_sec),
         ]
         if STATUS_SUITE_REVIVE_BOOST in c.suite_buffs:
-            c.move_speed = round(c.move_speed * 1.25, 3)
-            frames.append(self.encode_add_status(char_id, STATUS_SUITE_REVIVE_BOOST, char_id, inv_sec))
+            c.statuses[STATUS_SUITE_REVIVE_HASTE] = (char_id, t + float(inv_sec), t + 999.0)
+            frames.append(self.encode_add_status(char_id, STATUS_SUITE_REVIVE_HASTE, char_id, inv_sec))
+        c.recompute_move_speed()
         return frames, pos
 
     def handle_end_lock_skill(self, char_id: int) -> list[bytes]:
@@ -749,6 +816,8 @@ class BattleCombat319:
                     c.shielding = False
                 if st_id == STATUS_TREE_FORM:
                     c.tree_form = False
+                if st_id == STATUS_SUITE_REVIVE_HASTE:
+                    c.recompute_move_speed()
                 if st_id == STATUS_REST:
                     c.resting = False
                     broadcast.append(struct.pack("<BBI", 7, 0x8D, 0))

@@ -261,7 +261,8 @@ class TestMyHero319BatchDTablesAudit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(struct.unpack_from("<I", cream_pkts[0], 2)[0], 10)
 
         # 2. Enter Cake Room (0e/47): 0e/48 before 04/01, safe flat spawn (not (0,5,0)), 11B 08/03,
-        #    34B 04/05 Cake NPC (baseID=11021) BEFORE 04/77, and initial 04/78 (cream=10)
+        #    initial 04/78 (cream=10); then after client finishes loading rest_cake.osm (C2S 04/1a),
+        #    34B 04/05 Cake NPC (baseID=11021) BEFORE 04/77 (no duplicate spawning between 0e/47 & 04/1a!)
         await a.send(b"\x0e\x47")
         enter_a = await self._collect_until_ping(a)
         ops_a = [f[:2].hex() for f in enter_a]
@@ -269,19 +270,24 @@ class TestMyHero319BatchDTablesAudit(unittest.IsolatedAsyncioTestCase):
         self.assertIn("0e48", ops_a)
         self.assertIn("0401", ops_a)
         self.assertIn("0803", ops_a)
-        self.assertIn("0405", ops_a)
-        self.assertIn("0477", ops_a)
         self.assertIn("0478", ops_a)
+        self.assertNotIn("0405", ops_a)
         self.assertLess(ops_a.index("0e48"), ops_a.index("0401"))
-        self.assertLess(ops_a.index("0405"), ops_a.index("0477"))
 
-        # Verify 04/01 spawn is on flat floor (wire y=2.68 -> EngineCore adds +1.5 -> 4.18, z=-18.0), NOT trapped at (0,5,0)
+        await a.send(b"\x04\x1a")
+        ack_a = await self._collect_until_ping(a)
+        ops_ack_a = [f[:2].hex() for f in ack_a]
+        self.assertIn("0405", ops_ack_a)
+        self.assertIn("0477", ops_ack_a)
+        self.assertLess(ops_ack_a.index("0405"), ops_ack_a.index("0477"))
+
+        # Verify 04/01 spawn is on flat floor (wire y=2.68 -> EngineCore adds +1.5 -> 4.18), NOT trapped at (0,5,0)
         p0401 = post.ScenePlayerPosCommand.decode(next(f for f in enter_a if f[:2] == b"\x04\x01"))
         self.assertAlmostEqual(p0401.pos_y, 2.68, places=2)
         self.assertLess(p0401.pos_z, -10.0)
 
         # Verify 04/05 spawns NpcBase 11021 (可制作的蛋糕) with npcID=88001
-        p0405 = next(f for f in enter_a if f[:2] == b"\x04\x05")
+        p0405 = next(f for f in ack_a if f[:2] == b"\x04\x05")
         self.assertEqual(len(p0405), 34)
         _, npc_id, base_id = struct.unpack_from("<BIH", p0405, 2)
         self.assertEqual((npc_id, base_id), (88001, 11021))
@@ -291,10 +297,12 @@ class TestMyHero319BatchDTablesAudit(unittest.IsolatedAsyncioTestCase):
         exp_sum, cream_used, cream_left = struct.unpack_from("<III", p0478, 2)
         self.assertEqual((exp_sum, cream_used, cream_left), (0, 0, 10))
 
-        # B joins Cake Room -> A & B see each other, and A's 04/03 move echoes to A and broadcasts to B
+        # B joins Cake Room & sends 04/1a -> A & B see each other, and A's 04/03 move echoes to A and broadcasts to B
         await b.send(b"\x0e\x47")
-        enter_b = await self._collect_until_ping(b)
-        self.assertTrue(any(f[:2] == b"\x04\x01" and struct.unpack_from("<I", f, 2)[0] == cid_a for f in enter_b))
+        await self._collect_until_ping(b)
+        await b.send(b"\x04\x1a")
+        ack_b = await self._collect_until_ping(b)
+        self.assertTrue(any(f[:2] == b"\x04\x01" and struct.unpack_from("<I", f, 2)[0] == cid_a for f in ack_b))
         await self._collect_until_ping(a)  # drain B's join frames
 
         move_0403 = struct.pack("<BBhBhBhBhBhBhBBQB", 4, 3, 0, 0, 2, 173, -18, 0, 0, 0, 2, 173, -25, 0, 0, 1000, 1)

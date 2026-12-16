@@ -6,7 +6,7 @@
   "mode_type": 15,
   "provenance": {
     "collision_and_water": "[原版已验证] 来自 3.19 haizeilaixiyw.osm SceneCollision 与水体/曲线 (.shapes)",
-    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+    "dynamic_entities": "[重构版自定] 3.19 海贼来袭 难度2 (40118..40126) 怪物组与自定义布点（可用 /ed 实时修改）"
   },
   "camp_anchors": {
     "blue_throne": [
@@ -110,72 +110,72 @@
     {
       "id": 5008,
       "kind": "monster",
-      "base_id": 40106,
+      "base_id": 40118,
       "camp": 2,
       "x": 91.362,
       "y": 29.241,
       "z": -26.89,
-      "hp": 220
+      "hp": 286
     },
     {
       "id": 5009,
       "kind": "monster",
-      "base_id": 40107,
+      "base_id": 40119,
       "camp": 2,
       "x": 86.862,
       "y": 29.241,
       "z": -22.69,
-      "hp": 180
+      "hp": 234
     },
     {
       "id": 5010,
       "kind": "monster",
-      "base_id": 40108,
+      "base_id": 40120,
       "camp": 2,
       "x": 91.362,
       "y": 29.241,
       "z": -18.49,
-      "hp": 180
+      "hp": 234
     },
     {
       "id": 5011,
       "kind": "monster",
-      "base_id": 40109,
+      "base_id": 40121,
       "camp": 2,
       "x": 86.862,
       "y": 29.241,
       "z": -14.29,
-      "hp": 200
+      "hp": 260
     },
     {
       "id": 5012,
       "kind": "monster",
-      "base_id": 40110,
+      "base_id": 40122,
       "camp": 2,
       "x": 91.362,
       "y": 29.241,
       "z": -10.09,
-      "hp": 200
+      "hp": 260
     },
     {
       "id": 5013,
       "kind": "monster",
-      "base_id": 40113,
+      "base_id": 40125,
       "camp": 2,
       "x": 86.862,
       "y": 29.241,
       "z": -5.89,
-      "hp": 350
+      "hp": 455
     },
     {
       "id": 5014,
       "kind": "monster",
-      "base_id": 40114,
+      "base_id": 40126,
       "camp": 2,
       "x": 91.362,
       "y": 29.241,
       "z": -1.69,
-      "hp": 1000
+      "hp": 1300
     }
   ]
 }

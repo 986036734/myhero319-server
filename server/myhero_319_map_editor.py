@@ -1,22 +1,37 @@
 """3.19 P5 Per-Map Dynamic Layout Store & Live In-Game Map Editor (`/ed`).
 
-Allows authorized players/administrators to inspect coordinates, clear, place,
-mirror, move, delete (by ID or nearest), undo, save, and reload dynamic
-buildings/towers/portals/springs/trees/ores/monsters per map into
-`data/maps_319/<osm_stem>_id<map_id>.json`, immediately broadcasting live
-3.19 `04/05`, `04/06`, `04/18`, `04/22`, `04/32`, `04/34`, `04/40` packets.
-
-Supports both English (`/ed place warrior 1`) and Chinese (`/ed 放 战士 蓝`) commands.
+Design & safety boundaries:
+- Separates **in-room building editing + per-account drafts** (`allow_all_registered`)
+  from **public shared map publishing** (`publish_admins` via `/ed 发布` / `/ed publish`),
+  preventing concurrent rooms or ordinary edits from clobbering shared `data/maps_319/*.json`.
+- Exports only the clean **static editor blueprint** (`world.editor_blueprint_specs()`),
+  never live combat state (moved monsters, captured watchtowers, upgraded Lv2 weapons, or dead HP).
+- Isolates undo stacks, last-placed records, and draft autosave strictly per `BattleWorld319`
+  instance (`id(world)`), using targeted single-entity inverse undo operations so undoing a
+  place/move/delete never wipes carried items or resets live combat progress.
+- Validates coordinates (finite, within +/-500m), `NpcBase` IDs (`1..65535` present in 3.19
+  `NpcBase.tbl32`), entity budget (`MAX_EDITOR_NPCS = 128`), atomic unique temp files,
+  optimistic revision conflict detection, and versioned `.bak` backups on public publish.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 import json
 import math
+import os
 from pathlib import Path
+import re
+import tempfile
+import time
 from typing import Any
 
+from server.myhero_319_catalog import default_catalog319
+
 DEFAULT_MAPS_DIR = Path(__file__).resolve().parents[1] / "data" / "maps_319"
+DEFAULT_DRAFTS_DIR = Path(__file__).resolve().parents[1] / "data" / "maps_319_drafts"
+MAX_EDITOR_NPCS = 128
+COORD_BOUND = 500.0
+LIST_PAGE_SIZE = 12
 
 # [原版已验证] 3.19 NpcBase.tbl32 IDs & ItemBase.tbl32 weapon pickup IDs
 ENTITY_PRESETS: dict[str, dict[str, Any]] = {
@@ -31,7 +46,7 @@ ENTITY_PRESETS: dict[str, dict[str, Any]] = {
     "warrior":  {"kind": "weapon_building", "base_id": 11008, "hp": 500, "weapon_item_id": 11},
     "knight":   {"kind": "weapon_building", "base_id": 11009, "hp": 500, "weapon_item_id": 16},
     "tower":    {"kind": "tower",           "base_id": 12000, "hp": 800},
-    "bunker":   {"kind": "tower",           "base_id": 12001, "hp": 900},
+    "bunker":   {"kind": "bunker",          "base_id": 12001, "hp": 900},
     "tower0":   {"kind": "tower",           "base_id": 12002, "hp": 800},
     "princess": {"kind": "princess",        "base_id": 13000, "hp": 1000},
     "portal":   {"kind": "portal",          "base_id": 17014, "hp": 9999},
@@ -52,7 +67,6 @@ ENTITY_PRESETS: dict[str, dict[str, Any]] = {
     "boss":     {"kind": "monster",         "base_id": 40141, "hp": 1500},
 }
 
-# Chinese & shorthand aliases for ENTITY_PRESETS
 PRESET_ALIASES: dict[str, str] = {
     "工人": "worker", "农民": "worker",
     "炸弹": "bomb", "投弹": "bomb", "爆破": "bomb",
@@ -92,6 +106,8 @@ SUBCMD_ALIASES: dict[str, str] = {
     "clear": "clear", "清空": "clear",
     "undo": "undo", "撤销": "undo", "撤回": "undo",
     "save": "save", "保存": "save",
+    "publish": "publish", "发布": "publish",
+    "loaddraft": "loaddraft", "加载草稿": "loaddraft", "导入草稿": "loaddraft",
     "reload": "reload", "重载": "reload",
     "autosave": "autosave", "自动保存": "autosave",
 }
@@ -102,10 +118,17 @@ CAMP_ALIASES: dict[str, int] = {
     "2": 2, "红": 2, "红方": 2, "red": 2,
 }
 
-# Includes all currently registered VPS accounts so friends can collaboratively place buildings
-DEFAULT_ADMIN_ACCOUNTS = frozenset({
-    "admin", "986036734", "p1testa", "p1testb", "p1testc", "test11", "test6",
-})
+# Only designated publishers may overwrite shared public maps (`data/maps_319/*.json`).
+DEFAULT_PUBLISH_ADMINS = frozenset({"admin", "986036734", "p1testa", "test6"})
+# Backwards-compatible alias kept for callers importing DEFAULT_ADMIN_ACCOUNTS
+DEFAULT_ADMIN_ACCOUNTS = DEFAULT_PUBLISH_ADMINS
+
+_SAFE_ACCOUNT_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+
+
+def _safe_account_dir(account: str) -> str:
+    cleaned = _SAFE_ACCOUNT_RE.sub("_", str(account or "").strip()).strip(".")
+    return cleaned[:48] or "guest"
 
 
 @dataclass
@@ -130,22 +153,96 @@ class MapEntitySpec:
         return d
 
 
-class MapLayoutStore319:
-    """Loads and saves per-map JSON dynamic layouts under `data/maps_319/`."""
+class MapLayoutConflictError(RuntimeError):
+    """Raised when publishing over a shared public map whose on-disk revision advanced."""
 
-    def __init__(self, directory: Path = DEFAULT_MAPS_DIR):
+
+class MapLayoutStore319:
+    """Loads and saves per-map JSON dynamic layouts (`data/maps_319/`) and per-account drafts."""
+
+    def __init__(self, directory: Path = DEFAULT_MAPS_DIR, drafts_directory: Path | None = None):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
+        self.drafts_directory = Path(drafts_directory) if drafts_directory is not None else (
+            self.directory.parent / f"{self.directory.name}_drafts"
+        )
+        self.drafts_directory.mkdir(parents=True, exist_ok=True)
 
     def path_for(self, map_id: int, osm_file: str) -> Path:
         stem = Path(osm_file).stem or f"map{map_id}"
         return self.directory / f"{stem}_id{map_id}.json"
+
+    def draft_path_for(self, account: str, map_id: int, osm_file: str) -> Path:
+        stem = Path(osm_file).stem or f"map{map_id}"
+        acct_dir = self.drafts_directory / _safe_account_dir(account)
+        acct_dir.mkdir(parents=True, exist_ok=True)
+        return acct_dir / f"{stem}_id{map_id}.json"
 
     def load(self, map_id: int, osm_file: str) -> dict[str, Any] | None:
         p = self.path_for(map_id, osm_file)
         if not p.is_file():
             return None
         return json.loads(p.read_text(encoding="utf-8"))
+
+    def load_draft(self, account: str, map_id: int, osm_file: str) -> dict[str, Any] | None:
+        p = self.draft_path_for(account, map_id, osm_file)
+        if not p.is_file():
+            return None
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=".tmp", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def save_draft(
+        self,
+        account: str,
+        map_id: int,
+        map_name: str,
+        osm_file: str,
+        mode_type: int,
+        entities: list[MapEntitySpec],
+        camp_anchors: dict[str, list[float]] | None = None,
+    ) -> Path:
+        p = self.draft_path_for(account, map_id, osm_file)
+        prev_rev = 0
+        if p.is_file():
+            try:
+                prev_rev = int(json.loads(p.read_text(encoding="utf-8")).get("revision", 0))
+            except Exception:
+                prev_rev = 0
+        payload = {
+            "schema_version": 2,
+            "revision": prev_rev + 1,
+            "author": str(account),
+            "scope": "draft",
+            "map_id": map_id,
+            "map_name": map_name,
+            "osm_file": osm_file,
+            "mode_type": mode_type,
+            "provenance": {
+                "dynamic_entities": f"[重构版自定] 账号 {account} 局内地图编辑器 (/ed) 个人草稿布局",
+            },
+            "camp_anchors": camp_anchors or {},
+            "entities": [e.to_dict() for e in entities],
+        }
+        self._atomic_write_json(p, payload)
+        return p
 
     def save(
         self,
@@ -155,28 +252,48 @@ class MapLayoutStore319:
         mode_type: int,
         entities: list[MapEntitySpec],
         camp_anchors: dict[str, list[float]] | None = None,
+        *,
+        expected_revision: int | None = None,
+        author: str = "admin",
+        create_backup: bool = True,
     ) -> Path:
         p = self.path_for(map_id, osm_file)
+        disk_rev = 0
+        if p.is_file():
+            try:
+                disk_rev = int(json.loads(p.read_text(encoding="utf-8")).get("revision", 0))
+            except Exception:
+                disk_rev = 0
+            if expected_revision is not None and disk_rev != expected_revision:
+                raise MapLayoutConflictError(
+                    f"公共地图已被更新 (当前磁盘版本 r{disk_rev} != 本房基准版本 r{expected_revision})，请先 /ed 重载 或使用 /ed 发布 force 覆盖"
+                )
+            if create_backup:
+                bak_dir = self.directory / ".backups"
+                bak_dir.mkdir(parents=True, exist_ok=True)
+                bak_path = bak_dir / f"{p.stem}_r{disk_rev}_{int(time.time())}.json.bak"
+                bak_path.write_bytes(p.read_bytes())
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "revision": disk_rev + 1,
+            "author": str(author),
+            "scope": "public",
             "map_id": map_id,
             "map_name": map_name,
             "osm_file": osm_file,
             "mode_type": mode_type,
             "provenance": {
-                "dynamic_entities": "[重构版自定] 玩家/管理员使用局内地图编辑器 (/ed) 现场摆放并导出的坐标",
+                "dynamic_entities": "[重构版自定] 管理员使用局内地图编辑器 (/ed 发布) 审定并发布的公共坐标",
             },
             "camp_anchors": camp_anchors or {},
             "entities": [e.to_dict() for e in entities],
         }
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
+        self._atomic_write_json(p, payload)
         return p
 
 
 class AdminMapEditor319:
-    """In-game `/ed` live map editor with Chinese/English aliases, nearest targeting, mirror & undo."""
+    """Per-room isolated `/ed` live map editor with draft/publish split & targeted inverse undo."""
 
     def __init__(
         self,
@@ -185,57 +302,117 @@ class AdminMapEditor319:
         *,
         allow_all_registered: bool = False,
         auto_save: bool = False,
+        valid_npc_base_ids: set[int] | frozenset[int] | None = None,
     ):
         self.store = layout_store or MapLayoutStore319()
-        self.admins = {a.casefold() for a in (admin_accounts if admin_accounts is not None else DEFAULT_ADMIN_ACCOUNTS)}
+        base_admins = admin_accounts if admin_accounts is not None else DEFAULT_PUBLISH_ADMINS
+        self.publish_admins: set[str] = {a.casefold() for a in base_admins}
+        self.admins: set[str] = set(self.publish_admins)
         self.allow_all_registered = allow_all_registered
-        self.auto_save = auto_save
-        self._undo_stacks: dict[tuple[int, str], list[list[dict[str, Any]]]] = {}
-        self._last_placed: dict[tuple[int, str], dict[str, Any]] = {}
+        self.default_auto_save = auto_save
+        self._valid_npc_base_ids = valid_npc_base_ids
+        # Strictly keyed by id(world) so concurrent rooms NEVER share undo/last_placed/autosave state!
+        self._undo_stacks: dict[int, list[dict[str, Any]]] = {}
+        self._last_placed: dict[int, dict[str, Any]] = {}
+        self._room_autosave: dict[int, bool] = {}
+
+    def _npc_base_ids(self) -> set[int] | frozenset[int]:
+        if self._valid_npc_base_ids is None:
+            try:
+                self._valid_npc_base_ids = frozenset(int(k) for k in default_catalog319().by_id("NpcBase"))
+            except Exception:
+                self._valid_npc_base_ids = frozenset(int(v["base_id"]) for v in ENTITY_PRESETS.values())
+        return self._valid_npc_base_ids
 
     def is_admin(self, account: str | None) -> bool:
+        """Whether account can use in-room `/ed` editing and personal draft saving."""
         if not account:
             return False
         if self.allow_all_registered:
             return True
         return account.casefold() in self.admins
 
+    def can_publish_public(self, account: str | None) -> bool:
+        """Whether account is authorized to overwrite shared public maps under `data/maps_319/`."""
+        if not account:
+            return False
+        return account.casefold() in self.publish_admins
+
     def authorize_accounts(self, accounts: list[str] | set[str]) -> None:
+        """Grant in-room edit & draft-save permission (never elevates to public publish_admins)."""
         for a in accounts:
             if a:
                 self.admins.add(str(a).casefold())
 
+    def cleanup_world(self, world: Any) -> None:
+        """Release per-room editor state when a battle ends or a room closes."""
+        if world is None:
+            return
+        wkey = id(world)
+        self._undo_stacks.pop(wkey, None)
+        self._last_placed.pop(wkey, None)
+        self._room_autosave.pop(wkey, None)
+
+    def _autosave_enabled(self, world: Any) -> bool:
+        return self._room_autosave.get(id(world), self.default_auto_save)
+
+    def _push_undo(self, world: Any, entry: dict[str, Any]) -> None:
+        stack = self._undo_stacks.setdefault(id(world), [])
+        stack.append(entry)
+        if len(stack) > 30:
+            del stack[:-30]
+
     @staticmethod
-    def _snapshot(world: Any) -> list[dict[str, Any]]:
+    def _blueprint_specs(world: Any) -> list[MapEntitySpec]:
+        """Extract clean static blueprint specs (never live moved monsters/upgraded weapons)."""
+        if hasattr(world, "editor_blueprint_specs"):
+            raw_list = world.editor_blueprint_specs()
+        else:
+            raw_list = [
+                {
+                    "id": e.npc_id, "kind": e.kind, "base_id": e.base_id, "camp": e.camp,
+                    "x": round(e.x, 3), "y": round(e.y, 3), "z": round(e.z, 3),
+                    "hp": e.max_hp, "weapon_item_id": e.weapon_item_id, "pair_id": e.pair_id,
+                }
+                for e in world.npcs.values()
+            ]
         return [
             MapEntitySpec(
-                id=e.npc_id, kind=e.kind, base_id=e.base_id, camp=e.camp,
-                x=round(e.x, 3), y=round(e.y, 3), z=round(e.z, 3),
-                hp=e.max_hp, weapon_item_id=e.weapon_item_id, pair_id=e.pair_id,
-            ).to_dict()
-            for e in world.npcs.values()
-        ]
-
-    def _push_undo(self, world: Any) -> None:
-        key = (world.map_id, world.osm_file)
-        stack = self._undo_stacks.setdefault(key, [])
-        stack.append(self._snapshot(world))
-        if len(stack) > 20:
-            del stack[:-20]
-
-    def _save_world(self, world: Any) -> Path:
-        specs = [
-            MapEntitySpec(
-                id=e.npc_id, kind=e.kind, base_id=e.base_id, camp=e.camp,
-                x=round(e.x, 3), y=round(e.y, 3), z=round(e.z, 3),
-                hp=e.max_hp, weapon_item_id=e.weapon_item_id, pair_id=e.pair_id,
+                id=int(ent["id"]),
+                kind=str(ent["kind"]),
+                base_id=int(ent["base_id"]),
+                camp=int(ent.get("camp", 0)),
+                x=round(float(ent["x"]), 3),
+                y=round(float(ent.get("y", 10.0)), 3),
+                z=round(float(ent["z"]), 3),
+                hp=int(ent.get("hp", 500)),
+                weapon_item_id=int(ent.get("weapon_item_id", 0)),
+                pair_id=int(ent.get("pair_id", 0)),
             )
-            for e in world.npcs.values()
+            for ent in raw_list
         ]
-        return self.store.save(
+
+    def _save_draft(self, account: str, world: Any) -> Path:
+        specs = self._blueprint_specs(world)
+        return self.store.save_draft(
+            account,
             world.map_id, world.map_name, world.osm_file, world.mode_type,
             specs, camp_anchors=world.camp_anchors,
         )
+
+    def _publish_public(self, account: str, world: Any, *, force: bool = False) -> Path:
+        specs = self._blueprint_specs(world)
+        exp_rev = None if force else getattr(world, "layout_revision", 0)
+        saved = self.store.save(
+            world.map_id, world.map_name, world.osm_file, world.mode_type,
+            specs, camp_anchors=world.camp_anchors,
+            expected_revision=exp_rev,
+            author=account,
+            create_backup=True,
+        )
+        if hasattr(world, "layout_revision"):
+            world.layout_revision = int(json.loads(saved.read_text(encoding="utf-8")).get("revision", 0))
+        return saved
 
     @staticmethod
     def _find_nearest_npc(world: Any, px: float, pz: float, max_dist: float = 20.0) -> Any | None:
@@ -251,9 +428,19 @@ class AdminMapEditor319:
         t = token.strip().lower()
         if t in CAMP_ALIASES:
             return CAMP_ALIASES[t]
-        if t.lstrip("-").isdigit():
+        if t in ("0", "1", "2"):
             return int(t)
         return None
+
+    @staticmethod
+    def _parse_coord(token: str, label: str) -> tuple[float | None, str | None]:
+        try:
+            v = float(token)
+        except ValueError:
+            return None, f"[地图编辑器] {label} 坐标格式无效：{token}"
+        if not math.isfinite(v) or abs(v) > COORD_BOUND:
+            return None, f"[地图编辑器] {label} 坐标越界（允许范围 ±{COORD_BOUND:.0f}）：{token}"
+        return v, None
 
     def handle_command(
         self,
@@ -268,66 +455,89 @@ class AdminMapEditor319:
             return "[地图编辑器] 权限不足：当前账号未授权使用 /ed 命令。", []
         if world is None:
             return "[地图编辑器] 请先进入战局地图后再使用 /ed 命令。", []
+        assert account is not None
         parts = text.strip().split()
-        if len(parts) < 2:
-            sub = "help"
-        else:
-            sub = SUBCMD_ALIASES.get(parts[1].lower(), parts[1].lower())
+        sub = "help" if len(parts) < 2 else SUBCMD_ALIASES.get(parts[1].lower(), parts[1].lower())
 
         if sub == "help":
+            pub_hint = " | /ed 发布(管理员更新公共地图)" if self.can_publish_public(account) else ""
             return (
                 "[建筑放置系统 /ed] 快捷命令："
                 "/ed 放 <工人|炸弹|火法|冰法|牧师|祭祀|弓箭|火枪|战士|骑士|哨塔|碉堡|公主|传送门|大弹簧|树|矿> [蓝/红/中] "
-                "| /ed 对称(复制到对面阵营) | /ed 删 最近(或编号) | /ed 移 最近(到脚下) | /ed 撤销 | /ed 清空 | /ed 坐标 | /ed 列表 | /ed 保存 | /ed 自动保存 开/关",
+                "| /ed 对称 | /ed 删 最近(或编号) | /ed 移 最近 | /ed 撤销 | /ed 清空 | /ed 坐标 | /ed 列表 [页] "
+                f"| /ed 保存(个人草稿) | /ed 加载草稿{pub_hint}",
                 [],
             )
 
         px, py, pz = player_pos if player_pos else (0.0, 10.0, 0.0)
-        map_key = (world.map_id, world.osm_file)
+        wkey = id(world)
 
         if sub == "pos":
             return (
-                f"[地图编辑器] 当前地图: {world.map_name}(ID={world.map_id}, {world.osm_file}) "
-                f"你的坐标: x={px:.2f}, y={py:.2f}, z={pz:.2f} | 实体数={len(world.npcs)}",
+                f"[地图编辑器] 当前地图: {world.map_name}(ID={world.map_id}, {world.osm_file}, r{getattr(world, 'layout_revision', 0)}) "
+                f"你的坐标: x={px:.2f}, y={py:.2f}, z={pz:.2f} | 实体数={len(world.npcs)}/{MAX_EDITOR_NPCS}",
                 [],
             )
 
         if sub == "list":
+            page = 1
+            if len(parts) >= 3 and parts[2].isdigit():
+                page = max(1, int(parts[2]))
+            all_npcs = list(world.npcs.values())
+            total = len(all_npcs)
+            pages = max(1, (total + LIST_PAGE_SIZE - 1) // LIST_PAGE_SIZE)
+            page = min(page, pages)
+            chunk = all_npcs[(page - 1) * LIST_PAGE_SIZE: page * LIST_PAGE_SIZE]
             summary = ", ".join(
                 f"#{e.npc_id}:{e.kind}(base={e.base_id},c={e.camp},x={e.x:.1f},z={e.z:.1f})"
-                for e in world.npcs.values()
+                for e in chunk
             )
-            return f"[地图编辑器] map={world.map_id} 实体数={len(world.npcs)}: {summary or '空'}", []
+            return f"[地图编辑器] map={world.map_id} 实体数={total} (第{page}/{pages}页): {summary or '空'}", []
 
         if sub == "autosave":
+            cur = self._autosave_enabled(world)
             arg = parts[2].lower() if len(parts) >= 3 else ""
             if arg in ("on", "1", "开", "true"):
-                self.auto_save = True
+                nxt = True
             elif arg in ("off", "0", "关", "false"):
-                self.auto_save = False
+                nxt = False
             else:
-                self.auto_save = not self.auto_save
-            return f"[地图编辑器] 自动保存已{'开启' if self.auto_save else '关闭'}。", []
+                nxt = not cur
+            self._room_autosave[wkey] = nxt
+            return f"[地图编辑器] 本房个人草稿自动保存已{'开启' if nxt else '关闭'}（不影响公共地图）。", []
 
         if sub == "place":
             if len(parts) < 3:
-                return "[地图编辑器] 用法: /ed 放 <战士|弓箭|火法|牧师|炸弹|哨塔|树|矿...> [蓝/红/中] [x] [z]", []
+                return "[地图编辑器] 用法: /ed 放 <战士|弓箭|火法|牧师|炸弹|哨塔|碉堡|树|矿...> [蓝/红/中] [x] [z]", []
+            if len(world.npcs) >= MAX_EDITOR_NPCS:
+                return f"[地图编辑器] 当前地图实体数量已达上限 ({MAX_EDITOR_NPCS})，请先删除部分实体。", []
             raw_key = parts[2].lower()
             kind_key = PRESET_ALIASES.get(parts[2], PRESET_ALIASES.get(raw_key, raw_key))
             preset = ENTITY_PRESETS.get(kind_key)
             if preset is None:
                 if kind_key.isdigit():
-                    preset = {"kind": "custom", "base_id": int(kind_key), "hp": 500}
+                    bid = int(kind_key)
+                    if not (1 <= bid <= 65535) or bid not in self._npc_base_ids():
+                        return f"[地图编辑器] 无效的 NpcBase ID：{bid}（不在 3.19 NpcBase.tbl32 中）", []
+                    preset = {"kind": "custom", "base_id": bid, "hp": 500}
                 else:
                     return f"[地图编辑器] 未知类型 {parts[2]}，支持: 工人/炸弹/火法/冰法/牧师/祭祀/弓箭/火枪/战士/骑士/哨塔/碉堡/公主/传送门/大弹簧/树/矿", []
             camp = 0
             if len(parts) >= 4:
                 parsed_camp = self._parse_camp(parts[3])
-                if parsed_camp is not None:
-                    camp = parsed_camp
-            x = float(parts[4]) if len(parts) >= 5 else px
-            z = float(parts[5]) if len(parts) >= 6 else pz
-            self._push_undo(world)
+                if parsed_camp is None:
+                    return f"[地图编辑器] 阵营参数无效：{parts[3]}（请使用 蓝/红/中 或 1/2/0）", []
+                camp = parsed_camp
+            x, z = px, pz
+            if len(parts) >= 5:
+                x, err = self._parse_coord(parts[4], "X")
+                if err is not None:
+                    return err, []
+            if len(parts) >= 6:
+                z, err = self._parse_coord(parts[5], "Z")
+                if err is not None:
+                    return err, []
+            assert x is not None and z is not None
             npc, frames = world.editor_place_npc(
                 kind=preset["kind"],
                 base_id=preset["base_id"],
@@ -338,37 +548,46 @@ class AdminMapEditor319:
                 hp=preset["hp"],
                 weapon_item_id=preset.get("weapon_item_id", 0),
             )
-            self._last_placed[map_key] = {
+            self._push_undo(world, {"op": "delete", "npc_id": npc.npc_id})
+            self._last_placed[wkey] = {
                 "kind": preset["kind"], "base_id": preset["base_id"], "camp": camp,
                 "x": x, "y": py, "z": z, "hp": preset["hp"],
                 "weapon_item_id": preset.get("weapon_item_id", 0),
             }
             saved_tip = ""
-            if self.auto_save:
-                self._save_world(world)
-                saved_tip = " [已自动保存]"
+            if self._autosave_enabled(world):
+                try:
+                    self._save_draft(account, world)
+                    saved_tip = " [已存草稿]"
+                except OSError as exc:
+                    saved_tip = f" [草稿保存失败:{exc}]"
             return (
                 f"[地图编辑器] 已放置 #{npc.npc_id} {npc.kind}(base={npc.base_id}, camp={camp}) @ ({x:.1f}, {z:.1f}){saved_tip}",
                 frames,
             )
 
         if sub == "mirror":
-            last = self._last_placed.get(map_key)
+            last = self._last_placed.get(wkey)
             if last is None:
-                return "[地图编辑器] 还没有最近放置的建筑，请先用 /ed 放 放置一个。", []
+                return "[地图编辑器] 本房还没有最近放置的建筑，请先用 /ed 放 放置一个。", []
+            if len(world.npcs) >= MAX_EDITOR_NPCS:
+                return f"[地图编辑器] 当前地图实体数量已达上限 ({MAX_EDITOR_NPCS})。", []
             opp_camp = 2 if last["camp"] == 1 else (1 if last["camp"] == 2 else 0)
             mx = -float(last["x"])
             mz = float(last["z"])
-            self._push_undo(world)
             npc, frames = world.editor_place_npc(
                 kind=last["kind"], base_id=last["base_id"], camp=opp_camp,
                 x=mx, y=float(last["y"]), z=mz, hp=int(last["hp"]),
                 weapon_item_id=int(last.get("weapon_item_id", 0)),
             )
+            self._push_undo(world, {"op": "delete", "npc_id": npc.npc_id})
             saved_tip = ""
-            if self.auto_save:
-                self._save_world(world)
-                saved_tip = " [已自动保存]"
+            if self._autosave_enabled(world):
+                try:
+                    self._save_draft(account, world)
+                    saved_tip = " [已存草稿]"
+                except OSError as exc:
+                    saved_tip = f" [草稿保存失败:{exc}]"
             return (
                 f"[地图编辑器] 已对称放置 #{npc.npc_id} {npc.kind}(camp={opp_camp}) @ ({mx:.1f}, {mz:.1f}){saved_tip}",
                 frames,
@@ -387,16 +606,31 @@ class AdminMapEditor319:
                 nid = int(target)
             else:
                 return "[地图编辑器] 用法: /ed move <npc_id|near> [x] [z]", []
-            x = float(parts[3]) if len(parts) >= 4 else px
-            z = float(parts[4]) if len(parts) >= 5 else pz
-            self._push_undo(world)
+            old_npc = world.npcs.get(nid)
+            if old_npc is None:
+                return f"[地图编辑器] 未找到实体 #{nid}", []
+            x, z = px, pz
+            if len(parts) >= 4:
+                x, err = self._parse_coord(parts[3], "X")
+                if err is not None:
+                    return err, []
+            if len(parts) >= 5:
+                z, err = self._parse_coord(parts[4], "Z")
+                if err is not None:
+                    return err, []
+            assert x is not None and z is not None
+            old_pos = (old_npc.x, old_npc.y, old_npc.z)
             frames = world.editor_move_npc(nid, x, py, z)
             if not frames:
                 return f"[地图编辑器] 未找到实体 #{nid}", []
+            self._push_undo(world, {"op": "move", "npc_id": nid, "x": old_pos[0], "y": old_pos[1], "z": old_pos[2]})
             saved_tip = ""
-            if self.auto_save:
-                self._save_world(world)
-                saved_tip = " [已自动保存]"
+            if self._autosave_enabled(world):
+                try:
+                    self._save_draft(account, world)
+                    saved_tip = " [已存草稿]"
+                except OSError as exc:
+                    saved_tip = f" [草稿保存失败:{exc}]"
             return f"[地图编辑器] 已移动 #{nid} -> ({x:.1f}, {z:.1f}){saved_tip}", frames
 
         if sub == "del":
@@ -412,44 +646,113 @@ class AdminMapEditor319:
                 nid = int(target)
             else:
                 return "[地图编辑器] 用法: /ed del <npc_id|near>", []
-            self._push_undo(world)
+            old_spec = world.editor_get_blueprint_spec(nid) if hasattr(world, "editor_get_blueprint_spec") else None
+            if old_spec is None and nid in world.npcs:
+                e = world.npcs[nid]
+                old_spec = MapEntitySpec(
+                    id=e.npc_id, kind=e.kind, base_id=e.base_id, camp=e.camp,
+                    x=round(e.x, 3), y=round(e.y, 3), z=round(e.z, 3),
+                    hp=e.max_hp, weapon_item_id=e.weapon_item_id, pair_id=e.pair_id,
+                ).to_dict()
             frames = world.editor_delete_npc(nid)
             if not frames:
                 return f"[地图编辑器] 未找到实体 #{nid}", []
+            if old_spec is not None:
+                self._push_undo(world, {"op": "restore_one", "spec": old_spec})
             saved_tip = ""
-            if self.auto_save:
-                self._save_world(world)
-                saved_tip = " [已自动保存]"
+            if self._autosave_enabled(world):
+                try:
+                    self._save_draft(account, world)
+                    saved_tip = " [已存草稿]"
+                except OSError as exc:
+                    saved_tip = f" [草稿保存失败:{exc}]"
             return f"[地图编辑器] 已删除实体 #{nid}{saved_tip}", frames
 
         if sub == "clear":
-            self._push_undo(world)
+            prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
             count, frames = world.editor_clear_all()
+            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs})
             saved_tip = ""
-            if self.auto_save:
-                self._save_world(world)
-                saved_tip = " [已自动保存]"
+            if self._autosave_enabled(world):
+                try:
+                    self._save_draft(account, world)
+                    saved_tip = " [已存草稿]"
+                except OSError as exc:
+                    saved_tip = f" [草稿保存失败:{exc}]"
             return (
-                f"[地图编辑器] 已清空当前地图全部 {count} 个动态建筑/资源点，可重新 /ed 放 后 /ed 保存（或 /ed 撤销 恢复）。{saved_tip}",
+                f"[地图编辑器] 已清空本房全部 {count} 个动态实体（不影响其他房间/公共地图），可 /ed 放 后 /ed 保存（或 /ed 撤销）。{saved_tip}",
                 frames,
             )
 
         if sub == "undo":
-            stack = self._undo_stacks.get(map_key)
+            stack = self._undo_stacks.get(wkey)
             if not stack:
-                return "[地图编辑器] 当前地图没有可撤销的操作。", []
-            snap = stack.pop()
-            frames = world.editor_restore_snapshot(snap)
-            if self.auto_save:
-                self._save_world(world)
-            return f"[地图编辑器] 已撤销上一步，恢复实体数={len(world.npcs)}", frames
+                return "[地图编辑器] 本房没有可撤销的操作。", []
+            action = stack.pop()
+            op = action.get("op")
+            frames: list[bytes] = []
+            if op == "delete":
+                frames = world.editor_delete_npc(int(action["npc_id"]))
+            elif op == "move":
+                frames = world.editor_move_npc(int(action["npc_id"]), float(action["x"]), float(action["y"]), float(action["z"]))
+            elif op == "restore_one":
+                if hasattr(world, "editor_restore_one"):
+                    frames = world.editor_restore_one(action["spec"])
+                else:
+                    frames = world.editor_restore_snapshot([action["spec"]])
+            elif op == "restore_clear":
+                frames = world.editor_restore_snapshot(action["specs"])
+            if self._autosave_enabled(world):
+                try:
+                    self._save_draft(account, world)
+                except OSError:
+                    pass
+            return f"[地图编辑器] 已撤销上一步 ({op})，当前实体数={len(world.npcs)}", frames
 
         if sub == "save":
-            saved = self._save_world(world)
-            return f"[地图编辑器] 已保存 {len(world.npcs)} 个实体至 {saved.name}", []
+            # Support `/ed save public` or `/ed 保存 公共` as shorthand for publish
+            if len(parts) >= 3 and parts[2].lower() in ("public", "公共"):
+                sub = "publish"
+                parts = [parts[0], "publish", *parts[3:]]
+            else:
+                try:
+                    saved = self._save_draft(account, world)
+                except OSError as exc:
+                    return f"[地图编辑器] 个人草稿保存失败：{exc}", []
+                return (
+                    f"[地图编辑器] 已保存 {len(self._blueprint_specs(world))} 个静态布局实体到个人草稿 {saved.parent.name}/{saved.name}（不影响公共地图）",
+                    [],
+                )
+
+        if sub == "publish":
+            if not self.can_publish_public(account):
+                return "[地图编辑器] 权限不足：仅管理员可使用 /ed 发布 覆盖公共地图，普通账号请使用 /ed 保存 写入个人草稿。", []
+            force = len(parts) >= 3 and parts[2].lower() in ("force", "强制")
+            try:
+                saved = self._publish_public(account, world, force=force)
+            except MapLayoutConflictError as exc:
+                return f"[地图编辑器] 发布被拒：{exc}", []
+            except OSError as exc:
+                return f"[地图编辑器] 公共地图发布失败：{exc}", []
+            return (
+                f"[地图编辑器] 已发布 {len(self._blueprint_specs(world))} 个静态布局实体至公共地图 {saved.name} (r{getattr(world, 'layout_revision', 1)}，旧版已自动备份)",
+                [],
+            )
+
+        if sub == "loaddraft":
+            target_acct = account
+            if len(parts) >= 3 and self.can_publish_public(account):
+                target_acct = parts[2]
+            draft = self.store.load_draft(target_acct, world.map_id, world.osm_file)
+            if draft is None:
+                return f"[地图编辑器] 未找到账号 {target_acct} 在当前地图的草稿布局。", []
+            prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
+            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs})
+            frames = world.editor_restore_snapshot(draft.get("entities", []))
+            return f"[地图编辑器] 已加载账号 {target_acct} 的草稿布局，当前实体数={len(world.npcs)}", frames
 
         if sub == "reload":
             frames = world.reload_from_layout(self.store)
-            return f"[地图编辑器] 已从磁盘重载布局，当前实体数={len(world.npcs)}", frames
+            return f"[地图编辑器] 已从公共地图磁盘重载布局 (r{getattr(world, 'layout_revision', 0)})，当前实体数={len(world.npcs)}", frames
 
         return f"[地图编辑器] 未知子命令 {sub}，请输入 /ed 帮助 查看用法。", []
