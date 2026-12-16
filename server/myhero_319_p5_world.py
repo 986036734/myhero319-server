@@ -317,6 +317,98 @@ class BattleWorld319:
     def encode_fresh_user_pos(char_id: int, x: float, z: float) -> bytes:
         return struct.pack("<BBIff", 4, 0x21, char_id, x, z)
 
+    @staticmethod
+    def encode_into_secret_passage(line_name: str, duration_sec: int = 2, show_player: int = 1) -> bytes:
+        """[原版已验证] family_04_scene.cpp:761 04/29 S2C_NotifyIntoSecretPassageCommand."""
+        raw = line_name.encode("utf-8")
+        return struct.pack("<BBIBH", 4, 0x29, max(1, duration_sec), show_player & 0xFF, len(raw)) + raw
+
+    @staticmethod
+    def encode_leave_secret_passage(obj_type: int, obj_id: int, effect_id: int = 0) -> bytes:
+        """[原版已验证] family_04_scene.cpp:801 9B 04/2a S2C_NotifyLeaveSecretPassageCommand."""
+        return struct.pack("<BBBIH", 4, 0x2A, obj_type & 0xFF, obj_id, effect_id & 0xFFFF)
+
+    @staticmethod
+    def encode_big_spring_compress(npc_id: int) -> bytes:
+        """[原版已验证] family_04_scene.cpp:882 6B 04/3a S2C_NotifyBigSpringCompressCommand."""
+        return struct.pack("<BBI", 4, 0x3A, npc_id)
+
+    @staticmethod
+    def encode_big_spring_start_shoot(
+        spring_npc_id: int, obj_id: int, obj_type: int, fly_ms: int, dest_x: float, dest_z: float, line_name: str
+    ) -> bytes:
+        """[原版已验证] family_04_scene.cpp:885 04/3c S2C_StartShootFromBigSpringCommand."""
+        raw = line_name.encode("utf-8")
+        return struct.pack(
+            "<BBIIIIffH", 4, 0x3C, spring_npc_id, obj_id, obj_type, max(100, fly_ms),
+            float(dest_x), float(dest_z), len(raw),
+        ) + raw
+
+    @staticmethod
+    def encode_big_spring_end_shoot(obj_type: int, obj_id: int, line_name: str) -> bytes:
+        """[原版已验证] family_04_scene.cpp:911 04/45 S2C_EndShootFromBigSpringCommand."""
+        raw = line_name.encode("utf-8")
+        return struct.pack("<BBBIH", 4, 0x45, obj_type & 0xFF, obj_id, len(raw)) + raw
+
+    @staticmethod
+    def encode_construct_degree(npc_id: int, cur_deg: int, full_deg: int = 100) -> bytes:
+        """[原版已验证] family_04_scene.cpp:815 10B 04/2f S2C_FreshConstructDegreeCommand."""
+        return struct.pack("<BBIHH", 4, 0x2F, npc_id, cur_deg & 0xFFFF, full_deg & 0xFFFF)
+
+    @staticmethod
+    def encode_assist_building(npc_id: int, need_wood: int, need_mineral: int) -> bytes:
+        """[原版已验证] family_04_scene.cpp:830 10B 04/33 S2C_SendAssistBuildingDataCommand."""
+        return struct.pack("<BBIHH", 4, 0x33, npc_id, need_wood & 0xFFFF, need_mineral & 0xFFFF)
+
+    @staticmethod
+    def encode_npc_move(npc_id: int, src: tuple[float, float, float], dst: tuple[float, float, float], ts_ms: int = 0) -> bytes:
+        """[原版已验证] family_04_scene.cpp:111 32B 04/07 S2C_NotifyNpcMoveCommand (fixed24 Coordinates)."""
+        def _c24(v: float) -> bytes:
+            i = math.floor(v)
+            f = max(0, min(255, int(round((v - i) * 256.0))))
+            return struct.pack("<hB", max(-32768, min(32767, i)), f)
+        return (
+            struct.pack("<BBI", 4, 7, npc_id)
+            + _c24(src[0]) + _c24(src[1]) + _c24(src[2])
+            + _c24(dst[0]) + _c24(dst[1]) + _c24(dst[2])
+            + struct.pack("<Q", ts_ms or int(time.time() * 1000))
+        )
+
+    @staticmethod
+    def encode_end_user_jump(char_id: int, pos_x: float, pos_z: float, ts_ms: int = 0) -> bytes:
+        """[原版已验证] family_04_scene.cpp:113 22B 04/0b S2C_NotifyEndUserJumpCommand."""
+        return struct.pack("<BBIffQ", 4, 0x0B, char_id, float(pos_x), float(pos_z), ts_ms or int(time.time() * 1000))
+
+    @staticmethod
+    def encode_move_fail(x: float, z: float) -> bytes:
+        """[原版已验证] family_04_scene.cpp:114 10B 04/17 S2C_RequestMoveFailCommand."""
+        return struct.pack("<BBff", 4, 0x17, float(x), float(z))
+
+    @staticmethod
+    def encode_guide_move_pos(pos_x: float, pos_z: float, radius: float = 5.0) -> bytes:
+        """[原版已验证] family_18_guide.cpp:108 14B 18/01 S2C_StartGuideToMoveToPosCommand."""
+        return struct.pack("<BBfff", 0x18, 0x01, float(pos_x), float(pos_z), float(radius))
+
+    @staticmethod
+    def encode_guide_kill_npc(npc_id: int) -> bytes:
+        """[原版已验证] family_18_guide.cpp:118 6B 18/04 S2C_StartGuideToKillNpcCommand."""
+        return struct.pack("<BBI", 0x18, 0x04, npc_id)
+
+    @staticmethod
+    def encode_guide_carry_npc(npc_id: int) -> bytes:
+        """[原版已验证] family_18_guide.cpp:121 6B 18/05 S2C_StartGuideToCarryNpcCommand."""
+        return struct.pack("<BBI", 0x18, 0x05, npc_id)
+
+    @staticmethod
+    def encode_clear_guide_kill_npc(npc_id: int) -> bytes:
+        """[原版已验证] family_18_guide.cpp:127 6B 18/07 S2C_ClearGuideToKillNpcCommand."""
+        return struct.pack("<BBI", 0x18, 0x07, npc_id)
+
+    @staticmethod
+    def encode_clear_guide_carry_npc(npc_id: int) -> bytes:
+        """[原版已验证] family_18_guide.cpp:130 6B 18/08 S2C_ClearGuideToCarryNpcCommand."""
+        return struct.pack("<BBI", 0x18, 0x08, npc_id)
+
     def encode_camp_data(self, camp: int) -> bytes:
         bt = self.camp_anchors.get("blue_throne", [-65.0, 16.0, -43.5])
         rt = self.camp_anchors.get("red_throne", [66.1, 19.4, -43.5])
@@ -439,12 +531,15 @@ class BattleWorld319:
                 npc.respawn_at = now + RESOURCE_RESPAWN_SECONDS
             return frames, False
 
-        # Friendly building repair (Worker Skill 15: skillRepairBuilding)
-        if npc.kind in ("weapon_building", "tower") and skill_id in REPAIR_SKILLS and attacker is not None and npc.camp == attacker.camp:
+        # Friendly building repair (Worker Skill 15: skillRepairBuilding) -> 04/2f construct degree + 04/33 assist data
+        if npc.kind in ("weapon_building", "tower", "bunker") and skill_id in REPAIR_SKILLS and attacker is not None and npc.camp == attacker.camp:
             if npc.cur_hp < npc.max_hp:
                 npc.cur_hp = min(npc.max_hp, npc.cur_hp + max(40, damage * 2))
+                pct = min(100, int(round(npc.cur_hp * 100 / max(1, npc.max_hp))))
                 frames.append(self.encode_add_npc(npc, 0))
                 frames.append(struct.pack("<BBI", 4, 0x40, npc.npc_id))
+                frames.append(self.encode_construct_degree(npc.npc_id, pct, 100))
+                frames.append(self.encode_assist_building(npc.npc_id, 0, 0))
             return frames, False
 
         # Enemy building / watchtower damage
@@ -993,13 +1088,19 @@ class BattleWorld319:
                     return [
                         self.encode_remove_item(obj_id, 4),  # eRemoveSceneObjType_OnBeAccept = 4
                         struct.pack("<BBI", 4, 0x65, npc_id),
+                        self.encode_construct_degree(npc_id, min(100, (self.camp_wood[camp] + self.camp_mineral[camp]) * 10), 100),
+                        self.encode_assist_building(npc_id, 0, 0),
                         self.encode_camp_data(camp),
                     ]
                 return [struct.pack("<BBI", 4, 0x65, npc_id)]
             if npc.kind in ("portal", "passage", "jingkou") and npc.pair_id in self.npcs:
                 dest = self.npcs[npc.pair_id]
                 it.x, it.y, it.z = dest.x, dest.y, dest.z
-                return [struct.pack("<BBIff", 4, 0x23, obj_id, it.x, it.z)]
+                return [
+                    self.encode_into_secret_passage(f"passage_{npc_id}", 1, 1),
+                    struct.pack("<BBIff", 4, 0x23, obj_id, it.x, it.z),
+                    self.encode_leave_secret_passage(3, obj_id, 0),
+                ]
             return []
 
         # Movable NPC (objType=2, e.g. kicked princess/bomb) hitting Passage(26)/JingKou(20)/Bunker(7)
@@ -1011,19 +1112,37 @@ class BattleWorld319:
             if npc.kind in ("portal", "passage", "jingkou") and npc.pair_id in self.npcs:
                 dest = self.npcs[npc.pair_id]
                 moved.x, moved.y, moved.z = dest.x, dest.y, dest.z
-                return [self.encode_npc_pos(obj_id, moved.x, moved.z)]
+                return [
+                    self.encode_into_secret_passage(f"passage_{npc_id}", 1, 1),
+                    self.encode_npc_pos(obj_id, moved.x, moved.z),
+                    self.encode_leave_secret_passage(2, obj_id, 0),
+                ]
             if npc.kind in ("weapon_building", "bunker"):
                 return [struct.pack("<BBI", 4, 0x65, npc_id)]
             return []
 
         # Player (objType=1) trigger fallback
-        if npc.kind in ("tower", "portal", "passage", "jingkou"):
+        if npc.kind == "passage":
+            frames = self.handle_into_tower(char_id, npc_id, positions)
+            return [
+                self.encode_into_secret_passage(f"passage_{npc_id}", 2, 1),
+                *frames,
+                self.encode_leave_secret_passage(1, char_id, 0),
+            ]
+        if npc.kind in ("tower", "portal", "jingkou"):
             return self.handle_into_tower(char_id, npc_id, positions)
         if npc.kind == "spring":
             pos = positions.get(char_id, (npc.x, npc.y, npc.z))
-            # [原版已验证] 04/28 S2C_NotifyUserJumpWithHeightCommand: (charID, height, posX, posZ)
+            line_name = getattr(npc, "spring_line", "") or f"Tanhuang_{npc_id}"
+            dest_x = getattr(npc, "spring_dest_x", pos[0])
+            dest_z = getattr(npc, "spring_dest_z", pos[2])
+            fly_ms = getattr(npc, "spring_fly_ms", 1200)
+            # [原版已验证] family_04_scene.cpp:882,885,911 (04/3a compress + 04/3c shoot + 04/28 jump + 04/45 end)
             return [
-                struct.pack("<BBIfff", 4, 0x28, char_id, 12.0, pos[0], pos[2]),
+                self.encode_big_spring_compress(npc_id),
+                self.encode_big_spring_start_shoot(npc_id, char_id, 1, fly_ms, dest_x, dest_z, line_name),
+                struct.pack("<BBIfff", 4, 0x28, char_id, 12.0, dest_x, dest_z),
+                self.encode_big_spring_end_shoot(1, char_id, line_name),
                 *self._apply_portal_suite_3040(char_id),
             ]
         if npc.kind in ("gold", "box"):
@@ -1095,6 +1214,39 @@ class BattleWorld319:
             return self.combat.handle_skill_cast(char_id, synth, positions)
         # Non-AoE proxy fly-object ended with zeroed collide target -> lifecycle cleanup only, no invented damage
         return [], {}
+
+    def handle_start_challenge(self, char_id: int, now_sec: int | None = None) -> list[bytes]:
+        """[原版已验证] Handle C2S 04/85 C2S_RequestStartChallengeCommand (ArsenalBattleManager.cpp:364-384).
+
+        Starts/advances the Arsenal profession trial wave: spawns trial dummy NPC (04/05),
+        emits 04/86 S2C_SendChallengeSceneDataCommand, 04/87 S2C_SendChallengeLevelCommand,
+        and 18/04 S2C_StartGuideToKillNpcCommand.
+        """
+        ts = int(time.time()) if now_sec is None else now_sec
+        comb = self.combat.combatants.get(char_id)
+        prof_id = comb.prof_id if comb else 1
+        prof_lv = comb.prof_level if comb else 1
+        nid = self._next_npc_id
+        self._next_npc_id += 1
+        dummy = WorldNpc319(
+            npc_id=nid, kind="monster", base_id=19001, camp=2,
+            x=6.0, y=10.0, z=0.0, cur_hp=120, max_hp=120,
+        )
+        self.npcs[nid] = dummy
+        cur_lv = max(1, min(3, self.pve_wave))
+        self.pve_wave = min(3, self.pve_wave + 1)
+        return [
+            self.encode_add_npc(dummy, 4),
+            self.encode_npc_move(nid, (6.0, 10.0, 0.0), (4.0, 10.0, 0.0), ts * 1000),
+            struct.pack(
+                "<BBBBIIIIBBI", 4, 0x86,
+                prof_id & 0xFF, prof_lv & 0xFF,
+                ts, ts + 300, comb.kills if comb else 0, comb.deaths if comb else 0,
+                cur_lv, 3, 5,
+            ),
+            struct.pack("<BBI", 4, 0x87, cur_lv),
+            self.encode_guide_kill_npc(nid),
+        ]
 
 
 class SettlementService319:
@@ -1190,9 +1342,11 @@ class SettlementService319:
             broadcast.append(award_frame)
             if account and wallet_store is not None:
                 bal = wallet_store.get_for_account(account)
-                private.setdefault(cid, []).append(
-                    encode_money_snapshot(cash=bal.cash, bind=bal.bind, unbind=bal.unbind)
-                )
+                private.setdefault(cid, []).extend([
+                    encode_money_snapshot(cash=bal.cash, bind=bal.bind, unbind=bal.unbind),
+                    struct.pack("<BBI", 0x15, 0x02, max(0, int(bal.cash))),
+                    struct.pack("<BBB", 0x15, 0x04, 1),
+                ])
 
         # Spawn War-End Box window (0e/3c -> 0e/3d -> 04/52 -> 0e/3e)
         broadcast.append(struct.pack("<BBI", 14, 0x3C, ts + 2))

@@ -561,6 +561,17 @@ class Game319(gw.GameHandshakeSession):
             self._log(logging.INFO, 'scene_319_ack', phase=machine.phase.name,
                       maya_trial_frames=len(frames))
             return frames
+        if payload == b'\x02\x0e':  # C2S_NotifyClientTickTimeoutCommand (MainLogicService.cpp:5914-5998) -> 02/0a time resync
+            return [struct.pack('<BBQI', 2, 0x0A, int(time.time() * 1000), 0)]
+        if key == b'\x02\x13' and len(payload) == 3:  # C2S_NotifyOutGuideStepCommand (MainLogicService.cpp:6855-6856) -> 07/68
+            stage = payload[2]
+            if self.p2 is not None:
+                self.p2.store.add_func_used(self.selected_character_id, 97, stage)
+            return [struct.pack('<BBBH', 7, 0x68, stage, 0)]
+        if payload == b'\x0e\x10':  # C2S_RequestIntoGuidePKRoomCommand (MainLogicService.cpp:6852-6854)
+            if machine.phase == PHASE.SQUARE:
+                self._broadcast_leave_square(self.selected_character_id)
+            return self.rooms319.enter_guide_pk_room(self)
         if payload == b'\x02\x06' and machine.phase in (PHASE.SQUARE, PHASE.PREPARE_ROOM, PHASE.HALL, PHASE.BATTLE_LOADING, PHASE.BATTLE):
             if machine.phase == PHASE.SQUARE:
                 self._broadcast_leave_square(self.selected_character_id)
@@ -592,9 +603,9 @@ class Game319(gw.GameHandshakeSession):
             return self.rooms319.handle_combat(self, payload)
         if key in (b'\x04\x10', b'\x04\x11', b'\x04\x13', b'\x04\x1d', b'\x04\x2b',
                    b'\x04\x3d', b'\x04\x3e', b'\x04\x41', b'\x04\x50', b'\x04\x51',
-                   b'\x04\x64', b'\x04\x72', b'\x04\x74', b'\x04\xab',
+                   b'\x04\x64', b'\x04\x72', b'\x04\x74', b'\x04\x85', b'\x04\xab',
                    b'\x0e\x0f', b'\x0e\x13', b'\x0e\x15', b'\x0e\x1c', b'\x0e\x1e',
-                   b'\x0e\x3f', b'\x0e\x47', b'\x0e\x4f', b'\x0e\x66', b'\x0e\x6d',
+                   b'\x0e\x3f', b'\x0e\x43', b'\x0e\x47', b'\x0e\x4f', b'\x0e\x66', b'\x0e\x6d',
                    b'\x0e\x71', b'\x0e\x73'):
             if key in (b'\x0e\x47', b'\x0e\x6d', b'\x0e\x73') and machine.phase == PHASE.SQUARE:
                 self._broadcast_leave_square(self.selected_character_id)
@@ -624,6 +635,7 @@ class Game319(gw.GameHandshakeSession):
             if other is self:
                 continue
             if getattr(other, 'authenticated_account', None) == account or getattr(other, 'selected_character_id', None) == char_id:
+                other.pending_frames.append(struct.pack('<BBB', 2, 0x0F, 1))  # family_02_login.cpp:329 S2C_NotifyUserLogoutCommand
                 self.rooms319.leave(other)
                 other.pending_name = None
                 other.selected_character_id = None

@@ -457,16 +457,27 @@ class P6QuestActivityService319:
 
     # ---- Login Bootstrap & Cross-Module P5 Match Hook ----
 
+    def encode_start_activity(self, activity_id: int) -> bytes:
+        """[原版已验证] family_0f_activity.cpp:395 4B 0f/04 S2C_StartActivityCommand."""
+        return struct.pack("<BBH", 0x0F, 0x04, activity_id & 0xFFFF)
+
+    def encode_end_activity(self, activity_id: int) -> bytes:
+        """[原版已验证] family_0f_activity.cpp:399 4B 0f/05 S2C_EndActivityCommand."""
+        return struct.pack("<BBH", 0x0F, 0x05, activity_id & 0xFFFF)
+
     def login_bootstrap_frames(self, char_id: int) -> list[bytes]:
         with self._lock:
             quests = self.store.ensure_daily_quests(char_id, self.daily_defs)
             _, opened, _ = self.store.get_active(char_id)
-            return [
+            frames = [
                 self.encode_all_quests(quests),
                 self.encode_week_quest_data(char_id),
                 self.encode_active_boxes(opened),
                 self.encode_all_activities(),
             ]
+            for act in FREE_ACTIVITIES[:3]:
+                frames.append(self.encode_start_activity(int(act["id"])))
+            return frames
 
     def on_match_settled(self, room: Any, world: Any, win_camp: int) -> None:
         """Called automatically by Rooms319 when a P5 match finishes: advances quests + daily active value."""
@@ -513,6 +524,13 @@ class P6QuestActivityService319:
         return []
 
     def _handle_quest(self, cid: int, account: str, sub: int, payload: bytes) -> list[bytes]:
+        if sub == 0x0D and len(payload) == 4:  # C2S_RequestStartRoomQuestCommand -> 16/0e + 16/10 (family_16_task.cpp:337,358)
+            qid, = struct.unpack_from("<H", payload, 2)
+            return [
+                struct.pack("<BBH", 0x16, 0x0E, qid),
+                struct.pack("<BBHHH", 0x16, 0x10, qid, 1, qid),
+            ]
+
         if sub == 0x06 and len(payload) == 5:  # C2S_HandOverQuestCommand
             qid, _opt = struct.unpack_from("<HB", payload, 2)
             done = self.store.turn_in_quest(cid, qid)
@@ -530,7 +548,7 @@ class P6QuestActivityService319:
             frames = [
                 struct.pack("<BBH", 0x16, 0x0B, qid),
                 struct.pack("<BBH", 0x16, 0x07, qid),
-                self._wallet_frame(account),
+                *self.p2.encode_money_delta(account, star_delta=star_gain, source_type=2),
             ]
             items = _parse_reward_items(rew.get("itemList", "")) or [(9401, 1)]
             for base_id, cnt in items:
@@ -569,7 +587,10 @@ class P6QuestActivityService319:
             operation_id=f"p6_active_box_{cid}_{_utc_day()}_{box_id}",
             reason=f"daily active value box {box_id}",
         )
-        frames = [self.encode_active_boxes(opened), self._wallet_frame(account)]
+        frames = [
+            self.encode_active_boxes(opened),
+            *self.p2.encode_money_delta(account, star_delta=cfg["star"], blue_delta=cfg["bind"], source_type=3),
+        ]
         frames.extend(self.p2.grant_item(cid, cfg["item_id"], cfg["item_num"]))
         return frames
 

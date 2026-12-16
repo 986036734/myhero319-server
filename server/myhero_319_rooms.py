@@ -201,11 +201,41 @@ class Rooms319:
             session.postauth_machine.phase = PHASE.HALL
             session.postauth_machine.scene_sync_acked = False
             session.list_changed = False
+            if self.full_p5_world and self.p3 is not None and session.selected_character_id is not None:
+                self.p3.broadcast_hall_user_enter(session.selected_character_id)
             return [b'\x02\x07\x01', self.listing(), b'\x02\x0d\x00']
+
+    def enter_guide_pk_room(self, session) -> list[bytes]:
+        """[原版已验证] Handle C2S 0e/10 C2S_RequestIntoGuidePKRoomCommand (MainLogicService.cpp:6852-6854).
+
+        Creates a solo Guide PK room (Mode 10, map 809 or 3) and immediately boots the player with
+        in-battle guide prompts (18/01 move, 18/04 kill, 18/05 carry).
+        """
+        with self.lock:
+            cid = session.selected_character_id
+            if cid is None:
+                return []
+            self.leave(session)
+            self.lobby.add(session)
+            session.postauth_machine.phase = PHASE.HALL
+            guide_mid = 3
+            row = self.catalog.maps.get(guide_mid, {})
+            secs = int(str(row.get('timeLimitList') or '1200').split(';')[0] or 1200)
+            cap = int(str(row.get('userNumMaxLimitList') or '6').split(';')[0] or 6)
+            mode = int(row.get('ModeType') or 1)
+            opts = MAP.pack(guide_mid, secs, cap, mode, 0, 0, int(row.get('difficulty') or 0))
+            frames = self.handle(session, struct.pack('<BBB32s32s', 14, 0, 2, '新手引导房'.encode('utf-8'), b'') + opts)
+            frames.append(BattleWorld319.encode_guide_move_pos(0.0, 0.0, 6.0))
+            frames.append(BattleWorld319.encode_guide_kill_npc(9501))
+            frames.append(BattleWorld319.encode_guide_carry_npc(9502))
+            return frames
 
     def leave(self, session, *, allow_battle_protect: bool = False):
         with self.lock:
+            was_in_lobby = session in self.lobby
             self.lobby.discard(session)
+            if was_in_lobby and self.full_p5_world and self.p3 is not None and session.selected_character_id is not None:
+                self.p3.broadcast_hall_user_leave(session.selected_character_id)
             self.rest_room.leave(session.selected_character_id)
             session.list_changed = False
             session.pending_frames.clear()
@@ -302,8 +332,11 @@ class Rooms319:
 
     def _enter(self, session, room, settings):
         cid = session.selected_character_id
+        was_in_lobby = session in self.lobby
         self.members[cid] = session
         self.lobby.discard(session)
+        if was_in_lobby and self.full_p5_world and self.p3 is not None:
+            self.p3.broadcast_hall_user_leave(cid)
         session.list_changed = False
         session.postauth_machine.phase = PHASE.PREPARE_ROOM
         session.postauth_machine.scene_sync_acked = False
@@ -803,9 +836,16 @@ class Rooms319:
             if settings is None:
                 return []
 
-            # Prepare-room option tuning (0e/13 maxPlayers, 0e/15 campLife, 0e/1c timeLimit, 0e/4f boutTimes) & 0e/1e item setup
+            # Prepare-room option tuning (0e/13 maxPlayers, 0e/15 campLife, 0e/1c timeLimit, 0e/4f boutTimes), 0e/1e item setup & 0e/43 download progress
             if key == b'\x0e\x1e':  # C2S_RequestSetItemCommand in prepare room
                 return [struct.pack('<BBI', 14, 0x1F, cid)]
+            if key == b'\x0e\x43' and len(payload) == 3:  # C2S_SyncDownloadProgessCommand (lua_callbacks_GamePro_PrepareRoom.cpp:1449-1477) -> 0e/44
+                pct = min(100, payload[2])
+                notice = struct.pack('<BBIB', 14, 0x44, cid, pct)
+                for peer in room.players:
+                    if peer.char_id != cid and peer.char_id in self.members:
+                        self.members[peer.char_id].pending_frames.append(notice)
+                return [notice]
             if settings.current is None and cid == room.host_char_id and session.postauth_machine.phase == PHASE.PREPARE_ROOM:
                 mid, secs, cap, mode, bouts, lives, diff = MAP.unpack(settings.raw)
                 changed = False
@@ -838,6 +878,9 @@ class Rooms319:
             if session.postauth_machine.phase != PHASE.BATTLE or settings.current is None or settings.current.world is None:
                 return []
             world = settings.current.world
+            if key == b'\x04\x85':  # C2S_RequestStartChallengeCommand (ArsenalBattleManager.cpp:364-384)
+                bc = world.handle_start_challenge(cid)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
             if key == b'\x04\x51' and len(payload) == 54:  # C2S_RequestSceneItemPosCommand (SceneObject.cpp:4280-4295) -> 04/23
                 item_id, px, pz = struct.unpack_from('<Iff', payload, 2)
                 bc = world.handle_scene_item_pos(item_id, px, pz, raw_payload=payload)
@@ -912,6 +955,11 @@ class Rooms319:
         cid = session.selected_character_id
         start, dest, stamp, frame = scene319.movement(payload,cid)
         turn = payload[:2] == scene319.TURN
+        if machine.phase == PHASE.BATTLE and not turn:
+            chk = dest if dest is not None else start
+            if abs(chk[0]) > 600.0 or abs(chk[2]) > 600.0:
+                cur = settings.current.positions.get(cid, (0.0, 10.0, 0.0))
+                return [BattleWorld319.encode_move_fail(cur[0], cur[2])]
         if machine.phase == PHASE.BATTLE:
             if turn:
                 settings.current.yaw_bytes[cid] = payload[2]
@@ -919,11 +967,18 @@ class Rooms319:
                 settings.current.positions[cid] = start
                 if payload[:2] in (b'\x04\x03', b'\x04\x2c'):
                     settings.current.yaw_bytes[cid] = payload[-10]
+        end_jump = (
+            [BattleWorld319.encode_end_user_jump(cid, start[0], start[2], stamp)]
+            if (machine.phase == PHASE.BATTLE and payload[:2] == b'\x04\x08' and self.full_p5_world)
+            else []
+        )
         for player in room.players:
             peer = self.members.get(player.char_id)
             if (peer is not None and peer is not session and peer.postauth_machine.phase == machine.phase
                     and peer.postauth_machine.scene_sync_acked):
                 peer.pending_frames.append(frame)
+                if end_jump:
+                    peer.pending_frames.extend(end_jump)
         if machine.phase == PHASE.BATTLE and not turn and settings.current and settings.current.combat is not None:
             extra_frames = []
             c_obj = settings.current.combat.combatants.get(cid)
@@ -934,8 +989,8 @@ class Rooms319:
                 extra_frames.extend(water_frames)
             if extra_frames:
                 self._broadcast_battle(room, extra_frames, {}, exclude=cid)
-                return [frame, *extra_frames]
-        return [] if turn else [frame]
+                return [frame, *end_jump, *extra_frames]
+        return [] if turn else [frame, *end_jump]
 
     def _set_map(self, session, room, settings, payload):
         """Handle C2S 0e/11 (17B C2S_RequestSetMapCommand) -> broadcast S2C 0e/12 (17B S2C_NotifySetMapCommand)."""

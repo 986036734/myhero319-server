@@ -686,7 +686,7 @@ class P3Service319:
         fam, sub = key[0], key[1]
         if fam == 0x05 and sub in (0x03, 0x04):
             return True
-        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x0F, 0x12, 0x14, 0x17, 0x19, 0x1C, 0x20, 0x23, 0x24, 0x27, 0x33):
+        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x0F, 0x12, 0x14, 0x17, 0x19, 0x1C, 0x20, 0x23, 0x24, 0x27, 0x33, 0x40):
             return True
         if fam == 0x0A and sub in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x14, 0x17, 0x19, 0x1B, 0x20, 0x28):
             return True
@@ -807,6 +807,22 @@ class P3Service319:
         return [s for s in all_online if s.postauth_machine.phase == session.postauth_machine.phase]
 
     # ---- Family 0x0D: Friends / Blacklist / Hall Users / Recommend ----
+
+    def broadcast_hall_user_enter(self, char_id: int) -> None:
+        """[原版已验证] family_0e_room.cpp:1809 broadcast 116B 0d/1e S2C_AddHallUserListUserCommand to Hall peers."""
+        frame = b"\x0d\x1e" + self.encode_common_list_data(char_id)
+        for peer in list(self.rooms319.lobby):
+            pcid = getattr(peer, "selected_character_id", None)
+            if pcid is not None and pcid != char_id:
+                peer.pending_frames.append(frame)
+
+    def broadcast_hall_user_leave(self, char_id: int) -> None:
+        """[原版已验证] family_0e_room.cpp:1909 broadcast 6B 0d/1f S2C_SubHallUserListUserCommand to Hall peers."""
+        frame = struct.pack("<BBI", 0x0D, 0x1F, char_id)
+        for peer in list(self.rooms319.lobby):
+            pcid = getattr(peer, "selected_character_id", None)
+            if pcid is not None and pcid != char_id:
+                peer.pending_frames.append(frame)
 
     def _handle_relation(self, session: Any, char_id: int, sub: int, payload: bytes) -> list[bytes]:
         if sub == 0x00:  # C2S_RequestFriendListCommand
@@ -929,6 +945,15 @@ class P3Service319:
             if self.b3 is not None:
                 out.append(self.b3.encode_rank_match_data(target_id))
             return out
+        if sub == 0x40:  # C2S_ChannelChallengeUserCommand (DuelsInvite.lua:274,279 / lua_callbacks_GameProcedure.cpp:5180-5201)
+            prof = self.store.get_char_profile(char_id) or {"char_name": f"Hero_{char_id}"}
+            banner = encode_system_message(f"[频道约战] {prof['char_name']} 发起了公开决斗挑战，欢迎迎战！")
+            for peer in self.sessions_provider():
+                pcid = getattr(peer, "selected_character_id", None)
+                if pcid is not None and pcid != char_id:
+                    peer.pending_frames.append(banner)
+            return [banner]
+
         if sub == 0x27:  # C2S_RequestRecommandUserListCommand -> 0d/28 (FriendRecommend.tbl32)
             existing = {fid for fid, _ in self.store.list_friends(char_id)} | {char_id}
             my_lv = getattr(getattr(session.postauth_machine, "character", None), "level", 1) or 1
@@ -1360,7 +1385,10 @@ class P3Service319:
 
             if sub == 0x0C:  # C2S_RequestLeaveMatchQueueCommand
                 team.in_queue = False
-                return [encode_system_message("已退出匹配队列")]
+                return [
+                    struct.pack("<BBI", 0x17, 0x22, 0),
+                    encode_system_message("已退出匹配队列"),
+                ]
         return []
 
     def _launch_matched_room(self, teams: list[MatchTeam319]) -> None:
@@ -1373,6 +1401,9 @@ class P3Service319:
                     all_sessions.append(s)
         if len(all_sessions) < 2:
             return
+        wait_notice = struct.pack("<BBI", 0x17, 0x1B, 15)  # family_17_match.cpp:77 S2C_InviteIntoTeamGroupRoomCommand
+        for s in all_sessions:
+            s.pending_frames.append(wait_notice)
         host = all_sessions[0]
         # Ensure everyone is in lobby first so Rooms319 can create/join cleanly
         for s in all_sessions:

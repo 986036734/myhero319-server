@@ -210,6 +210,7 @@ class BattleCombat319:
         self.spawns = dict(spawns)
         self.combatants: dict[int, Combatant319] = {}
         self.recent_deaths: list[tuple[int, int]] = []
+        self.first_blood_awarded: bool = False
         immune = set(water_immune_chars or ())
         sb_map = suite_buffs_by_char or {}
         for cid, camp in camps.items():
@@ -445,7 +446,15 @@ class BattleCombat319:
             self.encode_die(victim.char_id, wait_sec),
             self.encode_kill_notice(killer_id, victim.char_id, skill_id),
         ]
-        private = {victim.char_id: [self.encode_relive_options(wait_sec)]}
+        private: dict[int, list[bytes]] = {victim.char_id: [self.encode_relive_options(wait_sec)]}
+        if killer_id != victim.char_id and killer_id in self.combatants:
+            # [原版已验证] family_04_scene.cpp:914 (04/4b First Blood) & :941 (04/4c FreshKillData)
+            if not self.first_blood_awarded:
+                self.first_blood_awarded = True
+                broadcast.append(struct.pack("<BBI", 4, 0x4B, killer_id))
+            private.setdefault(killer_id, []).append(
+                struct.pack("<BBH", 4, 0x4C, self.combatants[killer_id].kills & 0xFFFF)
+            )
         return broadcast, private
 
     def handle_suicide(

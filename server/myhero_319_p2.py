@@ -1029,7 +1029,7 @@ class P2Service319:
         fam, sub = key[0], key[1]
         if fam == 0x06 and sub in (0x04, 0x05, 0x06, 0x07, 0x08, 0x12, 0x1B, 0x1C, 0x1E, 0x21, 0x24, 0x27, 0x2C, 0x2D, 0x31):
             return True
-        if fam == 0x07 and sub in (0x0A, 0x30, 0x31, 0x48, 0x60, 0x64, 0x65, 0x6A, 0x73, 0x79, 0x9D):
+        if fam == 0x07 and sub in (0x0A, 0x30, 0x31, 0x48, 0x4F, 0x60, 0x64, 0x65, 0x6A, 0x73, 0x79, 0x8E, 0x9D):
             return True
         if fam == 0x12 and sub in (0x01, 0x02, 0x03, 0x04, 0x05, 0x09, 0x0D):
             return True
@@ -1356,6 +1356,13 @@ class P2Service319:
                 limitSerialKillNum=0,
             ).SerializeToString()
             return [struct.pack("<BBH", 7, 0x61, len(pb)) + pb]
+        if sub == 0x4F and len(payload) == 3:  # C2S_RequestPlayWithAddictionTypeCommand (MainLogicService.cpp:4448-4473)
+            # Safely report healthy/adult state (0) so playtest sessions are never interrupted
+            return [struct.pack("<BBB", 7, 0x4E, 0)]
+        if sub == 0x8E and len(payload) == 8:  # C2S_SendOutGuideStepCommand (GuideManager.cpp:3442-3456)
+            seg, step = struct.unpack_from("<Hi", payload, 2)
+            self.store.add_func_used(char_id, 98, ((seg & 0xFFFF) << 16) | (step & 0xFFFF))
+            return []
         if sub == 0x64:  # C2S_RequestLoginSignRewardCommand (strictly 3.19 LoginSignReward.tbl32, ID 0 = 9401)
             return self._handle_daily_signin(account, char_id)
         if sub == 0x79:  # C2S_RequestBlueNewRewardCommand -> 07/7a (one-time newbie gift, zero real money)
@@ -1368,13 +1375,41 @@ class P2Service319:
                 operation_id=f"bluenew319_{char_id}",
                 reason="one-time newbie gift",
             )
-            frames = [struct.pack("<BBB", 7, 0x7A, 0), self._wallet_frame(account)]
+            frames = [struct.pack("<BBB", 7, 0x7A, 0), *self.encode_money_delta(account, star_delta=200, source_type=1)]
             frames.extend(self.grant_item(char_id, 9401, 2))
             return frames
         if sub == 0x9D and len(payload) == 6:  # C2S_RepairSignDayCommand
             day, = struct.unpack_from("<I", payload, 2)
             return self._handle_repair_signin(account, char_id, day)
         return []
+
+    def encode_money_delta(
+        self,
+        account: str,
+        *,
+        diamond_delta: int = 0,
+        blue_delta: int = 0,
+        star_delta: int = 0,
+        source_type: int = 1,
+    ) -> list[bytes]:
+        """[原版已验证] family_15_money.cpp:35-72 instant virtual currency refresh (15/00..03) + floating gain (15/04..06).
+        Strictly virtual currency only; zero real-money purchase paths.
+        """
+        bal = self.wallet_store.get_for_account(account)
+        frames: list[bytes] = [encode_money_snapshot(cash=bal.cash, bind=bal.bind, unbind=bal.unbind)]
+        if diamond_delta != 0:
+            frames.append(struct.pack("<BBI", 0x15, 0x00, max(0, int(bal.unbind))))
+            if diamond_delta > 0:
+                frames.append(struct.pack("<BBB", 0x15, 0x06, source_type & 0xFF))
+        if blue_delta != 0:
+            frames.append(struct.pack("<BBI", 0x15, 0x01, max(0, int(bal.bind))))
+            if blue_delta > 0:
+                frames.append(struct.pack("<BBB", 0x15, 0x05, source_type & 0xFF))
+        if star_delta != 0:
+            frames.append(struct.pack("<BBI", 0x15, 0x02, max(0, int(bal.cash))))
+            if star_delta > 0:
+                frames.append(struct.pack("<BBB", 0x15, 0x04, source_type & 0xFF))
+        return frames
 
     def _handle_daily_signin(self, account: str, char_id: int) -> list[bytes]:
         state = self.store.get_signin(char_id)
