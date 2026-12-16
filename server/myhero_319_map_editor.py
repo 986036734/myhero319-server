@@ -849,6 +849,7 @@ class AdminMapEditor319:
         admin_accounts: set[str] | frozenset[str] | None = None,
         *,
         allow_all_registered: bool = False,
+        allow_all_publish: bool = False,
         auto_save: bool = False,
         valid_npc_base_ids: set[int] | frozenset[int] | None = None,
     ):
@@ -857,6 +858,7 @@ class AdminMapEditor319:
         self.publish_admins: set[str] = {a.casefold() for a in base_admins}
         self.admins: set[str] = set(self.publish_admins)
         self.allow_all_registered = allow_all_registered
+        self.allow_all_publish = allow_all_publish
         self.default_auto_save = auto_save
         self._valid_npc_base_ids = valid_npc_base_ids
         # Strictly keyed by (id(world), account_casefold) so concurrent players in the SAME room NEVER collide
@@ -886,6 +888,8 @@ class AdminMapEditor319:
         """Whether account is authorized to overwrite shared public maps under `data/maps_319/`."""
         if not account:
             return False
+        if self.allow_all_publish:
+            return True
         return account.casefold() in self.publish_admins
 
     def authorize_accounts(self, accounts: list[str] | set[str]) -> None:

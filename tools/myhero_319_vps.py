@@ -384,9 +384,10 @@ async def run_server(args) -> None:
     gateway.rooms319.map_editor.publish_admins = resolve_publish_admins(
         args.publish_admin, seeded_accts, set(reg_accts)
     )
+    gateway.rooms319.map_editor.allow_all_publish = bool(args.allow_all_publish)
     logging.info(
-        "Map editor ready | draft_accounts=%d default_auto_save=False verified_publish_admins=%s",
-        len(reg_accts), sorted(gateway.rooms319.map_editor.publish_admins),
+        "Map editor ready | draft_accounts=%d default_auto_save=False allow_all_publish=%s verified_publish_admins=%s",
+        len(reg_accts), gateway.rooms319.map_editor.allow_all_publish, sorted(gateway.rooms319.map_editor.publish_admins),
     )
 
     stop_event = asyncio.Event()
@@ -438,6 +439,7 @@ def main() -> None:
     parser.add_argument("--invite-only", action="store_true", default=False)
     parser.add_argument("--seed-account", action="append", default=[])
     parser.add_argument("--publish-admin", action="append", default=None)
+    parser.add_argument("--allow-all-publish", action="store_true", default=False)
     args = parser.parse_args()
     handlers: list[logging.Handler] = []
     if args.log_file:
