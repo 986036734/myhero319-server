@@ -219,6 +219,15 @@ def make_vps_http(bind_host: str, http_port: int, public_host: str,
                         return self._send_json(400, {"error": "缺少有效 map_id"})
                     st_code, payload = web_editor.get_map_state(sess, int(raw_mid))
                     return self._send_json(st_code, payload)
+                if low == "/api/editor/minimap":
+                    qs = parse_qs(parsed.query)
+                    raw_mid = (qs.get("map_id") or [""])[0]
+                    if not raw_mid.isdigit():
+                        return self._send(400, b"bad map_id\n", "text/plain; charset=utf-8")
+                    raw_img, ctype = web_editor.get_minimap_image(int(raw_mid))
+                    if raw_img is None:
+                        return self._send(404, b"no minimap\n", "text/plain; charset=utf-8")
+                    return self._send(200, raw_img, ctype, extra_headers=[("Cache-Control", "private, max-age=3600")])
                 return self._send_json(404, {"error": "Not found"})
             if low in ("/news", "/disabled/"):
                 body = (

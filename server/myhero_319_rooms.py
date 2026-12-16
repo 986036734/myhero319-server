@@ -1071,6 +1071,7 @@ class Rooms319:
 
     def live_players_on_map(self, map_id: int) -> list[dict[str, Any]]:
         """Read-only snapshot of live character positions in active battle rooms running `map_id` (for Web Editor overlay)."""
+        import math as _math
         with self.lock:
             out: list[dict[str, Any]] = []
             for room in self.registry.list_rooms():
@@ -1083,7 +1084,49 @@ class Rooms319:
                     pos = st.current.positions.get(p.char_id)
                     if pos is None:
                         continue
+                    yb = int(st.current.yaw_bytes.get(p.char_id, 0)) & 0xFF
+                    rad = (yb / 256.0) * _math.tau
+                    sess = self.members.get(p.char_id)
+                    acct = getattr(sess, "authenticated_account", "") if sess is not None else ""
                     out.append({
+                        "room_id": room.room_id,
+                        "char_id": p.char_id,
+                        "account": acct,
+                        "name": p.char_name,
+                        "camp": int(st.camps.get(p.char_id, 0)),
+                        "x": round(float(pos[0]), 2),
+                        "y": round(float(pos[1]), 2),
+                        "z": round(float(pos[2]), 2),
+                        "yaw_deg": round(_math.degrees(rad), 1),
+                        "fx": round(_math.sin(rad), 3),
+                        "fz": round(_math.cos(rad), 3),
+                    })
+            return out
+
+    def account_player_pose(self, account: str, map_id: int) -> dict[str, Any] | None:
+        """Return the live 3D pose & room editor flags of `account` if inside an active battle on `map_id`."""
+        import math as _math
+        acct_cf = str(account or "").casefold()
+        if not acct_cf:
+            return None
+        with self.lock:
+            for room in self.registry.list_rooms():
+                if room.map_id != map_id:
+                    continue
+                st = self.settings.get(room.room_id)
+                if st is None or st.current is None or st.current.world is None:
+                    continue
+                world = st.current.world
+                if getattr(world, "finished", False):
+                    continue
+                for p in room.players:
+                    sess = self.members.get(p.char_id)
+                    if sess is None or getattr(sess, "authenticated_account", "").casefold() != acct_cf:
+                        continue
+                    pos = st.current.positions.get(p.char_id) or (0.0, 10.0, 0.0)
+                    yb = int(st.current.yaw_bytes.get(p.char_id, 0)) & 0xFF
+                    rad = (yb / 256.0) * _math.tau
+                    return {
                         "room_id": room.room_id,
                         "char_id": p.char_id,
                         "name": p.char_name,
@@ -1091,8 +1134,101 @@ class Rooms319:
                         "x": round(float(pos[0]), 2),
                         "y": round(float(pos[1]), 2),
                         "z": round(float(pos[2]), 2),
-                    })
-            return out
+                        "yaw_deg": round(_math.degrees(rad), 1),
+                        "fx": round(_math.sin(rad), 3),
+                        "fz": round(_math.cos(rad), 3),
+                        "peace_mode": bool(getattr(world, "editor_peace_mode", False)),
+                    }
+            return None
+
+    def teleport_account_in_room(self, account: str, map_id: int, x: float, z: float) -> tuple[bool, str]:
+        """Teleport `account`'s live character inside their active battle room on `map_id`."""
+        acct_cf = str(account or "").casefold()
+        with self.lock:
+            for room in self.registry.list_rooms():
+                if room.map_id != map_id:
+                    continue
+                st = self.settings.get(room.room_id)
+                if st is None or st.current is None or st.current.world is None:
+                    continue
+                world = st.current.world
+                if getattr(world, "finished", False):
+                    continue
+                for p in room.players:
+                    sess = self.members.get(p.char_id)
+                    if sess is None or getattr(sess, "authenticated_account", "").casefold() != acct_cf:
+                        continue
+                    cur = st.current.positions.get(p.char_id, (0.0, 10.0, 0.0))
+                    ny = self.map_editor._snap_y(world, x, z, float(cur[1]))
+                    st.current.positions[p.char_id] = (float(x), float(ny), float(z))
+                    frames = [
+                        struct.pack("<BBIfff", 4, 0x28, p.char_id, 8.0, float(x), float(z)),
+                        world.encode_fresh_user_pos(p.char_id, float(x), float(z)),
+                    ]
+                    self._broadcast_battle(room, frames, {})
+                    return True, f"已传送到 ({x:.1f}, {z:.1f})"
+        return False, "你当前不在该地图的战局中，请先进入战局后再传送。"
+
+    def toggle_peace_for_account(self, account: str, map_id: int, enabled: bool | None = None) -> tuple[bool, str, bool]:
+        """Toggle Peace Mode for `account`'s active battle room on `map_id`."""
+        acct_cf = str(account or "").casefold()
+        with self.lock:
+            for room in self.registry.list_rooms():
+                if room.map_id != map_id:
+                    continue
+                st = self.settings.get(room.room_id)
+                if st is None or st.current is None or st.current.world is None:
+                    continue
+                world = st.current.world
+                if getattr(world, "finished", False):
+                    continue
+                has_member = any(
+                    getattr(self.members.get(p.char_id), "authenticated_account", "").casefold() == acct_cf
+                    for p in room.players
+                )
+                if not has_member:
+                    continue
+                nxt = (not bool(getattr(world, "editor_peace_mode", False))) if enabled is None else bool(enabled)
+                if hasattr(world, "editor_set_peace_mode"):
+                    world.editor_set_peace_mode(nxt)
+                if st.current.combat is not None:
+                    st.current.combat.peace_mode = nxt
+                msg = f"[共建] {account} 已{'开启' if nxt else '关闭'}全房和平模式"
+                self._broadcast_battle(room, [encode_system_message(msg)], {})
+                return True, f"和平模式已{'开启' if nxt else '关闭'}", nxt
+        return False, "你当前不在该地图的战局中。", False
+
+    def extend_timer_for_account(self, account: str, map_id: int) -> tuple[bool, str]:
+        """Extend battle timer by +60 min (capped at 240 min remaining) for `account`'s active room."""
+        acct_cf = str(account or "").casefold()
+        with self.lock:
+            for room in self.registry.list_rooms():
+                if room.map_id != map_id:
+                    continue
+                st = self.settings.get(room.room_id)
+                if st is None or st.current is None or st.current.world is None:
+                    continue
+                world = st.current.world
+                if getattr(world, "finished", False):
+                    continue
+                has_member = any(
+                    getattr(self.members.get(p.char_id), "authenticated_account", "").casefold() == acct_cf
+                    for p in room.players
+                )
+                if not has_member:
+                    continue
+                now = time.monotonic()
+                rem_before = max(0.0, float(st.current.deadline) - now)
+                new_rem = min(240.0 * 60.0, rem_before + 3600.0)
+                st.current.deadline = now + new_rem
+                rem_min = int(round(new_rem / 60.0))
+                self._broadcast_battle(
+                    room,
+                    [encode_system_message(f"[共建] {account} 延长了本房编辑时间（剩余约 {rem_min} 分钟）")],
+                    {},
+                )
+                return True, f"已延长本房时间（当前剩余约 {rem_min} 分钟）"
+        return False, "你当前不在该地图的战局中。"
 
     def sync_collab_to_account_room(
         self,

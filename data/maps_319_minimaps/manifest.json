@@ -1,0 +1,443 @@
+{
+  "1": {
+    "min_x": -150.0,
+    "min_z": -77.0,
+    "width": 300.0,
+    "height": 150.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "heisenlin.jpg"
+  },
+  "2": {
+    "min_x": -146.0,
+    "min_z": -57.0,
+    "width": 292.0,
+    "height": 146.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "xuankongfeiting.jpg"
+  },
+  "3": {
+    "min_x": -292.0,
+    "min_z": -120.0,
+    "width": 560.0,
+    "height": 280.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "huangjincheng.jpg"
+  },
+  "4": {
+    "min_x": -180.0,
+    "min_z": -56.0,
+    "width": 360.0,
+    "height": 180.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "longbandao.jpg"
+  },
+  "5": {
+    "min_x": -220.0,
+    "min_z": -49.0,
+    "width": 440.0,
+    "height": 220.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "longqundao.jpg"
+  },
+  "6": {
+    "min_x": -180.0,
+    "min_z": -94.0,
+    "width": 360.0,
+    "height": 180.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "jumozhicheng.jpg"
+  },
+  "7": {
+    "min_x": -340.0,
+    "min_z": -188.0,
+    "width": 680.0,
+    "height": 340.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_yingzhigu.jpg"
+  },
+  "8": {
+    "min_x": -160.0,
+    "min_z": -98.0,
+    "width": 320.0,
+    "height": 160.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_jurenchufang.jpg"
+  },
+  "101": {
+    "min_x": -80.0,
+    "min_z": -40.0,
+    "width": 160.0,
+    "height": 80.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "rongyanjingjichang.jpg"
+  },
+  "102": {
+    "min_x": -88.0,
+    "min_z": -44.0,
+    "width": 176.0,
+    "height": 88.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "bairijingjichang.jpg"
+  },
+  "103": {
+    "min_x": -130.0,
+    "min_z": -65.0,
+    "width": 260.0,
+    "height": 130.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "dangaoshengyan.jpg"
+  },
+  "104": {
+    "min_x": -240.0,
+    "min_z": -130.0,
+    "width": 440.0,
+    "height": 220.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_zhimengdao.jpg"
+  },
+  "201": {
+    "min_x": -140.0,
+    "min_z": -70.0,
+    "width": 280.0,
+    "height": 140.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "heisenlin.jpg"
+  },
+  "202": {
+    "min_x": -140.0,
+    "min_z": -70.0,
+    "width": 280.0,
+    "height": 140.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "heisenlin.jpg"
+  },
+  "203": {
+    "min_x": -140.0,
+    "min_z": -70.0,
+    "width": 280.0,
+    "height": 140.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "heisenlin.jpg"
+  },
+  "206": {
+    "min_x": -152.0,
+    "min_z": -66.0,
+    "width": 304.0,
+    "height": 152.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "maliao.jpg"
+  },
+  "207": {
+    "min_x": -152.0,
+    "min_z": -66.0,
+    "width": 304.0,
+    "height": 152.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "maliao.jpg"
+  },
+  "208": {
+    "min_x": -152.0,
+    "min_z": -66.0,
+    "width": 304.0,
+    "height": 152.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "maliao.jpg"
+  },
+  "301": {
+    "min_x": -140.0,
+    "min_z": -70.0,
+    "width": 280.0,
+    "height": 140.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "heisenlin.jpg"
+  },
+  "401": {
+    "min_x": -164.0,
+    "min_z": -74.0,
+    "width": 328.0,
+    "height": 164.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "jiangshisenlin.jpg"
+  },
+  "402": {
+    "min_x": -164.0,
+    "min_z": -74.0,
+    "width": 328.0,
+    "height": 164.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "jiangshisenlin.jpg"
+  },
+  "403": {
+    "min_x": -164.0,
+    "min_z": -74.0,
+    "width": 328.0,
+    "height": 164.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "jiangshisenlin.jpg"
+  },
+  "501": {
+    "min_x": -150.0,
+    "min_z": -77.0,
+    "width": 300.0,
+    "height": 150.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "heisenlin.jpg"
+  },
+  "502": {
+    "min_x": -146.0,
+    "min_z": -57.0,
+    "width": 292.0,
+    "height": 146.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "xuankongfeiting.jpg"
+  },
+  "503": {
+    "min_x": -292.0,
+    "min_z": -120.0,
+    "width": 560.0,
+    "height": 280.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "huangjincheng.jpg"
+  },
+  "504": {
+    "min_x": -180.0,
+    "min_z": -56.0,
+    "width": 360.0,
+    "height": 180.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "longbandao.jpg"
+  },
+  "505": {
+    "min_x": -220.0,
+    "min_z": -49.0,
+    "width": 440.0,
+    "height": 220.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "longqundao.jpg"
+  },
+  "506": {
+    "min_x": -80.0,
+    "min_z": -40.0,
+    "width": 160.0,
+    "height": 80.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "rongyanjingjichang.jpg"
+  },
+  "507": {
+    "min_x": -88.0,
+    "min_z": -44.0,
+    "width": 176.0,
+    "height": 88.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "bairijingjichang.jpg"
+  },
+  "508": {
+    "min_x": -130.0,
+    "min_z": -65.0,
+    "width": 260.0,
+    "height": 130.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "dangaoshengyan.jpg"
+  },
+  "509": {
+    "min_x": -180.0,
+    "min_z": -94.0,
+    "width": 360.0,
+    "height": 180.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "jumozhicheng.jpg"
+  },
+  "510": {
+    "min_x": -160.0,
+    "min_z": -98.0,
+    "width": 320.0,
+    "height": 160.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_jurenchufang.jpg"
+  },
+  "511": {
+    "min_x": -340.0,
+    "min_z": -188.0,
+    "width": 680.0,
+    "height": 340.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_yingzhigu.jpg"
+  },
+  "512": {
+    "min_x": -240.0,
+    "min_z": -130.0,
+    "width": 440.0,
+    "height": 220.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_zhimengdao.jpg"
+  },
+  "513": {
+    "min_x": -80.0,
+    "min_z": -40.0,
+    "width": 160.0,
+    "height": 80.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "rongyanjingjichang.jpg"
+  },
+  "601": {
+    "min_x": -456.0,
+    "min_z": -228.0,
+    "width": 752.0,
+    "height": 376.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_paoku.jpg"
+  },
+  "602": {
+    "min_x": -456.0,
+    "min_z": -228.0,
+    "width": 752.0,
+    "height": 376.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_paoku.jpg"
+  },
+  "801": {
+    "min_x": -80.0,
+    "min_z": -40.0,
+    "width": 160.0,
+    "height": 80.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "heisenlin.jpg"
+  },
+  "802": {
+    "min_x": -101.0,
+    "min_z": -53.0,
+    "width": 200.0,
+    "height": 100.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "xiaojiguan.jpg"
+  },
+  "803": {
+    "min_x": -248.0,
+    "min_z": -121.0,
+    "width": 460.0,
+    "height": 230.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "mushiguan.jpg"
+  },
+  "804": {
+    "min_x": -236.0,
+    "min_z": -105.0,
+    "width": 500.0,
+    "height": 250.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "zhanshiguan.jpg"
+  },
+  "805": {
+    "min_x": -225.0,
+    "min_z": -118.0,
+    "width": 480.0,
+    "height": 240.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "gongrenguan.jpg"
+  },
+  "808": {
+    "min_x": -292.0,
+    "min_z": -120.0,
+    "width": 560.0,
+    "height": 280.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "huangjincheng.jpg"
+  },
+  "809": {
+    "min_x": -292.0,
+    "min_z": -120.0,
+    "width": 560.0,
+    "height": 280.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "huangjincheng.jpg"
+  },
+  "810": {
+    "min_x": -150.0,
+    "min_z": -77.0,
+    "width": 300.0,
+    "height": 150.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "bairijingjichang.jpg"
+  },
+  "2000": {
+    "min_x": -380.0,
+    "min_z": -230.0,
+    "width": 760.0,
+    "height": 380.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_haizeilaixi.jpg"
+  },
+  "2001": {
+    "min_x": -380.0,
+    "min_z": -230.0,
+    "width": 760.0,
+    "height": 380.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_haizeilaixi.jpg"
+  },
+  "2002": {
+    "min_x": -380.0,
+    "min_z": -230.0,
+    "width": 760.0,
+    "height": 380.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_haizeilaixi.jpg"
+  },
+  "2003": {
+    "min_x": -380.0,
+    "min_z": -230.0,
+    "width": 760.0,
+    "height": 380.0,
+    "img_w": 860,
+    "img_h": 430,
+    "img": "img_haizeilaixi.jpg"
+  }
+}

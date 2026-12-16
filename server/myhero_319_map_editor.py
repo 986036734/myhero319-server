@@ -120,6 +120,7 @@ SUBCMD_ALIASES: dict[str, str] = {
     "mirrormode": "mirrormode", "mm": "mirrormode", "镜像": "mirrormode", "镜像模式": "mirrormode",
     "copy": "copy", "cp": "copy", "复制": "copy",
     "nudge": "nudge", "调": "nudge", "微调": "nudge",
+    "rot": "rot", "r": "rot", "旋": "rot", "旋转": "rot", "朝向": "rot",
     "camp": "camp", "阵营": "camp", "换阵营": "camp",
     "move": "move", "mv": "move", "移": "move", "移动": "move",
     "del": "del", "d": "del", "rm": "del", "删": "del", "删除": "del",
@@ -312,6 +313,7 @@ def validate_entity_specs(
             hp_v = _strict_int(ent["hp"]) if ("hp" in ent and ent["hp"] is not None) else 500
             wid_v = _strict_int(ent["weapon_item_id"]) if ("weapon_item_id" in ent and ent["weapon_item_id"] is not None) else 0
             pid_v = _strict_int(ent["pair_id"]) if ("pair_id" in ent and ent["pair_id"] is not None) else 0
+            yaw_v = _strict_float(ent["yaw_deg"]) if ("yaw_deg" in ent and ent["yaw_deg"] is not None) else 0.0
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"第 {idx + 1} 项字段类型或数值溢出错误：{exc}") from exc
         if not (1 <= eid <= 0xFFFFFFFF) or eid in seen_ids:
@@ -328,6 +330,9 @@ def validate_entity_specs(
             raise ValueError(
                 f"第 {idx + 1} 项坐标越界 (x={ex}, y={ey}, z={ez}, 允许 |x|,|z|<={COORD_BOUND}, |y|<={Y_COORD_BOUND})"
             )
+        yaw_norm = round(yaw_v % 360.0, 2)
+        if abs(yaw_norm - 360.0) < 1e-6 or abs(yaw_norm) < 1e-6:
+            yaw_norm = 0.0
         seen_ids.add(eid)
         validated.append({
             "id": eid,
@@ -340,6 +345,7 @@ def validate_entity_specs(
             "hp": hp_v,
             "weapon_item_id": wid_v,
             "pair_id": pid_v,
+            "yaw_deg": yaw_norm,
         })
     return validated
 
@@ -363,6 +369,7 @@ class MapEntitySpec:
     hp: int = 500
     weapon_item_id: int = 0
     pair_id: int = 0
+    yaw_deg: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -370,6 +377,10 @@ class MapEntitySpec:
             d.pop("weapon_item_id")
         if not d["pair_id"]:
             d.pop("pair_id")
+        if abs(float(d.get("yaw_deg", 0.0))) < 1e-6:
+            d.pop("yaw_deg", None)
+        else:
+            d["yaw_deg"] = round(float(d["yaw_deg"]) % 360.0, 2)
         return d
 
 
@@ -981,6 +992,7 @@ class AdminMapEditor319:
         z: float,
         hp: int,
         weapon_item_id: int = 0,
+        yaw_deg: float = 0.0,
     ) -> tuple[list[Any], list[bytes], str | None]:
         """Place 1 entity (or 2 mirrored entities if mirror mode is ON and |x| >= 0.5), enforcing blueprint budget atomically."""
         mirror_on = self._mirror_enabled(world, account) and abs(x) >= 0.5
@@ -988,6 +1000,7 @@ class AdminMapEditor319:
         if self._blueprint_count(world) + needed > MAX_EDITOR_NPCS:
             return [], [], f"[地图编辑器] 静态蓝图实体数将超过上限 ({MAX_EDITOR_NPCS})，请先删除部分实体。"
         sy = self._snap_y(world, x, z, y)
+        yaw_norm = round(float(yaw_deg) % 360.0, 2)
         if mirror_on:
             mx, mz = -x, z
             cerr = self._validate_coord_pair(mx, mz)
@@ -995,12 +1008,13 @@ class AdminMapEditor319:
                 return [], [], cerr
             opp_camp = 2 if camp == 1 else (1 if camp == 2 else 0)
             my = self._snap_y(world, mx, mz, sy)
+            opp_yaw = round((-yaw_norm) % 360.0, 2)
             npc1, frames1 = world.editor_place_npc(
-                kind=kind, base_id=base_id, camp=camp, x=x, y=sy, z=z, hp=hp, weapon_item_id=weapon_item_id,
+                kind=kind, base_id=base_id, camp=camp, x=x, y=sy, z=z, hp=hp, weapon_item_id=weapon_item_id, yaw_deg=yaw_norm,
             )
             try:
                 npc2, frames2 = world.editor_place_npc(
-                    kind=kind, base_id=base_id, camp=opp_camp, x=mx, y=my, z=mz, hp=hp, weapon_item_id=weapon_item_id,
+                    kind=kind, base_id=base_id, camp=opp_camp, x=mx, y=my, z=mz, hp=hp, weapon_item_id=weapon_item_id, yaw_deg=opp_yaw,
                 )
             except Exception as exc:
                 world.editor_delete_npc(npc1.npc_id)
@@ -1009,7 +1023,7 @@ class AdminMapEditor319:
             self._bump_seq(world)
             return [npc1, npc2], frames1 + frames2, None
         npc1, frames1 = world.editor_place_npc(
-            kind=kind, base_id=base_id, camp=camp, x=x, y=sy, z=z, hp=hp, weapon_item_id=weapon_item_id,
+            kind=kind, base_id=base_id, camp=camp, x=x, y=sy, z=z, hp=hp, weapon_item_id=weapon_item_id, yaw_deg=yaw_norm,
         )
         self._push_undo(world, {"op": "delete", "npc_id": npc1.npc_id}, account=account)
         self._bump_seq(world)
@@ -1032,6 +1046,7 @@ class AdminMapEditor319:
                     "id": e.npc_id, "kind": e.kind, "base_id": e.base_id, "camp": e.camp,
                     "x": round(e.x, 3), "y": round(e.y, 3), "z": round(e.z, 3),
                     "hp": e.max_hp, "weapon_item_id": e.weapon_item_id, "pair_id": e.pair_id,
+                    "yaw_deg": round(float(getattr(e, "yaw_deg", 0.0)) % 360.0, 2),
                 }
                 for e in world.npcs.values()
             ]
@@ -1047,6 +1062,7 @@ class AdminMapEditor319:
                 hp=int(ent.get("hp", 500)),
                 weapon_item_id=int(ent.get("weapon_item_id", 0)),
                 pair_id=int(ent.get("pair_id", 0)),
+                yaw_deg=round(float(ent.get("yaw_deg", 0.0)) % 360.0, 2),
             )
             for ent in raw_list
         ]
@@ -1136,7 +1152,7 @@ class AdminMapEditor319:
             return (
                 "[多人建筑共建工具 /ed] "
                 "放置: /ed 放 <工|炸|火|冰|牧|暗|弓|枪|战|骑|塔|堡|公|门|簧|树|矿> [蓝/红/中] "
-                "| /ed 镜像 [开/关] | /ed 复制 | /ed 对称 | /ed 调 <东/西/南/北> [米] | /ed 阵营 <蓝/红/中> | /ed 移 | /ed 删 "
+                "| /ed 镜像 [开/关] | /ed 复制 | /ed 对称 | /ed 旋 [+45|+90|角度] | /ed 调 <东/西/南/北> [米] | /ed 阵营 <蓝/红/中> | /ed 移 | /ed 删 "
                 "| /ed 清建筑 | /ed 撤销(仅撤自己) | /ed 和平 [开/关] | /ed 找 [队友] | /ed 延时 "
                 "| /ed 提交(共享协作) | /ed 加载共享 | /ed 合并草稿 <共享|账号> | /ed 保存 | /ed 草稿列表"
                 f"{pub_hint}",
@@ -1445,6 +1461,44 @@ class AdminMapEditor319:
                     saved_tip = f" [草稿保存失败:{exc}]"
             return f"[地图编辑器] 已微调 #{nid} -> ({nx:.2f}, {nz:.2f}){saved_tip}", frames
 
+        if sub == "rot":
+            angle_tok = parts[2] if len(parts) >= 3 else "+90"
+            target = parts[3].lower() if len(parts) >= 4 else "near"
+            is_rel = angle_tok.startswith("+") or angle_tok.startswith("-")
+            try:
+                val = float(angle_tok)
+                if not math.isfinite(val):
+                    raise ValueError("non-finite")
+            except ValueError:
+                return f"[地图编辑器] 旋转角度无效：{angle_tok}（示例：/ed 旋 +45、/ed 旋 +90、/ed 旋 180）", []
+            if target in ("near", "最近"):
+                near = self._find_nearest_npc(world, px, pz)
+                if near is None:
+                    return "[地图编辑器] 附近 20m 内没有可旋转的建筑。", []
+                nid = near.npc_id
+            elif target.isdigit():
+                nid = int(target)
+            else:
+                return "[地图编辑器] 用法: /ed 旋 <+45|+90|角度> [编号|最近]", []
+            old_npc = world.npcs.get(nid)
+            if old_npc is None:
+                return f"[地图编辑器] 未找到实体 #{nid}", []
+            old_yaw = float(getattr(old_npc, "yaw_deg", 0.0))
+            new_yaw = round(((old_yaw + val) if is_rel else val) % 360.0, 2)
+            old_bp = world.editor_get_blueprint_spec(nid) if hasattr(world, "editor_get_blueprint_spec") else None
+            old_bp_yaw = float(old_bp.get("yaw_deg", 0.0)) if old_bp is not None else None
+            frames = world.editor_rotate_npc(nid, new_yaw) if hasattr(world, "editor_rotate_npc") else []
+            self._push_undo(world, {"op": "set_yaw", "npc_id": nid, "rt_yaw": old_yaw, "bp_yaw": old_bp_yaw}, account=account)
+            self._bump_seq(world)
+            saved_tip = ""
+            if self._autosave_enabled(world, account):
+                try:
+                    self._save_draft(account, world)
+                    saved_tip = " [已存草稿]"
+                except OSError as exc:
+                    saved_tip = f" [草稿保存失败:{exc}]"
+            return f"[地图编辑器] 已旋转 #{nid} 朝向 -> {new_yaw:.0f}°{saved_tip}", frames
+
         if sub == "camp":
             if len(parts) < 3:
                 return "[地图编辑器] 用法: /ed 阵营 <蓝|红|中> [编号|最近]", []
@@ -1551,6 +1605,7 @@ class AdminMapEditor319:
                 id=cur_npc.npc_id, kind=cur_npc.kind, base_id=cur_npc.base_id, camp=cur_npc.camp,
                 x=round(cur_npc.x, 3), y=round(cur_npc.y, 3), z=round(cur_npc.z, 3),
                 hp=cur_npc.max_hp, weapon_item_id=cur_npc.weapon_item_id, pair_id=cur_npc.pair_id,
+                yaw_deg=round(float(getattr(cur_npc, "yaw_deg", 0.0)) % 360.0, 2),
             ).to_dict()
             old_spec["_template_id"] = int(getattr(cur_npc, "template_id", 0) or cur_npc.npc_id)
             old_spec["_was_dead"] = bool(cur_npc.cur_hp <= 0)
@@ -1652,6 +1707,15 @@ class AdminMapEditor319:
                         rt_camp,
                         blueprint_camp=int(bp_camp) if bp_camp is not None else None,
                         update_blueprint=(bp_camp is not None),
+                    )
+                elif op == "set_yaw":
+                    rt_yaw = float(action.get("rt_yaw", 0.0))
+                    bp_yaw = action.get("bp_yaw")
+                    frames = world.editor_rotate_npc(
+                        int(action["npc_id"]),
+                        rt_yaw,
+                        blueprint_yaw=float(bp_yaw) if bp_yaw is not None else None,
+                        update_blueprint=(bp_yaw is not None),
                     )
                 elif op == "restore_one":
                     if hasattr(world, "editor_restore_one"):

@@ -147,6 +147,8 @@ class WorldNpc319:
     last_trigger_npc_id: int = 0
     # Blueprint / wave template identity (preserves per-boss killed state across undo/restore)
     template_id: int = 0
+    # 3D facing angle in degrees (0..360), sent via verified 3.19 04/a4 S2C_NotifyNpcTurnCommand
+    yaw_deg: float = 0.0
 
 
 @dataclass
@@ -266,7 +268,7 @@ class BattleWorld319:
     @staticmethod
     def _entity_spec_dict(
         nid: int, kind: str, base_id: int, camp: int, x: float, y: float, z: float,
-        hp: int, weapon_item_id: int = 0, pair_id: int = 0,
+        hp: int, weapon_item_id: int = 0, pair_id: int = 0, yaw_deg: float = 0.0,
     ) -> dict[str, Any]:
         d: dict[str, Any] = {
             "id": int(nid),
@@ -282,6 +284,9 @@ class BattleWorld319:
             d["weapon_item_id"] = int(weapon_item_id)
         if pair_id:
             d["pair_id"] = int(pair_id)
+        yaw_norm = round(float(yaw_deg) % 360.0, 2)
+        if abs(yaw_norm) > 1e-6 and abs(yaw_norm - 360.0) > 1e-6:
+            d["yaw_deg"] = yaw_norm
         return d
 
     def _load_layout(self, store: MapLayoutStore319) -> None:
@@ -311,6 +316,7 @@ class BattleWorld319:
                 min(0xFFFFFFFF, max(1, int(ent.get("hp", 500)))),
                 int(ent.get("weapon_item_id", 0)),
                 int(ent.get("pair_id", 0)),
+                float(ent.get("yaw_deg", 0.0)),
             )
             self._editor_blueprint[nid] = dict(spec)
             if spec["kind"] == "monster":
@@ -339,6 +345,7 @@ class BattleWorld319:
                 weapon_item_id=spec.get("weapon_item_id", 0),
                 pair_id=spec.get("pair_id", 0),
                 template_id=int(spec["id"]),
+                yaw_deg=float(spec.get("yaw_deg", 0.0)),
             )
             self.npcs[npc.npc_id] = npc
             if npc.kind == "weapon_building" and npc.weapon_item_id:
@@ -419,6 +426,12 @@ class BattleWorld319:
     @staticmethod
     def encode_npc_pos(npc_id: int, x: float, z: float) -> bytes:
         return struct.pack("<BBIff", 4, 0x22, npc_id, x, z)
+
+    @staticmethod
+    def encode_npc_turn(npc_id: int, yaw_deg: float) -> bytes:
+        """[原版已验证] 3.19 04/a4 S2C_NotifyNpcTurnCommand (7B: <BBIB, angle_byte 0..255 -> 0..360°)."""
+        angle_byte = int(round((float(yaw_deg) % 360.0) / 360.0 * 256.0)) & 0xFF
+        return struct.pack("<BBIB", 4, 0xA4, npc_id, angle_byte)
 
     @staticmethod
     def encode_add_item(it: SceneItem319, add_type: int = 0) -> bytes:
@@ -677,6 +690,8 @@ class BattleWorld319:
             if npc.cur_hp <= 0 and npc.kind in ("monster", "tower", "weapon_building", "gold", "box"):
                 continue
             frames.append(self.encode_add_npc(npc))
+            if abs(float(getattr(npc, "yaw_deg", 0.0))) > 1e-3:
+                frames.append(self.encode_npc_turn(npc.npc_id, npc.yaw_deg))
             if npc.kind == "weapon_building":
                 frames.append(struct.pack("<BBI", 4, 0x40, npc.npc_id))
                 frames.append(self.encode_prof_building(npc.npc_id, npc.need_wood, npc.need_ore))
@@ -1375,17 +1390,22 @@ class BattleWorld319:
         return dict(spec) if spec is not None else None
 
     def editor_place_npc(
-        self, *, kind: str, base_id: int, camp: int, x: float, y: float, z: float, hp: int = 500, weapon_item_id: int = 0
+        self, *, kind: str, base_id: int, camp: int, x: float, y: float, z: float, hp: int = 500, weapon_item_id: int = 0, yaw_deg: float = 0.0
     ) -> tuple[WorldNpc319, list[bytes]]:
         # Pre-allocate, build, and encode EVERY wire frame BEFORE mutating self.npcs / self.items!
         nid = self._alloc_npc_id()
         clamped_hp = min(0xFFFFFFFF, max(1, int(hp)))
+        yaw_norm = round(float(yaw_deg) % 360.0, 2)
+        if abs(yaw_norm - 360.0) < 1e-6 or abs(yaw_norm) < 1e-6:
+            yaw_norm = 0.0
         npc = WorldNpc319(
             npc_id=nid, kind=kind, base_id=base_id, camp=camp,
             x=x, y=y, z=z, cur_hp=clamped_hp, max_hp=clamped_hp, weapon_item_id=weapon_item_id,
-            template_id=nid,
+            template_id=nid, yaw_deg=yaw_norm,
         )
         frames = [self.encode_add_npc(npc)]
+        if abs(yaw_norm) > 1e-3:
+            frames.append(self.encode_npc_turn(nid, yaw_norm))
         new_item: SceneItem319 | None = None
         next_item_cursor = self._next_item_id
         if kind == "weapon_building":
@@ -1414,7 +1434,7 @@ class BattleWorld319:
             self.items[new_item.item_id] = new_item
             self._next_item_id = next_item_cursor
         self._editor_blueprint[nid] = self._entity_spec_dict(
-            nid, kind, base_id, camp, x, y, z, clamped_hp, weapon_item_id=weapon_item_id
+            nid, kind, base_id, camp, x, y, z, clamped_hp, weapon_item_id=weapon_item_id, yaw_deg=yaw_norm,
         )
         return npc, frames
 
@@ -1428,6 +1448,9 @@ class BattleWorld319:
         base_id = int(ent["base_id"])
         clamped_hp = min(0xFFFFFFFF, max(1, int(ent.get("hp", 500))))
         tpl_id = int(ent.get("_template_id", 0) or nid)
+        yaw_norm = round(float(ent.get("yaw_deg", 0.0)) % 360.0, 2)
+        if abs(yaw_norm - 360.0) < 1e-6 or abs(yaw_norm) < 1e-6:
+            yaw_norm = 0.0
         if not (1 <= nid <= 0xFFFFFFFF):
             raise ValueError(f"invalid npc id: {nid}")
         if nid in self.npcs or (add_to_blueprint and nid in self._editor_blueprint):
@@ -1443,7 +1466,7 @@ class BattleWorld319:
                     self._editor_blueprint[nid] = self._entity_spec_dict(
                         nid, kind, base_id, int(ent.get("camp", 0)),
                         float(ent["x"]), float(ent.get("y", 10.0)), float(ent["z"]), clamped_hp,
-                        weapon_item_id=int(ent.get("weapon_item_id", 0)), pair_id=int(ent.get("pair_id", 0)),
+                        weapon_item_id=int(ent.get("weapon_item_id", 0)), pair_id=int(ent.get("pair_id", 0)), yaw_deg=yaw_norm,
                     )
                 return []
         npc = WorldNpc319(
@@ -1459,8 +1482,11 @@ class BattleWorld319:
             weapon_item_id=int(ent.get("weapon_item_id", 0)),
             pair_id=int(ent.get("pair_id", 0)),
             template_id=tpl_id,
+            yaw_deg=yaw_norm,
         )
         frames = [self.encode_add_npc(npc)]
+        if abs(yaw_norm) > 1e-3:
+            frames.append(self.encode_npc_turn(nid, yaw_norm))
         new_item: SceneItem319 | None = None
         next_item_cursor = self._next_item_id
         if npc.kind == "weapon_building":
@@ -1491,7 +1517,7 @@ class BattleWorld319:
         if add_to_blueprint:
             self._editor_blueprint[nid] = self._entity_spec_dict(
                 nid, npc.kind, npc.base_id, npc.camp, npc.x, npc.y, npc.z, npc.max_hp,
-                weapon_item_id=npc.weapon_item_id, pair_id=npc.pair_id,
+                weapon_item_id=npc.weapon_item_id, pair_id=npc.pair_id, yaw_deg=yaw_norm,
             )
         return frames
 
@@ -1544,7 +1570,8 @@ class BattleWorld319:
             hp = int(ent["hp"])
             wid = int(ent["weapon_item_id"])
             pid = int(ent["pair_id"])
-            clean_spec = self._entity_spec_dict(nid, kind, base_id, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid)
+            yaw_norm = float(ent.get("yaw_deg", 0.0))
+            clean_spec = self._entity_spec_dict(nid, kind, base_id, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid, yaw_deg=yaw_norm)
             new_blueprint[nid] = dict(clean_spec)
             if 1 <= nid < 0xFFFFFFFF:
                 planned_next_npc_id = max(planned_next_npc_id, nid + 1)
@@ -1566,9 +1593,11 @@ class BattleWorld319:
             npc = WorldNpc319(
                 npc_id=nid, kind=kind, base_id=base_id, camp=camp,
                 x=ex, y=ey, z=ez, cur_hp=hp, max_hp=hp, weapon_item_id=wid, pair_id=pid,
-                template_id=nid,
+                template_id=nid, yaw_deg=yaw_norm,
             )
             spawn_frames.append(self.encode_add_npc(npc))
+            if abs(yaw_norm) > 1e-3:
+                spawn_frames.append(self.encode_npc_turn(nid, yaw_norm))
             if kind == "weapon_building":
                 spawn_frames.append(struct.pack("<BBI", 4, 0x40, nid))
                 spawn_frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
@@ -1641,6 +1670,8 @@ class BattleWorld319:
         # Phase 1: Pre-encode frames with a probe copy BEFORE mutating live NPC or blueprint
         probe = dataclasses.replace(npc, camp=int(camp))
         frames = [self.encode_remove_npc(npc_id, 0), self.encode_add_npc(probe)]
+        if abs(float(getattr(probe, "yaw_deg", 0.0))) > 1e-3:
+            frames.append(self.encode_npc_turn(npc_id, probe.yaw_deg))
         if npc.kind == "weapon_building":
             frames.append(struct.pack("<BBI", 4, 0x40, npc_id))
             frames.append(self.encode_prof_building(npc_id, npc.need_wood, npc.need_ore))
@@ -1651,6 +1682,31 @@ class BattleWorld319:
         if update_blueprint and npc_id in self._editor_blueprint:
             self._editor_blueprint[npc_id]["camp"] = int(blueprint_camp if blueprint_camp is not None else camp)
         return frames
+
+    def editor_rotate_npc(
+        self,
+        npc_id: int,
+        yaw_deg: float,
+        *,
+        blueprint_yaw: float | None = None,
+        update_blueprint: bool = True,
+    ) -> list[bytes]:
+        """Rotate an existing NPC/building live via 3.19 `04/a4` S2C_NotifyNpcTurnCommand."""
+        npc = self.npcs.get(npc_id)
+        if npc is None:
+            return []
+        yaw_norm = round(float(yaw_deg) % 360.0, 2)
+        if abs(yaw_norm - 360.0) < 1e-6 or abs(yaw_norm) < 1e-6:
+            yaw_norm = 0.0
+        frame = self.encode_npc_turn(npc_id, yaw_norm)
+        npc.yaw_deg = yaw_norm
+        if update_blueprint and npc_id in self._editor_blueprint:
+            bp_y = round(float(blueprint_yaw if blueprint_yaw is not None else yaw_norm) % 360.0, 2)
+            if abs(bp_y) < 1e-6 or abs(bp_y - 360.0) < 1e-6:
+                self._editor_blueprint[npc_id].pop("yaw_deg", None)
+            else:
+                self._editor_blueprint[npc_id]["yaw_deg"] = bp_y
+        return [frame]
 
     def editor_delete_npcs(self, npc_ids: list[int]) -> list[bytes]:
         """Atomically delete one or more NPCs: pre-encodes ALL frames BEFORE mutating scene/carry/items."""
@@ -1765,12 +1821,15 @@ class BattleWorld319:
             hp = int(ent["hp"])
             wid = int(ent["weapon_item_id"])
             pid = int(ent["pair_id"])
+            yaw_norm = float(ent.get("yaw_deg", 0.0))
             npc = WorldNpc319(
                 npc_id=nid, kind=kind, base_id=bid, camp=camp,
                 x=ex, y=ey, z=ez, cur_hp=hp, max_hp=hp, weapon_item_id=wid, pair_id=pid,
-                template_id=nid,
+                template_id=nid, yaw_deg=yaw_norm,
             )
             frames.append(self.encode_add_npc(npc))
+            if abs(yaw_norm) > 1e-3:
+                frames.append(self.encode_npc_turn(nid, yaw_norm))
             if kind == "weapon_building":
                 frames.append(struct.pack("<BBI", 4, 0x40, nid))
                 frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
@@ -1788,7 +1847,7 @@ class BattleWorld319:
             elif kind == "tower":
                 frames.append(self.encode_tower_occupy(npc))
             new_npcs[nid] = npc
-            new_bp[nid] = self._entity_spec_dict(nid, kind, bid, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid)
+            new_bp[nid] = self._entity_spec_dict(nid, kind, bid, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid, yaw_deg=yaw_norm)
             added_ids.append(nid)
         # Phase 2: Atomic commit
         self.npcs.update(new_npcs)
@@ -1837,6 +1896,7 @@ class BattleWorld319:
             hp = int(ent["hp"])
             wid = int(ent["weapon_item_id"])
             pid = int(ent["pair_id"])
+            yaw_norm = float(ent.get("yaw_deg", 0.0))
             if 1 <= nid < 0xFFFFFFFF:
                 planned_next_npc_id = max(planned_next_npc_id, nid + 1)
                 if planned_next_npc_id > 0xFFFFFFFF:
@@ -1846,9 +1906,11 @@ class BattleWorld319:
             npc = WorldNpc319(
                 npc_id=nid, kind=kind, base_id=base_id, camp=camp,
                 x=ex, y=ey, z=ez, cur_hp=hp, max_hp=hp, weapon_item_id=wid, pair_id=pid,
-                template_id=nid,
+                template_id=nid, yaw_deg=yaw_norm,
             )
             spawn_frames.append(self.encode_add_npc(npc))
+            if abs(yaw_norm) > 1e-3:
+                spawn_frames.append(self.encode_npc_turn(nid, yaw_norm))
             if kind == "weapon_building":
                 spawn_frames.append(struct.pack("<BBI", 4, 0x40, nid))
                 spawn_frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
@@ -1871,7 +1933,7 @@ class BattleWorld319:
             elif kind == "tower":
                 spawn_frames.append(self.encode_tower_occupy(npc))
             new_npcs[nid] = npc
-            new_blueprint[nid] = self._entity_spec_dict(nid, kind, base_id, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid)
+            new_blueprint[nid] = self._entity_spec_dict(nid, kind, base_id, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid, yaw_deg=yaw_norm)
         # Phase 2: Atomic insert (zero touches to existing non-buildings / carrying / pending_pickups)
         self.npcs.update(new_npcs)
         self.items.update(new_items)
@@ -1916,6 +1978,8 @@ class BattleWorld319:
         self._load_layout(store)
         for npc in self.npcs.values():
             frames.append(self.encode_add_npc(npc))
+            if abs(float(getattr(npc, "yaw_deg", 0.0))) > 1e-3:
+                frames.append(self.encode_npc_turn(npc.npc_id, npc.yaw_deg))
             if npc.kind == "weapon_building":
                 frames.append(struct.pack("<BBI", 4, 0x40, npc.npc_id))
                 frames.append(self.encode_prof_building(npc.npc_id, npc.need_wood, npc.need_ore))

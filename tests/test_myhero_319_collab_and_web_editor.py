@@ -796,9 +796,109 @@ global.fetch = (url, opts = {}) => {
   console.log("JS_RACE_GUARDS_OK");
 })().catch(e => { console.error(e); process.exit(1); });
 """
-        proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
         self.assertIn("JS_RACE_GUARDS_OK", proc.stdout)
+
+    async def test_5_minimap_rotation_minecraft_ops_and_save_progress(self) -> None:
+        """Verify HD minimap API, 3D NPC rotation (04/a4 + /ed 旋 + Web), Minecraft ops, and save_progress."""
+        c1, cid1 = await self._login_game("mc_builder", "红石建筑师")
+        m3 = self.gw.rooms319.catalog.maps[3]
+        opts = MAP.pack(3, 1200, 6, 1, 0, 0, int(m3["difficulty"]))
+        await c1.send(struct.pack("<BBB32s32s", 14, 0, 4, b"MCMode", b"") + opts)
+        await c1.send(b"\x00\x01")
+        rid = 0
+        while True:
+            f = await c1.receive()
+            if f == b"\x00\x01":
+                break
+            if f[:2] == b"\x0e\x03":
+                rid = struct.unpack_from("<I", f, 2)[0]
+        await c1.send(b"\x04\x1a"); await c1.send(b"\x00\x01")
+        while await c1.receive() != b"\x00\x01":
+            pass
+        await c1.send(b"\x0e\x17")
+        await c1.send(struct.pack("<BBH", 14, 0x37, 3))
+        await c1.send(b"\x00\x01")
+        while await c1.receive() != b"\x00\x01":
+            pass
+
+        sess1 = self.gw.rooms319.members[cid1]
+        st = self.gw.rooms319.settings[rid]
+        world = st.current.world
+        st.current.positions[cid1] = (-20.0, 10.0, 8.0)
+        st.current.yaw_bytes[cid1] = 64  # 90 degrees (+X facing)
+
+        base = f"http://127.0.0.1:{self.http_port}"
+        # 1. Unauthenticated minimap rejected (401); authenticated returns valid JPEG (200)
+        anon = _HttpSession(base)
+        st_mm_unauth, _ = anon.request("GET", "/api/editor/minimap?map_id=3")
+        self.assertEqual(st_mm_unauth, 401)
+
+        s = _HttpSession(base)
+        self.assertEqual(s.request("POST", "/api/editor/login", {"account": "mc_builder", "password": "Pass319!"})[0], 200)
+        req = urllib.request.Request(base + "/api/editor/minimap?map_id=3", headers={"Cookie": s.cookie})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            mm_bytes = resp.read()
+            self.assertTrue(mm_bytes.startswith(b"\xff\xd8"), "expected valid JPEG header")
+
+        # 2. State exposes real 3.19 minimap bounds + my_player 3D pose + live_players
+        sc_st, st_data = s.request("GET", "/api/editor/state?map_id=3")
+        self.assertEqual(sc_st, 200)
+        self.assertIsNotNone(st_data["minimap"])
+        self.assertEqual(st_data["minimap"]["min_x"], -292.0)
+        self.assertEqual(st_data["minimap"]["min_z"], -120.0)
+        self.assertIsNotNone(st_data["my_player"])
+        self.assertAlmostEqual(st_data["my_player"]["yaw_deg"], 90.0, places=1)
+
+        # 3. Minecraft place_at_player (3m forward along +X -> x=-17.0, z=8.0, yaw=90°) + auto_sync emits 04/a4!
+        sess1.pending_frames.clear()
+        sc_pl, d_pl = s.request("POST", "/api/editor/op", {
+            "map_id": 3, "op": "place_at_player", "preset": "tower", "camp": 1,
+            "yaw_deg": "follow", "forward_dist": 3.0, "mirror": False, "auto_sync": True,
+        })
+        self.assertEqual(sc_pl, 200)
+        tid = d_pl["added_ids"][0]
+        ent = next(e for e in d_pl["entities"] if e["id"] == tid)
+        self.assertAlmostEqual(ent["x"], -17.0, places=1)
+        self.assertAlmostEqual(ent["yaw_deg"], 90.0, places=1)
+        # Live room world must have yaw_deg=90.0 and have queued 7-byte 04/a4 turn packet!
+        self.assertAlmostEqual(world.npcs[tid].yaw_deg, 90.0, places=1)
+        self.assertTrue(any(len(fr) == 7 and fr[:2] == b"\x04\xa4" for fr in sess1.pending_frames))
+
+        # 4. Web rotate +45° -> 135°, then undo -> 90°!
+        sc_rot, d_rot = s.request("POST", "/api/editor/op", {
+            "map_id": 3, "op": "rotate", "id": tid, "delta": 45, "auto_sync": True,
+        })
+        self.assertEqual(sc_rot, 200)
+        self.assertAlmostEqual(next(e for e in d_rot["entities"] if e["id"] == tid)["yaw_deg"], 135.0, places=1)
+        self.assertAlmostEqual(world.npcs[tid].yaw_deg, 135.0, places=1)
+        sc_ru, d_ru = s.request("POST", "/api/editor/op", {"map_id": 3, "op": "undo", "auto_sync": True})
+        self.assertEqual(sc_ru, 200)
+        self.assertAlmostEqual(next(e for e in d_ru["entities"] if e["id"] == tid)["yaw_deg"], 90.0, places=1)
+
+        # 5. In-game `/ed 旋 +90` rotates nearest tower to 180° and emits 04/a4!
+        sess1.pending_frames.clear()
+        rep_rot = self.gw.rooms319.handle_editor_chat(sess1, "/ed 旋 +90\x00")
+        self.assertIn("180°", rep_rot)
+        self.assertAlmostEqual(world.npcs[tid].yaw_deg, 180.0, places=1)
+        self.assertTrue(any(len(fr) == 7 and fr[:2] == b"\x04\xa4" for fr in sess1.pending_frames))
+
+        # 6. Web teleport, peace, extend, and explicit save_progress (persisted across sessions!)
+        sc_tp, d_tp = s.request("POST", "/api/editor/op", {"map_id": 3, "op": "teleport", "x": 12.5, "z": -6.5})
+        self.assertEqual(sc_tp, 200)
+        self.assertAlmostEqual(st.current.positions[cid1][0], 12.5, places=1)
+        sc_pc, _ = s.request("POST", "/api/editor/op", {"map_id": 3, "op": "peace", "enabled": True})
+        self.assertEqual(sc_pc, 200)
+        self.assertTrue(world.editor_peace_mode)
+        sc_ex, d_ex = s.request("POST", "/api/editor/op", {"map_id": 3, "op": "extend"})
+        self.assertEqual(sc_ex, 200)
+        self.assertIn("延长", d_ex["message"])
+        sc_sp, d_sp = s.request("POST", "/api/editor/op", {"map_id": 3, "op": "save_progress"})
+        self.assertEqual(sc_sp, 200)
+        self.assertIn("永久保存", d_sp["message"])
+        self.assertGreaterEqual(d_sp["collab_revision"], 1)
 
 
 if __name__ == "__main__":
