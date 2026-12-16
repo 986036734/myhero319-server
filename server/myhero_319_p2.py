@@ -1332,6 +1332,12 @@ class P2Service319:
         if sub == 0x60:  # C2S_RequestDailyDataCommmand -> 07/61 S2C_SendDailyDataCommand (UserDailyData PB)
             cls = self.protos.get_message_class("command.userdata.UserDailyData")
             role_lv = getattr(getattr(session.postauth_machine, "character", None), "level", 1) or 1
+            lvl_store = getattr(session, "level_store", None)
+            if lvl_store is not None:
+                try:
+                    role_lv = int(lvl_store.get_for_account(account).level) or role_lv
+                except Exception:
+                    pass
             pb = cls(
                 initLevel=int(role_lv),
                 exp=0,

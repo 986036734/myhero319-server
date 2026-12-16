@@ -139,6 +139,7 @@ class Rooms319:
         self.maya_trial = maya_trial
         self.p2 = p2_service
         self.b2 = b2_service
+        self.p3 = None
         self.offline_protect_sec = offline_protect_sec
         self.full_p5_world = full_p5_world
         self.layout_store = layout_store or MapLayoutStore319()
@@ -485,13 +486,25 @@ class Rooms319:
         frames.append(post.SceneSyncFinishCommand(1).encode())
         session.pending_frames.extend(frames)
 
+    def _live_level(self, session) -> int:
+        acct = getattr(session, 'authenticated_account', None)
+        if acct and self.level_store is not None:
+            try:
+                return int(self.level_store.get_for_account(acct).level)
+            except Exception:
+                pass
+        role = getattr(session.postauth_machine, 'character', None)
+        return int(role.level) if role is not None else 1
+
     def tick(self, session):
         cid = session.selected_character_id
+        now = time.monotonic()
+        if self.rest_room.contains(cid):
+            self.rest_room.tick(now, level_store=self.level_store, level_table=self.catalog.levels)
         if self.members.get(cid) is not session:
             return
         room = self.registry.room_for_character(cid)
         settings = self.settings[room.room_id]
-        now = time.monotonic()
         if settings.current:
             if now >= settings.current.deadline:
                 if self.full_p5_world and settings.current.world is not None and not settings.current.world.finished and settings.current.started_ms:
@@ -722,11 +735,27 @@ class Rooms319:
             key = payload[:2]
             # Cake Rest Room (0e/47 enter, 0e/66 change rest room, 0e/6d friend rest room, 04/72 construct cake, 04/74 end)
             if key in (b'\x0e\x47', b'\x0e\x66', b'\x0e\x6d'):
+                req_ch: int | None = None
+                cycle = False
+                if key == b'\x0e\x66' and len(payload) == 6:
+                    rid_val, = struct.unpack_from('<I', payload, 2)
+                    req_ch = rid_val if rid_val > 0 else None
+                    cycle = (rid_val == 0)
+                elif key == b'\x0e\x6d' and len(payload) == 6:
+                    target_val, = struct.unpack_from('<I', payload, 2)
+                    fch = self.rest_room.channel_of(target_val)
+                    req_ch = fch.room_id if fch is not None else (target_val if target_val > 0 else None)
                 self.leave(session)
-                role = session.postauth_machine.character
                 session.postauth_machine.phase = PHASE.SQUARE
                 session.postauth_machine.scene_sync_acked = False
-                return self.rest_room.enter(session, role.level if role else 1)
+                return self.rest_room.enter(
+                    session,
+                    self._live_level(session),
+                    channel_id=req_ch,
+                    cycle_if_zero=cycle,
+                    p2_service=self.p2,
+                    p3_service=self.p3,
+                )
             if key == b'\x0e\x0f' and len(payload) == 7:  # C2S_RequestSpecificRoomUserCommand -> filtered 0e/04
                 pk_mode, req_map, _state, _maxp = struct.unpack_from('<BHBB', payload, 2)
                 return [self.listing_filtered(pk_mode=pk_mode, map_id=req_map)]
@@ -740,6 +769,11 @@ class Rooms319:
                         peer.pending_frames.append(tip)
                 return [tip]
             if key == b'\x0e\x73' and len(payload) == 3:  # C2S_RequestFastSelectMonsterRoomUserCommand
+                # Allow Expedition quick-join directly from Square (client opens Expedition UI from Square NPC)
+                if session not in self.lobby and cid not in self.members:
+                    self.rest_room.leave(cid)
+                    self.lobby.add(session)
+                    session.postauth_machine.phase = PHASE.HALL
                 pk_mode = payload[2] or 16
                 for r in self.registry.list_rooms():
                     st = self.settings.get(r.room_id)
@@ -756,9 +790,10 @@ class Rooms319:
                 rand_name = self.catalog.pick_random_room_name().encode('utf-8')[:31]
                 return self.handle(session, struct.pack('<BBB32s32s', 14, 0, 2, rand_name, b'') + opts)
             if key == b'\x04\x72' and len(payload) == 6:
-                return self.rest_room.construct_cake(cid)
+                cake_npc_id, = struct.unpack_from('<I', payload, 2)
+                return self.rest_room.start_construct_cake(cid, cake_npc_id)
             if key == b'\x04\x74':
-                return []
+                return self.rest_room.end_construct_cake(cid)
 
             if self.members.get(cid) is not session:
                 return []
@@ -909,7 +944,9 @@ class Rooms319:
             return []
         raw = payload[2:]
         try:
-            options = self.catalog.validate_map(raw, settings.levels[cid], allow_extended=self.full_p5_world)
+            live_lv = self._live_level(session)
+            settings.levels[cid] = live_lv
+            options = self.catalog.validate_map(raw, live_lv, allow_extended=self.full_p5_world)
             updated = self.registry.configure(
                 cid,
                 map_id=options['map_id'],
@@ -1017,20 +1054,29 @@ class Rooms319:
                     if peer.char_id != cid:
                         self.members[peer.char_id].pending_frames.append(notice)
                 return [notice]
+            # Allow creating/joining a room directly from Square (e.g., Expedition UI opened from Square airship NPC)
+            if (session not in self.lobby and cid not in self.members
+                    and payload[:2] in (b'\x0e\x00', b'\x0e\x02')
+                    and session.postauth_machine.phase == PHASE.SQUARE):
+                self.rest_room.leave(cid)
+                self.lobby.add(session)
+                session.postauth_machine.phase = PHASE.HALL
             if session not in self.lobby or cid in self.members:
                 return []
             role = session.postauth_machine.character
+            live_lv = self._live_level(session)
             player = RoomParticipant(cid, role.char_name, role.sex)
             if payload[:2] == b'\x0e\x00':
                 try:
                     _, _, channel, name, password, raw = CREATE.unpack(payload)
-                    if channel != CHANNEL or b'\0' not in name or b'\0' not in password:
+                    valid_channels = (1, 2, 3, 4, 5) if self.full_p5_world else (CHANNEL,)
+                    if channel not in valid_channels or b'\0' not in name or b'\0' not in password:
                         raise ValueError('invalid header')
                     name = name.split(b'\0', 1)[0].decode('utf8').strip()
                     if not name:
                         name = self.catalog.pick_random_room_name()
                     self.catalog.validate_name(name)
-                    options = self.catalog.validate_map(raw, role.level, allow_extended=self.full_p5_world)
+                    options = self.catalog.validate_map(raw, live_lv, allow_extended=self.full_p5_world)
                     room = self.registry.create_room(player, name, **options)
                 except (ValueError, struct.error):
                     return [post.CreateRoomErrorResponse(1).encode()]
@@ -1049,7 +1095,7 @@ class Rooms319:
                 if settings.password and not secrets.compare_digest(settings.password, request.password):
                     return reject(4 if request.password else 3)
                 try:
-                    self.catalog.validate_map(settings.raw, role.level, allow_extended=self.full_p5_world)
+                    self.catalog.validate_map(settings.raw, live_lv, allow_extended=self.full_p5_world)
                     room = self.registry.join_room(rid, player)
                 except RoomFullError:
                     return reject(2)

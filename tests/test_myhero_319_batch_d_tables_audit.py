@@ -241,6 +241,114 @@ class TestMyHero319BatchDTablesAudit(unittest.IsolatedAsyncioTestCase):
             insp = proto.inspect_frame(bytes(key) + b"\x00" * max(0, spec.base_size - 2))
             self.assertTrue(bool(insp.blocked_reason), f"Opcode {spec.opcode} must be permanently blocked")
 
+    async def test_d4_cake_room_npc_move_baking_and_level_sync_expedition(self) -> None:
+        a, cid_a, boot_a = await self._login_square("d4_cake_a", "烘焙甲")
+        b, cid_b, _boot_b = await self._login_square("d4_cake_b", "烘焙乙")
+        await self._collect_until_ping(a)  # drain B's Square peer-join frames
+
+        # 1. Login emits authoritative 07/05 (level=30), 07/54 (channels 2,3,4), 07/06 (completed guide modes), 07/42 (cream=10)
+        lv_pkts = [f for f in boot_a if f[:2] == b"\x07\x05"]
+        self.assertEqual(len(lv_pkts), 1)
+        self.assertEqual(struct.unpack_from("<IH", lv_pkts[0], 2), (cid_a, 30))
+        ch_pkts = [f for f in boot_a if f[:2] == b"\x07\x54"]
+        self.assertEqual(len(ch_pkts), 1)
+        self.assertEqual(list(ch_pkts[0][3:]), [2, 3, 4])
+        guide_pkts = [f for f in boot_a if f[:2] == b"\x07\x06"]
+        self.assertEqual(len(guide_pkts), 1)
+        self.assertIn(1, list(guide_pkts[0][3:]))
+        cream_pkts = [f for f in boot_a if f[:2] == b"\x07\x42"]
+        self.assertEqual(len(cream_pkts), 1)
+        self.assertEqual(struct.unpack_from("<I", cream_pkts[0], 2)[0], 10)
+
+        # 2. Enter Cake Room (0e/47): 0e/48 before 04/01, safe flat spawn (not (0,5,0)), 11B 08/03,
+        #    34B 04/05 Cake NPC (baseID=11021) BEFORE 04/77, and initial 04/78 (cream=10)
+        await a.send(b"\x0e\x47")
+        enter_a = await self._collect_until_ping(a)
+        ops_a = [f[:2].hex() for f in enter_a]
+        self.assertIn("0414", ops_a)
+        self.assertIn("0e48", ops_a)
+        self.assertIn("0401", ops_a)
+        self.assertIn("0803", ops_a)
+        self.assertIn("0405", ops_a)
+        self.assertIn("0477", ops_a)
+        self.assertIn("0478", ops_a)
+        self.assertLess(ops_a.index("0e48"), ops_a.index("0401"))
+        self.assertLess(ops_a.index("0405"), ops_a.index("0477"))
+
+        # Verify 04/01 spawn is on flat floor (wire y=2.68 -> EngineCore adds +1.5 -> 4.18, z=-18.0), NOT trapped at (0,5,0)
+        p0401 = post.ScenePlayerPosCommand.decode(next(f for f in enter_a if f[:2] == b"\x04\x01"))
+        self.assertAlmostEqual(p0401.pos_y, 2.68, places=2)
+        self.assertLess(p0401.pos_z, -10.0)
+
+        # Verify 04/05 spawns NpcBase 11021 (可制作的蛋糕) with npcID=88001
+        p0405 = next(f for f in enter_a if f[:2] == b"\x04\x05")
+        self.assertEqual(len(p0405), 34)
+        _, npc_id, base_id = struct.unpack_from("<BIH", p0405, 2)
+        self.assertEqual((npc_id, base_id), (88001, 11021))
+
+        # Verify 04/78 initializes creamNum=10 so EngineCore 0x100c1e0a allows baking
+        p0478 = next(f for f in enter_a if f[:2] == b"\x04\x78")
+        exp_sum, cream_used, cream_left = struct.unpack_from("<III", p0478, 2)
+        self.assertEqual((exp_sum, cream_used, cream_left), (0, 0, 10))
+
+        # B joins Cake Room -> A & B see each other, and A's 04/03 move echoes to A and broadcasts to B
+        await b.send(b"\x0e\x47")
+        enter_b = await self._collect_until_ping(b)
+        self.assertTrue(any(f[:2] == b"\x04\x01" and struct.unpack_from("<I", f, 2)[0] == cid_a for f in enter_b))
+        await self._collect_until_ping(a)  # drain B's join frames
+
+        move_0403 = struct.pack("<BBhBhBhBhBhBhBBQB", 4, 3, 0, 0, 2, 173, -18, 0, 0, 0, 2, 173, -25, 0, 0, 1000, 1)
+        await a.send(move_0403)
+        mv_a = await self._collect_until_ping(a)
+        await asyncio.sleep(0.08)
+        mv_b = await self._collect_until_ping(b)
+        self.assertTrue(any(f[:2] == b"\x04\x04" and struct.unpack_from("<I", f, 2)[0] == cid_a for f in mv_a))
+        self.assertTrue(any(f[:2] == b"\x04\x04" and struct.unpack_from("<I", f, 2)[0] == cid_a for f in mv_b))
+
+        # 3. Start cake baking (04/72) -> 04/73 + 04/76 + 04/77 + 04/78 -> tick completion -> 04/79 + cream=9 -> 04/74 -> 04/75
+        await a.send(struct.pack("<BBI", 4, 0x72, 88001))
+        bake_start = await self._collect_until_ping(a)
+        self.assertIn("0473", [f[:2].hex() for f in bake_start])
+        self.assertIn("0476", [f[:2].hex() for f in bake_start])
+        self.assertIn("0478", [f[:2].hex() for f in bake_start])
+
+        # Advance 10 baking ticks (1.0s each) to complete 1 full cream cycle
+        import time as _time
+        t0 = _time.monotonic() + 100.0
+        ch = self.gateway.rooms319.rest_room.channel_of(cid_a)
+        ch.last_tick_mono = t0
+        for step in range(1, 12):
+            self.gateway.rooms319.rest_room.tick(
+                t0 + step * 1.1,
+                level_store=self.gateway.level_store,
+                level_table=self.gateway.rooms319.catalog.levels,
+            )
+        await asyncio.sleep(0.25)
+        tick_frames = await self._collect_until_ping(a)
+        self.assertTrue(any(f[:2] == b"\x04\x79" for f in tick_frames))
+        done_78 = [f for f in tick_frames if f[:2] == b"\x04\x78"]
+        self.assertTrue(done_78)
+        e_sum, c_used, c_left = struct.unpack_from("<III", done_78[-1], 2)
+        self.assertEqual((c_used, c_left), (1, 9))
+        self.assertGreaterEqual(e_sum, 50)
+
+        # End cake baking (04/74) -> 04/75
+        await a.send(b"\x04\x74")
+        end_a = await self._collect_until_ping(a)
+        self.assertIn(struct.pack("<BBI", 4, 0x75, cid_a), end_a)
+
+        # 4. Return to Square (02/04) and create Expedition room (0e/00 channel=4) DIRECTLY from Square!
+        await a.send(b"\x02\x04")
+        await self._collect_until_ping(a)
+        m2003 = self.gateway.rooms319.catalog.maps[2003]
+        secs = int(str(m2003["timeLimitList"]).split(";")[0] or 1200)
+        cap = int(str(m2003["userNumMaxLimitList"]).split(";")[0] or 5)
+        opts = MAP.pack(2003, secs, cap, int(m2003["ModeType"]), 0, 0, int(m2003["difficulty"]))
+        await a.send(struct.pack("<BBB32s32s", 14, 0, 4, "远征直建测试".encode("utf-8"), b"") + opts)
+        exp_res = await self._collect_until_ping(a)
+        self.assertTrue(any(f[:2] == b"\x0e\x03" for f in exp_res), f"Expedition create from Square failed: {[f[:2].hex() for f in exp_res]}")
+        self._assert_clean_logs()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -512,7 +512,31 @@ class Game319(gw.GameHandshakeSession):
                 b2_frames = self.b2.login_bootstrap_frames(role.char_id, char_level=role.level) if self.b2 is not None else []
                 b4_frames = self.b4.login_bootstrap_frames(role.char_id) if self.b4 is not None else []
                 p6_frames = self.p6.login_bootstrap_frames(role.char_id) if self.p6 is not None else []
-                return [*head, *sq[:-1], *p2_frames, *b2_frames, *b4_frames, *p6_frames, sq[-1]]
+                lv_frame = struct.pack('<BBIH', 7, 5, role.char_id, role.level & 0xFFFF)
+                # [原版已验证] 07/54 S2C_SendGameChannelListCommand: unlocks Newer(2)/Primer(3)/Monster(4) tabs in RoomList.lua
+                channels = [2]
+                if role.level >= 10:
+                    channels.append(3)
+                if role.level >= 19:
+                    channels.append(4)
+                ch_frame = struct.pack('<BBB', 7, 0x54, len(channels)) + bytes(channels)
+                # [原版已验证] 07/06 S2C_SendCompletedGuideModeListCommand: marks unlocked GameMode guide stages complete
+                gm_rows = (
+                    self.b2.catalog.tables.get('GameMode', {}).get('rows', ())
+                    if self.b2 is not None else ()
+                )
+                done_modes = [
+                    int(r['ID']) for r in gm_rows
+                    if int(r.get('ID', 0)) > 0 and role.level >= int(r.get('UnlockLevel', 1))
+                ]
+                guide_frame = struct.pack('<BBB', 7, 0x06, len(done_modes)) + bytes(m & 0xFF for m in done_modes)
+                # [原版已验证] 07/42 S2C_SendCreamNumCommand: syncs Cake Room cream counter for News/CakeRoom UI
+                cream_left = self.rooms319.rest_room.cream_left_of(role.char_id)
+                cream_frame = struct.pack('<BBI', 7, 0x42, cream_left)
+                return [
+                    *head, lv_frame, ch_frame, guide_frame, cream_frame,
+                    *sq[:-1], *p2_frames, *b2_frames, *b4_frames, *p6_frames, sq[-1],
+                ]
             return [*head, *sq]
         if self.selected_character_id is None:
             return []
@@ -528,6 +552,9 @@ class Game319(gw.GameHandshakeSession):
         if payload == b'\x02\x04' and machine.phase in (PHASE.SQUARE, PHASE.HALL, PHASE.PREPARE_ROOM, PHASE.BATTLE_LOADING, PHASE.BATTLE):
             self.rooms319.leave(self)
             return self._square()
+        if key in MOVES and self.rooms319.rest_room.contains(self.selected_character_id):
+            with self.rooms319.lock:
+                return self.rooms319.rest_room.handle_move(self, payload)
         if key in MOVES and machine.phase == PHASE.SQUARE and self.selected_character_id not in self.rooms319.members:
             if self.push_p2_on_login:
                 try:
@@ -541,6 +568,8 @@ class Game319(gw.GameHandshakeSession):
             return []
         if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x11', b'\x0e\x1b', b'\x0e\x20',
                                    b'\x0e\x26', b'\x0e\x27', b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
+            if key in (b'\x0e\x00', b'\x0e\x02') and machine.phase == PHASE.SQUARE:
+                self._broadcast_leave_square(self.selected_character_id)
             return self.rooms319.handle(self, payload)
         if key in (b'\x08\x01', b'\x08\x05', b'\x08\x16', b'\x08\x18', b'\x08\x1b', b'\x08\x1c',
                    b'\x08\x1d', b'\x08\x1e', b'\x08\x24', b'\x08\x26', b'\x08\x27', b'\x08\x29', b'\x08\x2a', b'\x0e\x77'):
@@ -551,7 +580,7 @@ class Game319(gw.GameHandshakeSession):
                    b'\x0e\x0f', b'\x0e\x13', b'\x0e\x15', b'\x0e\x1c', b'\x0e\x1e',
                    b'\x0e\x3f', b'\x0e\x47', b'\x0e\x4f', b'\x0e\x66', b'\x0e\x6d',
                    b'\x0e\x71', b'\x0e\x73'):
-            if key in (b'\x0e\x47', b'\x0e\x6d') and machine.phase == PHASE.SQUARE:
+            if key in (b'\x0e\x47', b'\x0e\x6d', b'\x0e\x73') and machine.phase == PHASE.SQUARE:
                 self._broadcast_leave_square(self.selected_character_id)
             return self.rooms319.handle_world(self, payload)
         if self.p2 is not None and self.p2.handles(key):
@@ -670,6 +699,7 @@ class Gateway319(gw.MyHeroGateway):
         self.p2.b3 = self.b3
         self.p3.b2 = self.b2
         self.p3.b3 = self.b3
+        self.rooms319.p3 = self.p3
 
     def _on_match_settled(self, room, world, win_camp: int) -> None:
         self.p6.on_match_settled(room, world, win_camp)

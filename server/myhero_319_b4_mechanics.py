@@ -297,6 +297,13 @@ class B4MechanicsService319:
             if row is None:
                 return []
             role_lv = getattr(getattr(session.postauth_machine, "character", None), "level", 1) or 1
+            lvl_store = getattr(session, "level_store", None)
+            acct = getattr(session, "authenticated_account", None)
+            if lvl_store is not None and acct:
+                try:
+                    role_lv = int(lvl_store.get_for_account(acct).level) or role_lv
+                except Exception:
+                    pass
             if role_lv < int(row.get("minLevel", 1)):
                 return [encode_system_message(f"需要达到 {row['minLevel']} 级才可使用该交互动作")]
             return self._broadcast_peers(session, cid, [struct.pack("<BBIH", 4, 0xAD, cid, action_id)])

@@ -18,6 +18,7 @@ Evidence & policy boundaries:
 """
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 import math
 import random
@@ -26,6 +27,7 @@ import time
 from typing import Any
 
 from server import myhero_postauth_codec as post
+from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
 from server.myhero_319_map_editor import MapLayoutStore319
 from server.myhero_319_p4_combat import (
@@ -36,7 +38,7 @@ from server.myhero_319_p4_combat import (
     STATUS_REVIVE_INVINCIBLE,
     STATUS_SUITE_PORTAL_BUFF,
 )
-from server.myhero_319_p2 import encode_money_snapshot
+from server.myhero_319_p2 import encode_money_snapshot, encode_system_message
 
 # [原版已验证] ItemBase.tbl32 weapon itemID -> (professionID, professionLevel)
 WEAPON_ITEM_TO_PROF: dict[int, tuple[int, int]] = {
@@ -975,6 +977,15 @@ class SettlementService319:
             self._exp_by_char[cid] = new_exp
             if account and level_store is not None and new_lv > old_lv:
                 level_store.set_for_account(account, new_lv, max_level=199)
+                if sess is not None and getattr(sess.postauth_machine, "character", None) is not None:
+                    sess.postauth_machine.character = dataclasses.replace(
+                        sess.postauth_machine.character, level=new_lv
+                    )
+                next_need = int(self.levels.get(new_lv, {}).get("expNeeded", 99999999))
+                private.setdefault(cid, []).extend([
+                    struct.pack("<BBIH", 7, 5, cid, new_lv & 0xFFFF),
+                    struct.pack("<BBII", 7, 0x0F, new_lv, next_need),
+                ])
             if account and wallet_store is not None:
                 wallet_store.apply_for_account(
                     account,
@@ -1025,57 +1036,373 @@ class SettlementService319:
         return frames
 
 
+@dataclass
+class _CakeChannel319:
+    room_id: int
+    members: dict[int, Any] = field(default_factory=dict)
+    positions: dict[int, tuple[float, float, float]] = field(default_factory=dict)
+    builders: set[int] = field(default_factory=set)
+    cake_level: int = 1
+    cake_degree: int = 0
+    need_degree: int = 100
+    completed_creams: int = 0
+    last_tick_mono: float = 0.0
+
+    @property
+    def exp_rate(self) -> float:
+        return {1: 1.0, 2: 1.5, 3: 2.0}.get(self.cake_level, 1.0)
+
+
+@dataclass
+class _CakePlayerStats319:
+    cream_left: int = 10
+    cream_used: int = 0
+    exp_sum: int = 0
+
+
 class RestRoomService319:
-    """Cake Rest Room (Mode 4, Map ID 301 `rest_cake.osm`, C2S 0e/47 + 04/72/74)."""
+    """Native 3.19 Cake Rest Room (Mode 4, Map ID 301 `rest_cake.osm`, C2S 0e/47, 0e/66, 0e/6d, 04/72, 04/74).
+
+    Verified against `EngineCore.dll` (`0x100c1df0`, `0x100c1fc0`, `0x100c2972`) and `rest_cakeScene_collision.mesh`:
+    - Cake NPC `baseID=11021` (`可制作的蛋糕`) MUST be spawned via 34B `04/05` BEFORE `04/77` so
+      `SceneObjectManager::FindNpcByBaseID(11021)` finds it, renders the 3D cake model, and enables baking.
+    - Initial `04/78` MUST be sent on entry so `CakeManager[+0x78]` (`creamNum`) > 0 (otherwise `0x100c1e0a`
+      blocks baking with `SMI[230] 您缺少奶油，不能制作蛋糕`).
+    - Spawn points lie on verified flat `rest_cakeScene_collision.mesh` floor (`y=2.68`, actor clearance `+1.5` -> `4.18`),
+      avoiding the center lollipop collider `cj_bangbangtang` at `(0, 1.17, 0)`.
+    """
 
     MAP_ID = 301
     CAKE_NPC_ID = 88001
+    CAKE_NPC_BASE_ID = 11021  # [原版已验证] NpcBase.tbl32 ID=11021 可制作的蛋糕
+    CAKE_POS: tuple[float, float, float] = (0.0, 2.68, -28.0)  # Flat ground right in front of cj_dangaozhantai
+    SPAWN_SLOTS: tuple[tuple[float, float, float], ...] = (
+        (0.0, 4.18, -18.0),
+        (-4.5, 4.18, -19.0),
+        (4.5, 4.18, -19.0),
+        (-8.0, 4.18, -16.0),
+        (8.0, 4.18, -16.0),
+        (-3.0, 4.18, -14.0),
+        (3.0, 4.18, -14.0),
+        (0.0, 4.18, -22.0),
+    )
+    CHANNEL_COUNT = 8
+    MAX_PLAYERS = 24
+    BAKE_REACH_SQ = 16.0 * 16.0  # [重构版自定] generous baking proximity radius around cake NPC
 
     def __init__(self):
-        self.members: dict[int, Any] = {}
-        self.cake_level: int = 1
-        self.cake_degree: int = 0
-        self.need_degree: int = 100
-        self.cream_num: int = 10
+        self.channels: dict[int, _CakeChannel319] = {
+            rid: _CakeChannel319(room_id=rid) for rid in range(1, self.CHANNEL_COUNT + 1)
+        }
+        self._char_channel: dict[int, int] = {}
+        self._stats: dict[int, _CakePlayerStats319] = {}
+        self._exp_carry: dict[int, int] = {}
 
-    def enter(self, session: Any, level: int) -> list[bytes]:
-        cid = session.selected_character_id
-        self.members[cid] = session
-        now_ms = int(time.time() * 1000)
-        # Build 117B S2C_AddRoomRestUserCommand (0e/48)
+    @property
+    def members(self) -> dict[int, Any]:
+        out: dict[int, Any] = {}
+        for ch in self.channels.values():
+            out.update(ch.members)
+        return out
+
+    def contains(self, char_id: int | None) -> bool:
+        return char_id is not None and char_id in self._char_channel
+
+    def channel_of(self, char_id: int | None) -> _CakeChannel319 | None:
+        if char_id is None:
+            return None
+        rid = self._char_channel.get(char_id)
+        return self.channels.get(rid) if rid is not None else None
+
+    def _player_stats(self, char_id: int) -> _CakePlayerStats319:
+        st = self._stats.get(char_id)
+        if st is None:
+            st = _CakePlayerStats319()
+            self._stats[char_id] = st
+        return st
+
+    def cream_left_of(self, char_id: int) -> int:
+        return self._player_stats(char_id).cream_left
+
+    def _encode_cream_num(self, char_id: int) -> bytes:
+        """[原版已验证] 6B 07/42 S2C_SendCreamNumCommand."""
+        return struct.pack("<BBI", 7, 0x42, self._player_stats(char_id).cream_left)
+
+    @staticmethod
+    def _encode_cake_npc_spawn() -> bytes:
+        """[原版已验证] 34B 04/05 S2C_AddScenePKNpcCommand for NpcBase 11021 (`可制作的蛋糕`)."""
+        cx, _cy, cz = RestRoomService319.CAKE_POS
+        return struct.pack(
+            "<BBBIHBfffIII",
+            4, 5,
+            1,                                            # createType
+            RestRoomService319.CAKE_NPC_ID,               # npcID (uint32)
+            RestRoomService319.CAKE_NPC_BASE_ID & 0xFFFF, # baseID = 11021 (uint16)
+            0,                                            # campType = neutral
+            cx, cz, 0.0,                                  # posX, posZ, moveSpeed
+            0, 100, 100,                                  # attackSpeed, curHP, maxHP
+        )
+
+    @staticmethod
+    def _encode_cake_data(ch: _CakeChannel319) -> bytes:
+        """[原版已验证] 19B 04/77 S2C_SendBuildingCakeDataCommand."""
+        return struct.pack(
+            "<BBIBIIf",
+            4, 0x77,
+            RestRoomService319.CAKE_NPC_ID,
+            ch.cake_level & 0xFF,
+            ch.cake_degree,
+            ch.need_degree,
+            ch.exp_rate,
+        )
+
+    def _encode_player_stats(self, char_id: int) -> bytes:
+        """[原版已验证] 14B 04/78 S2C_NotifyConstructBuildingCakeCommand."""
+        st = self._player_stats(char_id)
+        return struct.pack("<BBIII", 4, 0x78, st.exp_sum, st.cream_used, st.cream_left)
+
+    @staticmethod
+    def _encode_rest_user_0e48(session: Any, cid: int, level: int, p3_service: Any | None) -> bytes:
+        if p3_service is not None:
+            return p3_service.encode_room_rest_user_0e48(cid)
+        role = getattr(session.postauth_machine, "character", None)
+        cname = (role.char_name if role is not None else f"Hero_{cid}")
+        sex = int(role.sex) if role is not None else 1
         rest_user = bytearray(115)
         struct.pack_into(
             "<IBHH32s", rest_user, 0,
-            cid, getattr(session, "selected_sex", 1) or 1, level, 0,
-            (getattr(session, "selected_character_name", "") or "Hero").encode("utf-8")[:31],
+            cid, sex & 0xFF, level & 0xFFFF, 0,
+            cname.encode("utf-8")[:31],
         )
-        actor = post.ScenePlayerPosCommand(
-            char_id=cid, pos_x=0.0, pos_y=5.0, pos_z=0.0,
-            f32_at_12=18.0, f32_at_1a=3.0, u32_at_1f=100, u32_at_23=100,
-        ).encode()
-        return [
+        return b"\x0e\x48" + bytes(rest_user)
+
+    @staticmethod
+    def _encode_actor(cid: int, pos: tuple[float, float, float]) -> bytes:
+        return scene319.actor(cid, pos)
+
+    def _pick_channel(self, cid: int, requested_channel: int | None, *, cycle_if_zero: bool = False) -> _CakeChannel319:
+        cur_rid = self._char_channel.get(cid)
+        if requested_channel is not None and requested_channel in self.channels:
+            return self.channels[requested_channel]
+        if cycle_if_zero and cur_rid is not None:
+            nxt = (cur_rid % self.CHANNEL_COUNT) + 1
+            return self.channels[nxt]
+        for rid in range(1, self.CHANNEL_COUNT + 1):
+            ch = self.channels[rid]
+            if len(ch.members) < self.MAX_PLAYERS:
+                return ch
+        return self.channels[1]
+
+    def enter(
+        self,
+        session: Any,
+        level: int,
+        *,
+        channel_id: int | None = None,
+        cycle_if_zero: bool = False,
+        p2_service: Any | None = None,
+        p3_service: Any | None = None,
+    ) -> list[bytes]:
+        cid = session.selected_character_id
+        ch = self._pick_channel(cid, channel_id, cycle_if_zero=cycle_if_zero)
+        self.leave(cid)
+
+        slot_pos = self.SPAWN_SLOTS[len(ch.members) % len(self.SPAWN_SLOTS)]
+        existing_peers = list(ch.members.items())
+        ch.members[cid] = session
+        ch.positions[cid] = slot_pos
+        self._char_channel[cid] = ch.room_id
+        self._player_stats(cid)
+
+        now_ms = int(time.time() * 1000)
+        self_0e48 = self._encode_rest_user_0e48(session, cid, level, p3_service)
+        self_actor = self._encode_actor(cid, slot_pos)
+        self_equips = (
+            [p2_service.encode_scene_equips(cid, p2_service.store.list_items(cid))]
+            if p2_service is not None else []
+        )
+
+        # Native 3.19 Cake Room bootstrap: 04/14 -> 0e/48 (BEFORE 04/01!) -> 04/01 -> 04/24 -> 07/0c -> 08/03(11B)
+        # -> 04/05 (Cake NPC 11021) -> 04/7a (maxUser=24) -> 04/77 (cake level/degree) -> 04/78 (cream=10) -> peers -> 02/0d
+        frames: list[bytes] = [
             struct.pack("<BBHBQB", 4, 0x14, self.MAP_ID, 0, now_ms, 4),
-            actor,
+            self_0e48,
+            self_actor,
+            *self_equips,
             struct.pack("<BBIBB", 7, 0x0C, cid, 1, 1),
-            struct.pack("<BBIH", 8, 0x03, 1, 2),
-            struct.pack("<BBI", 4, 0x7A, 24),
-            struct.pack("<BBIBIIf", 4, 0x77, self.CAKE_NPC_ID, self.cake_level, self.cake_degree, self.need_degree, 1.0),
-            b"\x0e\x48" + bytes(rest_user),
-            b"\x02\x0d\x01",
+            BattleCombat319.encode_skills([2]),
+            self._encode_cake_npc_spawn(),
+            struct.pack("<BBI", 4, 0x7A, self.MAX_PLAYERS),
+            self._encode_cake_data(ch),
+            self._encode_player_stats(cid),
+            self._encode_cream_num(cid),
         ]
+
+        # Sync existing channel members to newcomer AND broadcast newcomer to them
+        newcomer_broadcast = [self_0e48, self_actor, *self_equips]
+        for peer_cid, peer_sess in existing_peers:
+            peer_role = getattr(peer_sess.postauth_machine, "character", None)
+            peer_lv = peer_role.level if peer_role is not None else 1
+            peer_pos = ch.positions.get(peer_cid, self.SPAWN_SLOTS[0])
+            frames.append(self._encode_rest_user_0e48(peer_sess, peer_cid, peer_lv, p3_service))
+            frames.append(self._encode_actor(peer_cid, peer_pos))
+            if p2_service is not None:
+                frames.append(p2_service.encode_scene_equips(peer_cid, p2_service.store.list_items(peer_cid)))
+            if peer_cid in ch.builders:
+                frames.append(struct.pack("<BBI", 4, 0x73, peer_cid))
+            peer_sess.pending_frames.extend(newcomer_broadcast)
+
+        frames.append(b"\x02\x0d\x01")
+        return frames
 
     def leave(self, char_id: int | None) -> None:
-        if char_id is not None:
-            self.members.pop(char_id, None)
+        if char_id is None:
+            return
+        rid = self._char_channel.pop(char_id, None)
+        if rid is None or rid not in self.channels:
+            return
+        ch = self.channels[rid]
+        was_building = char_id in ch.builders
+        ch.builders.discard(char_id)
+        ch.members.pop(char_id, None)
+        ch.positions.pop(char_id, None)
+        notices: list[bytes] = []
+        if was_building:
+            notices.append(struct.pack("<BBI", 4, 0x75, char_id))
+        notices.append(struct.pack("<BBIb", 4, 2, char_id, 0))
+        for peer in ch.members.values():
+            peer.pending_frames.extend(notices)
+
+    def handle_move(self, session: Any, payload: bytes) -> list[bytes]:
+        cid = session.selected_character_id
+        ch = self.channel_of(cid)
+        if ch is None:
+            return []
+        try:
+            start, dest, _stamp, relayed = scene319.movement(payload, cid)
+        except (ValueError, struct.error):
+            return []
+        turn = payload[:2] == scene319.TURN
+        if not turn:
+            pos = dest if dest is not None else start
+            ch.positions[cid] = (pos[0], 4.18, pos[2])
+        out: list[bytes] = [] if turn else [relayed]
+        # Auto-stop baking if player walks far away from the cake NPC
+        if not turn and cid in ch.builders:
+            px, _py, pz = ch.positions[cid]
+            cx, _cy, cz = self.CAKE_POS
+            if ((px - cx) ** 2 + (pz - cz) ** 2) > self.BAKE_REACH_SQ:
+                stop_frames = self.end_construct_cake(cid)
+                out.extend(stop_frames)
+        for peer_cid, peer_sess in ch.members.items():
+            if peer_cid != cid:
+                peer_sess.pending_frames.append(relayed)
+        return out
+
+    def start_construct_cake(self, char_id: int, cake_npc_id: int = CAKE_NPC_ID) -> list[bytes]:
+        """Handle C2S 04/72 C2S_RequestStartConstructCakeCommand."""
+        ch = self.channel_of(char_id)
+        if ch is None:
+            return []
+        st = self._player_stats(char_id)
+        if st.cream_left <= 0:
+            return [self._encode_player_stats(char_id), encode_system_message("今日奶油已用完")]
+        ch.builders.add(char_id)
+        if ch.last_tick_mono <= 0.0:
+            ch.last_tick_mono = time.monotonic()
+        # Immediate progress nudge so progress bar animates right away on start
+        ch.cake_degree = min(ch.need_degree - 1, ch.cake_degree + 10)
+        in_build = struct.pack("<BBI", 4, 0x73, char_id)
+        deg_frame = struct.pack("<BBII", 4, 0x76, self.CAKE_NPC_ID, ch.cake_degree)
+        for peer_cid, peer_sess in ch.members.items():
+            if peer_cid != char_id:
+                peer_sess.pending_frames.extend([in_build, deg_frame])
+        return [in_build, deg_frame, self._encode_cake_data(ch), self._encode_player_stats(char_id)]
 
     def construct_cake(self, char_id: int) -> list[bytes]:
-        if char_id not in self.members:
+        return self.start_construct_cake(char_id, self.CAKE_NPC_ID)
+
+    def end_construct_cake(self, char_id: int) -> list[bytes]:
+        """Handle C2S 04/74 C2S_RequestEndConstructCakeCommand -> broadcast 04/75."""
+        ch = self.channel_of(char_id)
+        if ch is None or char_id not in ch.builders:
             return []
-        self.cake_degree += 10
-        if self.cake_degree >= self.need_degree:
-            self.cake_level += 1
-            self.cake_degree = 0
-        return [
-            struct.pack("<BBII", 4, 0x76, self.CAKE_NPC_ID, self.cake_degree),
-            struct.pack("<BBIII", 4, 0x78, 25, 1, self.cream_num),
-        ]
+        ch.builders.discard(char_id)
+        end_frame = struct.pack("<BBI", 4, 0x75, char_id)
+        for peer_cid, peer_sess in ch.members.items():
+            if peer_cid != char_id:
+                peer_sess.pending_frames.append(end_frame)
+        return [end_frame]
+
+    def tick(self, now: float, *, level_store: Any = None, level_table: dict[int, dict[str, Any]] | None = None) -> None:
+        """Advance cooperative cake baking every 1.0s: 04/76 progress, 04/78+04/79 EXP/cream, 04/77 stage upgrade."""
+        for ch in self.channels.values():
+            if not ch.builders:
+                ch.last_tick_mono = now
+                continue
+            if now - ch.last_tick_mono < 1.0:
+                continue
+            ch.last_tick_mono = now
+            coop_mult = 1.0 + 0.25 * max(0, len(ch.builders) - 1)
+            ch.cake_degree = min(ch.need_degree, ch.cake_degree + max(10, int(round(10 * coop_mult))))
+            deg_frame = struct.pack("<BBII", 4, 0x76, self.CAKE_NPC_ID, ch.cake_degree)
+            if ch.cake_degree < ch.need_degree:
+                for peer_sess in ch.members.values():
+                    peer_sess.pending_frames.append(deg_frame)
+                continue
+
+            # Cake cycle completed (100/100)! Award EXP + consume 1 cream per active builder, upgrade stage 1->2->3
+            ch.completed_creams += 1
+            if ch.completed_creams >= 7:
+                ch.cake_level = 3
+            elif ch.completed_creams >= 3:
+                ch.cake_level = 2
+            ch.cake_degree = 0
+            cake_data_frame = self._encode_cake_data(ch)
+            exp_gain = max(20, int(round(50 * ch.exp_rate)))  # [重构版自定]
+
+            for peer_sess in ch.members.values():
+                peer_sess.pending_frames.extend([deg_frame, cake_data_frame])
+
+            for bcid in list(ch.builders):
+                st = self._player_stats(bcid)
+                bsess = ch.members.get(bcid)
+                if bsess is None:
+                    ch.builders.discard(bcid)
+                    continue
+                if st.cream_left > 0:
+                    st.cream_left -= 1
+                    st.cream_used += 1
+                    st.exp_sum += exp_gain
+                    bsess.pending_frames.append(self._encode_player_stats(bcid))
+                    bsess.pending_frames.append(self._encode_cream_num(bcid))
+                    bsess.pending_frames.append(struct.pack("<BBI", 4, 0x79, st.exp_sum))
+                    # Persist EXP & real level-up if threshold crossed
+                    account = getattr(bsess, "authenticated_account", None)
+                    if account and level_store is not None and level_table:
+                        cur_lv = level_store.get_for_account(account).level
+                        carry = self._exp_carry.get(bcid, 0) + exp_gain
+                        new_lv = cur_lv
+                        while new_lv < 199:
+                            need = int(level_table.get(new_lv, {}).get("expNeeded", 99999999))
+                            if need <= 0 or carry < need:
+                                break
+                            carry -= need
+                            new_lv += 1
+                        self._exp_carry[bcid] = carry
+                        if new_lv > cur_lv:
+                            level_store.set_for_account(account, new_lv, max_level=199)
+                            if getattr(bsess.postauth_machine, "character", None) is not None:
+                                bsess.postauth_machine.character = dataclasses.replace(
+                                    bsess.postauth_machine.character, level=new_lv
+                                )
+                            next_need = int(level_table.get(new_lv, {}).get("expNeeded", 99999999))
+                            bsess.pending_frames.extend([
+                                struct.pack("<BBIH", 7, 5, bcid, new_lv & 0xFFFF),
+                                struct.pack("<BBII", 7, 0x0F, new_lv, next_need),
+                            ])
+                if st.cream_left <= 0:
+                    ch.builders.discard(bcid)
+                    end_frame = struct.pack("<BBI", 4, 0x75, bcid)
+                    for peer_sess in ch.members.values():
+                        peer_sess.pending_frames.append(end_frame)

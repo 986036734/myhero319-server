@@ -653,6 +653,12 @@ class B2ProgressionService319:
         if cid is None or not account:
             return []
         role_lv = getattr(getattr(session.postauth_machine, "character", None), "level", 1) or 1
+        lvl_store = getattr(session, "level_store", None)
+        if lvl_store is not None:
+            try:
+                role_lv = int(lvl_store.get_for_account(account).level) or role_lv
+            except Exception:
+                pass
         fam, sub = payload[0], payload[1]
         with self._lock:
             if fam == 0x06:
