@@ -204,21 +204,26 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(p1601.dayChallengeQuestCompleteQuestIDVec), 2)
         self.assertEqual((p1601.dayChallengeQuestLoop, p1601.dayChallengeQuestNumInLoop), (2, 1))
 
-        # 8-thread concurrent turn_in_quest race on a single completed quest -> strictly 1 succeeds, 7 return None
+        # 8-thread concurrent turn_in_quest race on a single completed quest -> strictly 1 succeeds, 7 return None, 0 exceptions
         self.gateway.p6.store.advance_accepted_quests(cid, delta=1)
         race_qid = int(third["quest_id"])
         barrier = threading.Barrier(8)
         race_results: list[Any] = [None] * 8
+        race_errors: list[BaseException] = []
 
         def _worker(idx: int) -> None:
-            barrier.wait()
-            race_results[idx] = self.gateway.p6.store.turn_in_quest(cid, race_qid, day_key="2026-12-16")
+            try:
+                barrier.wait()
+                race_results[idx] = self.gateway.p6.store.turn_in_quest(cid, race_qid, day_key="2026-12-16")
+            except BaseException as exc:
+                race_errors.append(exc)
 
         threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
         for th in threads:
             th.start()
         for th in threads:
             th.join()
+        self.assertEqual(race_errors, [])
         self.assertEqual(sum(1 for r in race_results if r is not None), 1)
         self.assertEqual(sum(1 for r in race_results if r is None), 7)
 
@@ -445,6 +450,50 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(w_u.finished)
             self.assertEqual((w_u.pve_killed_bosses, w_u._pve_boss_total()), (1, 1))
 
+        # P1 (Round 5): Max uint32 HP monster (hp=4294967295) MUST NOT overflow uint32 on Wave 2/3 HP multiplier!
+        c_hp = BattleCombat319(2000, "haizeilaixi.osm", {212: 1}, {212: (0, 10, 0)}, mode_type=15)
+        w_hp = BattleWorld319(2000, "exp", "haizeilaixi.osm", 15, c_hp, layout_store=store)
+        w_hp.editor_restore_snapshot([
+            {"id": 101, "kind": "monster", "base_id": 40106, "camp": 2, "x": 10.0, "y": 10.0, "z": 10.0, "hp": 0xFFFFFFFF},
+            {"id": 102, "kind": "monster", "base_id": 40107, "camp": 2, "x": 12.0, "y": 10.0, "z": 10.0, "hp": 100},
+            {"id": 103, "kind": "monster", "base_id": 40114, "camp": 2, "x": 14.0, "y": 10.0, "z": 10.0, "hp": 100},
+        ])
+        for n in list(w_hp.npcs.values()):
+            if n.kind == "monster" and n.cur_hp > 0:
+                w_hp.handle_npc_hit(212, n.npc_id, 0xFFFFFFFF)
+        self.assertEqual(w_hp.pve_wave, 2)
+        w2_max_hp_m = next(n for n in w_hp.npcs.values() if n.base_id == 40106)
+        self.assertEqual(w2_max_hp_m.max_hp, 0xFFFFFFFF)
+
+        # P1 (Round 5): Dual-boss custom Expedition draft — killing ONLY 40114 on Wave 3 + `/ed clear` + `/ed undo`
+        # MUST keep 40114 dead and preserve exact alive boss 40141 (NOT revive 40114 and drop 40141)!
+        c_db = BattleCombat319(2000, "haizeilaixi.osm", {213: 1}, {213: (0, 10, 0)}, mode_type=15)
+        w_db = BattleWorld319(2000, "exp", "haizeilaixi.osm", 15, c_db, layout_store=store)
+        w_db.editor_restore_snapshot([
+            {"id": 201, "kind": "monster", "base_id": 40106, "camp": 2, "x": 5.0, "y": 10.0, "z": 5.0, "hp": 100},
+            {"id": 202, "kind": "monster", "base_id": 40107, "camp": 2, "x": 7.0, "y": 10.0, "z": 5.0, "hp": 100},
+            {"id": 203, "kind": "monster", "base_id": 40114, "camp": 2, "x": 10.0, "y": 10.0, "z": 5.0, "hp": 100},
+            {"id": 204, "kind": "monster", "base_id": 40141, "camp": 2, "x": 12.0, "y": 10.0, "z": 5.0, "hp": 100},
+        ])
+        for _wave in range(2):
+            for n in list(w_db.npcs.values()):
+                if n.kind == "monster" and n.cur_hp > 0:
+                    w_db.handle_npc_hit(213, n.npc_id, 99999)
+        self.assertEqual(w_db.pve_wave, 3)
+        w3_boss_bids = sorted(n.base_id for n in w_db.npcs.values() if n.kind == "monster" and n.cur_hp > 0 and n.base_id in BOSS_PVE_MONSTERS)
+        self.assertEqual(w3_boss_bids, [40114, 40141])
+        boss_40114 = next(n for n in w_db.npcs.values() if n.base_id == 40114 and n.cur_hp > 0)
+        w_db.handle_npc_hit(213, boss_40114.npc_id, 99999)
+        ed_pve.handle_command("986036734", 213, "/ed clear", w_db, (0.0, 10.0, 0.0))
+        ed_pve.handle_command("986036734", 213, "/ed undo", w_db, (0.0, 10.0, 0.0))
+        remaining_boss_bids = sorted(n.base_id for n in w_db.npcs.values() if n.kind == "monster" and n.cur_hp > 0 and n.base_id in BOSS_PVE_MONSTERS)
+        self.assertEqual(remaining_boss_bids, [40141])
+        for n in list(w_db.npcs.values()):
+            if n.kind == "monster" and n.cur_hp > 0:
+                w_db.handle_npc_hit(213, n.npc_id, 99999)
+        self.assertTrue(w_db.finished)
+        self.assertEqual((w_db.pve_killed_bosses, w_db._pve_boss_total()), (2, 2))
+
         # P1-D: Real Rooms319.tick() Expedition timeout resolves as defeat (win_camp=2) AND preserves 12s box window!
         await ca.send(b"\x0e\x11" + exp_opts)
         await self._collect_until_ping(ca)
@@ -553,18 +602,20 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(f[:2] == b"\x04\x20" for f in cl_frames))
         editor.handle_command("986036734", 301, "/ed undo", world_a, (0.0, 10.0, 0.0))
 
-        # P2-B: Malformed drafts (129 entities, x=999, x=None, missing x, id=-1, hp=2^32, kind=[], x=False, duplicate id)
-        # ALL rejected cleanly with zero mutation to world_a.npcs; direct editor_restore_snapshot also rejects atomically!
+        # P2-B (Round 5): Malformed drafts (including 10**400 OverflowError, id=-1, hp=2^32, kind=[], x=False, duplicate id)
+        # ALL rejected cleanly with zero mutation to world_a.npcs; direct editor_restore_snapshot enforces identical rules!
         draft_file = store.draft_path_for("friend1", 3, "huangjincheng.osm")
         npc_ids_before_bad = set(world_a.npcs.keys())
         for bad_entities in (
             [{"id": i + 1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0} for i in range(129)],
             [{"id": 1, "kind": "tower", "base_id": 12000, "x": 999.0, "z": 1.0}],
+            [{"id": 1, "kind": "tower", "base_id": 12000, "x": 10**400, "z": 1.0}],
             [{"id": 1, "kind": "tower", "base_id": 12000, "x": None, "z": 1.0}],
             [{"id": 1, "kind": "tower", "base_id": 12000, "z": 1.0}],
             [{"id": -1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0}],
             [{"id": 1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0, "hp": 4294967296}],
             [{"id": 1, "kind": [], "base_id": 12000, "x": 1.0, "z": 1.0}],
+            [{"id": 1, "kind": "???", "base_id": 12000, "x": 1.0, "z": 1.0}],
             [{"id": 1, "kind": "tower", "base_id": 12000, "x": False, "z": 1.0}],
             [
                 {"id": 1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0},
@@ -575,9 +626,43 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
             rep_bad, _ = editor.handle_command("friend1", 301, "/ed 加载草稿", world_a, (0.0, 10.0, 0.0))
             self.assertIn("拒绝加载", rep_bad, f"Expected rejection for {bad_entities!r}, got {rep_bad!r}")
             self.assertEqual(set(world_a.npcs.keys()), npc_ids_before_bad)
-        with self.assertRaises(ValueError):
-            world_a.editor_restore_snapshot([{"id": -1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0}])
-        self.assertEqual(set(world_a.npcs.keys()), npc_ids_before_bad)
+        for bad_direct in (
+            [{"id": -1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0}],
+            [{"id": 1, "kind": "???", "base_id": 12000, "x": 1.0, "z": 1.0}],
+            [{"id": 1, "kind": "tower", "base_id": 12000, "x": 999.0, "z": 1.0}],
+            [{"id": 1, "kind": "tower", "base_id": 12000, "x": 1.0, "y": 1001.0, "z": 1.0}],
+            [{"id": 1, "kind": "tower", "base_id": 12000, "x": 10**400, "z": 1.0}],
+        ):
+            with self.assertRaises(ValueError):
+                world_a.editor_restore_snapshot(bad_direct)
+            self.assertEqual(set(world_a.npcs.keys()), npc_ids_before_bad)
+
+        # P1 + P2-B (Round 5): Max uint32 NPC ID (4294967295) + _next_item_id=0xFFFFFFFF with 2 weapon buildings
+        # MUST wrap cleanly on subsequent `/ed place`, `/ed clear`, `/ed undo` with zero struct.error!
+        comb_edge = BattleCombat319(3, "huangjincheng.osm", {305: 1}, {305: (0.0, 10.0, 0.0)}, mode_type=1)
+        world_edge = BattleWorld319(3, "玛雅黄金城", "huangjincheng.osm", 1, comb_edge, layout_store=store)
+        world_edge._next_item_id = 0xFFFFFFFF
+        draft_edge = store.draft_path_for("friend1", 3, "huangjincheng.osm")
+        draft_edge.write_text(json.dumps({"entities": [
+            {"id": 0xFFFFFFFF, "kind": "weapon_building", "base_id": 11008, "camp": 1, "x": 10.0, "y": 10.0, "z": 10.0, "hp": 500, "weapon_item_id": 11},
+            {"id": 2, "kind": "weapon_building", "base_id": 11006, "camp": 1, "x": 20.0, "y": 10.0, "z": 10.0, "hp": 500, "weapon_item_id": 12},
+        ]}), encoding="utf-8")
+        rep_e1, frames_e1 = editor.handle_command("friend1", 305, "/ed 加载草稿", world_edge, (0.0, 10.0, 0.0))
+        self.assertIn("已加载", rep_e1)
+        self.assertTrue(frames_e1)
+        self.assertEqual(len(world_edge.items), 2)
+        self.assertTrue(all(1 <= iid <= 0xFFFFFFFF for iid in world_edge.items))
+        rep_e2, frames_e2 = editor.handle_command("friend1", 305, "/ed 放 哨塔 蓝 30 30", world_edge, (30.0, 10.0, 30.0))
+        self.assertIn("已放置", rep_e2)
+        self.assertTrue(frames_e2)
+        self.assertTrue(all(1 <= nid <= 0xFFFFFFFF for nid in world_edge.npcs))
+        rep_e3, _ = editor.handle_command("friend1", 305, "/ed clear", world_edge, (0.0, 10.0, 0.0))
+        self.assertIn("已清空", rep_e3)
+        rep_e4, frames_e4 = editor.handle_command("friend1", 305, "/ed undo", world_edge, (0.0, 10.0, 0.0))
+        self.assertIn("已撤销", rep_e4)
+        self.assertEqual(len(world_edge.npcs), 3)
+        self.assertTrue(frames_e4)
+        editor.cleanup_world(world_edge)
 
         # P2-D: Deleting legacy revision=0 public map file MUST trigger conflict on `/ed 发布` (not silently recreate)!
         pub_path.unlink()

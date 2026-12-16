@@ -30,7 +30,7 @@ from typing import Any
 from server import myhero_postauth_codec as post
 from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
-from server.myhero_319_map_editor import MapLayoutStore319
+from server.myhero_319_map_editor import MapLayoutStore319, validate_entity_specs
 from server.myhero_319_map_geometry import MapGeometry319, default_map_geometry319
 from server.myhero_319_p4_combat import (
     BOMB_SKILLS,
@@ -145,6 +145,8 @@ class WorldNpc319:
     lv_z: float = 0.0
     kick_stopped: bool = True
     last_trigger_npc_id: int = 0
+    # Blueprint / wave template identity (preserves per-boss killed state across undo/restore)
+    template_id: int = 0
 
 
 @dataclass
@@ -246,6 +248,7 @@ class BattleWorld319:
         self.pve_wave: int = 1
         self.pve_total_waves: int = 3
         self.pve_killed_bosses: int = 0
+        self.pve_killed_boss_template_ids: set[int] = set()
         self.trial_wave: int = 1
         self._pve_wave_templates: list[dict[str, Any]] = []
         self._tower_heal_cd: dict[int, float] = {}
@@ -298,11 +301,11 @@ class BattleWorld319:
             # mode 17/maps 207,208 -> 40144,40145; square map 0 -> 11011..11019).
             if self.geometry is not None and self.geometry.is_client_local_npc(self.mode_type, self.map_id, base_id):
                 continue
-            self._next_npc_id = max(self._next_npc_id, nid + 1)
+            self._advance_next_npc_id(nid)
             spec = self._entity_spec_dict(
                 nid, str(ent["kind"]), base_id, int(ent.get("camp", 0)),
                 float(ent["x"]), float(ent.get("y", 10.0)), float(ent["z"]),
-                int(ent.get("hp", 500)),
+                min(0xFFFFFFFF, max(1, int(ent.get("hp", 500)))),
                 int(ent.get("weapon_item_id", 0)),
                 int(ent.get("pair_id", 0)),
             )
@@ -332,14 +335,55 @@ class BattleWorld319:
                 max_hp=spec["hp"],
                 weapon_item_id=spec.get("weapon_item_id", 0),
                 pair_id=spec.get("pair_id", 0),
+                template_id=int(spec["id"]),
             )
             self.npcs[npc.npc_id] = npc
             if npc.kind == "weapon_building" and npc.weapon_item_id:
                 self._spawn_building_weapon(npc)
 
+    def _advance_next_npc_id(self, used_id: int) -> None:
+        """Advance NPC ID cursor without ever exceeding uint32 max (wraps cleanly to 9500)."""
+        if 1 <= used_id < 0xFFFFFFFF:
+            self._next_npc_id = max(self._next_npc_id, used_id + 1)
+            if self._next_npc_id > 0xFFFFFFFF:
+                self._next_npc_id = 9500
+        elif used_id >= 0xFFFFFFFF:
+            self._next_npc_id = 9500
+
+    def _alloc_npc_id(self, reserved: set[int] | None = None) -> int:
+        """Allocate a guaranteed unused NPC ID in [1, 0xFFFFFFFF], wrapping cleanly on overflow."""
+        used = set(self.npcs.keys()) | set(self._editor_blueprint.keys())
+        if reserved:
+            used |= reserved
+        cand = self._next_npc_id
+        if not (1 <= cand <= 0xFFFFFFFF):
+            cand = 9500
+        for _ in range(len(used) + 4):
+            if cand not in used:
+                self._next_npc_id = (cand + 1) if cand < 0xFFFFFFFF else 9500
+                return cand
+            cand = (cand + 1) if cand < 0xFFFFFFFF else 1
+        raise ValueError("NPC ID space exhausted")
+
+    @staticmethod
+    def _peek_alloc_item_id(cursor: int, used: set[int]) -> tuple[int, int]:
+        """Pure functional uint32 item ID allocator (supports atomic pre-build before scene mutation)."""
+        cand = cursor if (1 <= cursor <= 0xFFFFFFFF) else 30001
+        for _ in range(len(used) + 4):
+            if cand not in used:
+                next_cur = (cand + 1) if cand < 0xFFFFFFFF else 30001
+                return cand, next_cur
+            cand = (cand + 1) if cand < 0xFFFFFFFF else 1
+        raise ValueError("Item ID space exhausted")
+
+    def _alloc_item_id(self) -> int:
+        used = set(self.items.keys()) | {p.item_id for p in self.pending_pickups.values()}
+        iid, next_cur = self._peek_alloc_item_id(self._next_item_id, used)
+        self._next_item_id = next_cur
+        return iid
+
     def _spawn_building_weapon(self, bld: WorldNpc319) -> SceneItem319:
-        iid = self._next_item_id
-        self._next_item_id += 1
+        iid = self._alloc_item_id()
         # Cross-team pickable: owner_type=0, camp=0 so any team can pick up enemy profession weapons!
         item = SceneItem319(
             item_id=iid,
@@ -362,7 +406,7 @@ class BattleWorld319:
         return struct.pack(
             "<BBBIHBfffIII",
             4, 5, create_type, n.npc_id, n.base_id & 0xFFFF, n.camp & 0xFF,
-            n.x, n.z, 0.0, 0, max(0, n.cur_hp), max(1, n.max_hp),
+            n.x, n.z, 0.0, 0, min(0xFFFFFFFF, max(0, n.cur_hp)), min(0xFFFFFFFF, max(1, n.max_hp)),
         )
 
     @staticmethod
@@ -580,9 +624,11 @@ class BattleWorld319:
         ] or list(self._pve_wave_templates)
         hp_scale = 1.0 + 0.15 * (self.pve_wave - 1)
         for tpl in templates:
-            nid = self._next_npc_id
-            self._next_npc_id += 1
-            scaled_hp = max(50, int(round(int(tpl["hp"]) * hp_scale)))
+            tpl_id = int(tpl.get("id", 0))
+            if int(tpl["base_id"]) in BOSS_PVE_MONSTERS and tpl_id in self.pve_killed_boss_template_ids:
+                continue
+            nid = self._alloc_npc_id()
+            scaled_hp = min(0xFFFFFFFF, max(50, int(round(int(tpl["hp"]) * hp_scale))))
             npc = WorldNpc319(
                 npc_id=nid,
                 kind="monster",
@@ -593,6 +639,7 @@ class BattleWorld319:
                 z=float(tpl["z"]),
                 cur_hp=scaled_hp,
                 max_hp=scaled_hp,
+                template_id=tpl_id,
             )
             self.npcs[nid] = npc
             frames.append(self.encode_add_npc(npc, 0))
@@ -710,6 +757,9 @@ class BattleWorld319:
                     attacker.score += 50 if npc.base_id in BOSS_PVE_MONSTERS else 15
                 if npc.base_id in BOSS_PVE_MONSTERS:
                     self.pve_killed_bosses += 1
+                    tid = npc.template_id or npc.npc_id
+                    if tid:
+                        self.pve_killed_boss_template_ids.add(tid)
                 if self.mode_type in EXPEDITION_MODES:
                     now_sec = int(time.time())
                     if self._count_alive_pve_monsters() == 0 and not self.finished:
@@ -746,8 +796,7 @@ class BattleWorld319:
         return [], False
 
     def _spawn_resource_drop(self, base_item_id: int, x: float, y: float, z: float) -> SceneItem319:
-        iid = self._next_item_id
-        self._next_item_id += 1
+        iid = self._alloc_item_id()
         it = SceneItem319(item_id=iid, base_id=base_item_id, x=x, y=y, z=z, owner_type=0, camp=0)
         self.items[iid] = it
         return it
@@ -1323,118 +1372,125 @@ class BattleWorld319:
     def editor_place_npc(
         self, *, kind: str, base_id: int, camp: int, x: float, y: float, z: float, hp: int = 500, weapon_item_id: int = 0
     ) -> tuple[WorldNpc319, list[bytes]]:
-        nid = self._next_npc_id
-        self._next_npc_id += 1
+        # Pre-allocate, build, and encode EVERY wire frame BEFORE mutating self.npcs / self.items!
+        nid = self._alloc_npc_id()
+        clamped_hp = min(0xFFFFFFFF, max(1, int(hp)))
         npc = WorldNpc319(
             npc_id=nid, kind=kind, base_id=base_id, camp=camp,
-            x=x, y=y, z=z, cur_hp=hp, max_hp=hp, weapon_item_id=weapon_item_id,
-        )
-        self.npcs[nid] = npc
-        self._editor_blueprint[nid] = self._entity_spec_dict(
-            nid, kind, base_id, camp, x, y, z, hp, weapon_item_id=weapon_item_id
+            x=x, y=y, z=z, cur_hp=clamped_hp, max_hp=clamped_hp, weapon_item_id=weapon_item_id,
+            template_id=nid,
         )
         frames = [self.encode_add_npc(npc)]
+        new_item: SceneItem319 | None = None
+        next_item_cursor = self._next_item_id
         if kind == "weapon_building":
             frames.append(struct.pack("<BBI", 4, 0x40, nid))
             frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
             if weapon_item_id:
-                it = self._spawn_building_weapon(npc)
-                frames.append(self.encode_add_item(it))
+                used_items = set(self.items.keys()) | {p.item_id for p in self.pending_pickups.values()}
+                iid, next_item_cursor = self._peek_alloc_item_id(self._next_item_id, used_items)
+                new_item = SceneItem319(
+                    item_id=iid,
+                    base_id=weapon_item_id,
+                    x=npc.x + (2.0 if npc.camp == 1 else -2.0),
+                    y=npc.y,
+                    z=npc.z,
+                    owner_type=0,
+                    camp=0,
+                    source_npc_id=nid,
+                )
+                npc.spawned_item_id = iid
+                frames.append(self.encode_add_item(new_item))
         elif kind == "tower":
             frames.append(self.encode_tower_occupy(npc))
+        # Commit only after all allocations and wire encodings succeeded
+        self.npcs[nid] = npc
+        if new_item is not None:
+            self.items[new_item.item_id] = new_item
+            self._next_item_id = next_item_cursor
+        self._editor_blueprint[nid] = self._entity_spec_dict(
+            nid, kind, base_id, camp, x, y, z, clamped_hp, weapon_item_id=weapon_item_id
+        )
         return npc, frames
 
     def editor_restore_one(self, ent: dict[str, Any], *, add_to_blueprint: bool = True) -> list[bytes]:
         """Targeted single-entity restore (used by undo of `/ed del` without touching other live combat state)."""
         nid = int(ent["id"])
-        self._next_npc_id = max(self._next_npc_id, nid + 1)
+        kind = str(ent["kind"])
+        base_id = int(ent["base_id"])
+        clamped_hp = min(0xFFFFFFFF, max(1, int(ent.get("hp", 500))))
+        tpl_id = int(ent.get("_template_id", 0) or nid)
+        # Never resurrect an already-killed Expedition boss (or a Wave 1/2 held boss) via `/ed del` + `/ed undo`
+        if self.mode_type in EXPEDITION_MODES and kind == "monster" and base_id in BOSS_PVE_MONSTERS:
+            held_early = (self.pve_total_waves == 3 and self.pve_wave < self.pve_total_waves)
+            if held_early or tpl_id in self.pve_killed_boss_template_ids or bool(ent.get("_was_dead")):
+                self._advance_next_npc_id(nid)
+                if add_to_blueprint:
+                    self._editor_blueprint[nid] = self._entity_spec_dict(
+                        nid, kind, base_id, int(ent.get("camp", 0)),
+                        float(ent["x"]), float(ent.get("y", 10.0)), float(ent["z"]), clamped_hp,
+                        weapon_item_id=int(ent.get("weapon_item_id", 0)), pair_id=int(ent.get("pair_id", 0)),
+                    )
+                return []
         npc = WorldNpc319(
             npc_id=nid,
-            kind=str(ent["kind"]),
-            base_id=int(ent["base_id"]),
+            kind=kind,
+            base_id=base_id,
             camp=int(ent.get("camp", 0)),
             x=float(ent["x"]),
             y=float(ent.get("y", 10.0)),
             z=float(ent["z"]),
-            cur_hp=int(ent.get("hp", 500)),
-            max_hp=int(ent.get("hp", 500)),
+            cur_hp=clamped_hp,
+            max_hp=clamped_hp,
             weapon_item_id=int(ent.get("weapon_item_id", 0)),
             pair_id=int(ent.get("pair_id", 0)),
+            template_id=tpl_id,
         )
+        frames = [self.encode_add_npc(npc)]
+        new_item: SceneItem319 | None = None
+        next_item_cursor = self._next_item_id
+        if npc.kind == "weapon_building":
+            frames.append(struct.pack("<BBI", 4, 0x40, nid))
+            frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
+            if npc.weapon_item_id:
+                used_items = set(self.items.keys()) | {p.item_id for p in self.pending_pickups.values()}
+                iid, next_item_cursor = self._peek_alloc_item_id(self._next_item_id, used_items)
+                new_item = SceneItem319(
+                    item_id=iid,
+                    base_id=npc.weapon_item_id,
+                    x=npc.x + (2.0 if npc.camp == 1 else -2.0),
+                    y=npc.y,
+                    z=npc.z,
+                    owner_type=0,
+                    camp=0,
+                    source_npc_id=nid,
+                )
+                npc.spawned_item_id = iid
+                frames.append(self.encode_add_item(new_item))
+        elif npc.kind == "tower":
+            frames.append(self.encode_tower_occupy(npc))
+        self._advance_next_npc_id(nid)
         self.npcs[nid] = npc
+        if new_item is not None:
+            self.items[new_item.item_id] = new_item
+            self._next_item_id = next_item_cursor
         if add_to_blueprint:
             self._editor_blueprint[nid] = self._entity_spec_dict(
                 nid, npc.kind, npc.base_id, npc.camp, npc.x, npc.y, npc.z, npc.max_hp,
                 weapon_item_id=npc.weapon_item_id, pair_id=npc.pair_id,
             )
-        frames = [self.encode_add_npc(npc)]
-        if npc.kind == "weapon_building":
-            frames.append(struct.pack("<BBI", 4, 0x40, nid))
-            frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
-            if npc.weapon_item_id:
-                it = self._spawn_building_weapon(npc)
-                frames.append(self.encode_add_item(it))
-        elif npc.kind == "tower":
-            frames.append(self.encode_tower_occupy(npc))
         return frames
 
     def editor_restore_snapshot(self, specs: list[dict[str, Any]]) -> list[bytes]:
-        """Restore world NPCs atomically from a snapshot (validates & pre-encodes BEFORE clearing live scene,
-        and preserves Wave 1/2 boss hold AND already-killed Wave 3 bosses so killed count never exceeds 1/1!).
+        """Restore world NPCs atomically from a snapshot.
+
+        Phase 1 runs the unified `validate_entity_specs` validator, pre-builds EVERY WorldNpc319,
+        pre-allocates EVERY real SceneItem319 ID, and pre-encodes EVERY wire frame BEFORE touching
+        `self.npcs` / `self.items` / `self._editor_blueprint`. Also preserves Wave 1/2 boss hold AND
+        specific per-boss killed identity (`pve_killed_boss_template_ids`) + total boss cap!
         """
-        # Phase 1: Validate & pre-build + pre-encode EVERY entity BEFORE mutating self.npcs!
-        def _req_int(v: Any, field_name: str) -> int:
-            if isinstance(v, bool) or not isinstance(v, int):
-                raise ValueError(f"invalid int for {field_name}: {v!r}")
-            return v
-
-        def _req_float(v: Any, field_name: str) -> float:
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                raise ValueError(f"invalid float for {field_name}: {v!r}")
-            fv = float(v)
-            if not math.isfinite(fv):
-                raise ValueError(f"non-finite float for {field_name}: {v!r}")
-            return fv
-
-        prepared_entries: list[tuple[dict[str, Any], bool]] = []
-        seen_ids: set[int] = set()
-        new_templates: list[dict[str, Any]] = []
-        for ent in specs:
-            if not isinstance(ent, dict):
-                raise ValueError("entity spec must be a dict")
-            nid = _req_int(ent["id"], "id")
-            base_id = _req_int(ent["base_id"], "base_id")
-            raw_kind = ent["kind"]
-            if not isinstance(raw_kind, str) or not raw_kind.strip():
-                raise ValueError(f"invalid kind for id={nid}: {raw_kind!r}")
-            kind = raw_kind.strip()
-            camp = _req_int(ent.get("camp", 0), "camp")
-            hp = _req_int(ent.get("hp", 500), "hp")
-            ex = _req_float(ent["x"], "x")
-            ey = _req_float(ent.get("y", 10.0), "y")
-            ez = _req_float(ent["z"], "z")
-            wid = _req_int(ent.get("weapon_item_id", 0), "weapon_item_id")
-            pid = _req_int(ent.get("pair_id", 0), "pair_id")
-            if not (1 <= nid <= 0xFFFFFFFF) or nid in seen_ids:
-                raise ValueError(f"invalid or duplicate npc id: {nid}")
-            if not (1 <= base_id <= 0xFFFF) or not (1 <= hp <= 0xFFFFFFFF) or not (0 <= camp <= 2):
-                raise ValueError(f"out-of-range npc fields for id={nid}")
-            if not (0 <= wid <= 0xFFFF) or not (0 <= pid <= 0xFFFFFFFF):
-                raise ValueError(f"out-of-range weapon/pair id for id={nid}")
-            seen_ids.add(nid)
-            probe_npc = WorldNpc319(
-                npc_id=nid, kind=kind, base_id=base_id, camp=camp,
-                x=ex, y=ey, z=ez, cur_hp=hp, max_hp=hp, weapon_item_id=wid, pair_id=pid,
-            )
-            # Pre-encode wire frames to guarantee zero struct.error AFTER clear
-            _ = self.encode_add_npc(probe_npc)
-            if kind == "weapon_building" and wid:
-                _ = self.encode_add_item(SceneItem319(item_id=1, base_id=wid, x=ex, y=ey, z=ez))
-            clean_spec = self._entity_spec_dict(nid, kind, base_id, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid)
-            if kind == "monster":
-                new_templates.append(dict(clean_spec))
-            prepared_entries.append((clean_spec, True))
-
+        validated = validate_entity_specs(specs)
+        new_templates = [dict(e) for e in validated if e["kind"] == "monster"]
         if self.mode_type in EXPEDITION_MODES:
             has_boss = any(int(s["base_id"]) in BOSS_PVE_MONSTERS for s in new_templates)
             has_non_boss = any(int(s["base_id"]) not in BOSS_PVE_MONSTERS for s in new_templates)
@@ -1445,31 +1501,84 @@ class BattleWorld319:
             new_total_waves = 1
             bosses_allowed = 999999
 
-        # Decide which bosses may instantiate without exceeding bosses_allowed
-        final_entries: list[tuple[dict[str, Any], bool]] = []
+        # Phase 1: Pure pre-build & pre-encode with real planned IDs (ZERO mutation to self!)
+        new_npcs: dict[int, WorldNpc319] = {}
+        new_items: dict[int, SceneItem319] = {}
+        new_blueprint: dict[int, dict[str, Any]] = {}
+        spawn_frames: list[bytes] = []
+        planned_next_npc_id = self._next_npc_id
+        planned_next_item_id = self._next_item_id
+        # Pending items after editor_clear_all(): existing self.items are cleared, only planned new_items occupy IDs
+        used_item_ids: set[int] = set()
         bosses_instantiated = 0
-        for clean_spec, _ in prepared_entries:
-            is_boss = (clean_spec["kind"] == "monster" and int(clean_spec["base_id"]) in BOSS_PVE_MONSTERS)
+
+        for ent in validated:
+            nid = int(ent["id"])
+            kind = str(ent["kind"])
+            base_id = int(ent["base_id"])
+            camp = int(ent["camp"])
+            ex, ey, ez = float(ent["x"]), float(ent["y"]), float(ent["z"])
+            hp = int(ent["hp"])
+            wid = int(ent["weapon_item_id"])
+            pid = int(ent["pair_id"])
+            clean_spec = self._entity_spec_dict(nid, kind, base_id, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid)
+            new_blueprint[nid] = dict(clean_spec)
+            if 1 <= nid < 0xFFFFFFFF:
+                planned_next_npc_id = max(planned_next_npc_id, nid + 1)
+                if planned_next_npc_id > 0xFFFFFFFF:
+                    planned_next_npc_id = 9500
+            elif nid >= 0xFFFFFFFF:
+                planned_next_npc_id = 9500
+
+            is_boss = (kind == "monster" and base_id in BOSS_PVE_MONSTERS)
             should_spawn = True
             if self.mode_type in EXPEDITION_MODES and is_boss:
-                if bosses_instantiated >= bosses_allowed:
+                if nid in self.pve_killed_boss_template_ids or bosses_instantiated >= bosses_allowed:
                     should_spawn = False
                 else:
                     bosses_instantiated += 1
-            final_entries.append((clean_spec, should_spawn))
+            if not should_spawn:
+                continue
 
-        # Phase 2: Atomic swap once all entries passed build & wire encoding
-        _, frames = self.editor_clear_all()
+            npc = WorldNpc319(
+                npc_id=nid, kind=kind, base_id=base_id, camp=camp,
+                x=ex, y=ey, z=ez, cur_hp=hp, max_hp=hp, weapon_item_id=wid, pair_id=pid,
+                template_id=nid,
+            )
+            spawn_frames.append(self.encode_add_npc(npc))
+            if kind == "weapon_building":
+                spawn_frames.append(struct.pack("<BBI", 4, 0x40, nid))
+                spawn_frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
+                if wid:
+                    iid, planned_next_item_id = self._peek_alloc_item_id(planned_next_item_id, used_item_ids)
+                    used_item_ids.add(iid)
+                    it = SceneItem319(
+                        item_id=iid,
+                        base_id=wid,
+                        x=npc.x + (2.0 if npc.camp == 1 else -2.0),
+                        y=npc.y,
+                        z=npc.z,
+                        owner_type=0,
+                        camp=0,
+                        source_npc_id=nid,
+                    )
+                    npc.spawned_item_id = iid
+                    new_items[iid] = it
+                    spawn_frames.append(self.encode_add_item(it))
+            elif kind == "tower":
+                spawn_frames.append(self.encode_tower_occupy(npc))
+            new_npcs[nid] = npc
+
+        # Phase 2: Atomic swap (zero allocations/encodings that can fail!)
+        _, clear_frames = self.editor_clear_all()
+        self.npcs = new_npcs
+        self.items.update(new_items)
+        self._editor_blueprint = new_blueprint
         self._pve_wave_templates = new_templates
         self.pve_total_waves = new_total_waves
-        for clean_spec, should_spawn in final_entries:
-            nid = int(clean_spec["id"])
-            if not should_spawn:
-                self._next_npc_id = max(self._next_npc_id, nid + 1)
-                self._editor_blueprint[nid] = dict(clean_spec)
-                continue
-            frames.extend(self.editor_restore_one(clean_spec, add_to_blueprint=True))
-        return frames
+        self._next_npc_id = planned_next_npc_id
+        self._next_item_id = planned_next_item_id
+        return clear_frames + spawn_frames
 
     def editor_move_npc(
         self,
@@ -1799,8 +1908,7 @@ class BattleWorld319:
         comb = self.combat.combatants.get(char_id)
         prof_id = comb.prof_id if comb else 1
         prof_lv = comb.prof_level if comb else 1
-        nid = self._next_npc_id
-        self._next_npc_id += 1
+        nid = self._alloc_npc_id()
         dummy = WorldNpc319(
             npc_id=nid, kind="monster", base_id=19001, camp=2,
             x=6.0, y=10.0, z=0.0, cur_hp=120, max_hp=120,
