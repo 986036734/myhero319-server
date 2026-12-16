@@ -34,8 +34,8 @@ class P5WorldModesEditor319Test(unittest.IsolatedAsyncioTestCase):
         self.db = Path(self.tmp.name) / "p5.sqlite3"
         self.maps_dir = Path(self.tmp.name) / "maps_319"
         self.maps_dir.mkdir(parents=True, exist_ok=True)
-        # Copy baseline huangjincheng_id3.json into temp layout store so `/ed save` never dirties repo
-        src_layout = Path(__file__).resolve().parents[1] / "data" / "maps_319" / "huangjincheng_id3.json"
+        # Copy sample populated huangjincheng_id3 fixture into temp layout store so `/ed save` never dirties repo
+        src_layout = Path(__file__).resolve().parent / "fixtures" / "huangjincheng_id3_sample.json"
         (self.maps_dir / "huangjincheng_id3.json").write_bytes(src_layout.read_bytes())
 
         self.log_buf = io.StringIO()

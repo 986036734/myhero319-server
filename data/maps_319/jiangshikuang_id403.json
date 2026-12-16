@@ -6,7 +6,7 @@
   "mode_type": 6,
   "provenance": {
     "collision_and_water": "[原版已验证] 来自 3.19 jiangshikuang.osm SceneCollision 与水体/曲线 (.shapes)",
-    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+    "dynamic_entities": "[待老玩家修复] 已清空自动生成的建筑位置（职业建筑/哨塔/碉堡）；原生 .osm 锚点与模式实体已保留，待老玩家通过 /ed 摆放并保存草稿、管理员 /ed 发布 后生效"
   },
   "camp_anchors": {
     "blue_throne": [
@@ -382,72 +382,6 @@
       "hp": 9999
     },
     {
-      "id": 5033,
-      "kind": "weapon_building",
-      "base_id": 11007,
-      "camp": 1,
-      "x": 17.267,
-      "y": 20.342,
-      "z": -42.41,
-      "hp": 500,
-      "weapon_item_id": 17
-    },
-    {
-      "id": 5034,
-      "kind": "weapon_building",
-      "base_id": 11006,
-      "camp": 1,
-      "x": 11.267,
-      "y": 2.796,
-      "z": -32.018,
-      "hp": 500,
-      "weapon_item_id": 12
-    },
-    {
-      "id": 5035,
-      "kind": "weapon_building",
-      "base_id": 11002,
-      "camp": 1,
-      "x": -0.733,
-      "y": 2.796,
-      "z": -32.018,
-      "hp": 500,
-      "weapon_item_id": 13
-    },
-    {
-      "id": 5036,
-      "kind": "weapon_building",
-      "base_id": 11003,
-      "camp": 1,
-      "x": -6.733,
-      "y": 11.205,
-      "z": -42.41,
-      "hp": 500,
-      "weapon_item_id": 18
-    },
-    {
-      "id": 5037,
-      "kind": "weapon_building",
-      "base_id": 11001,
-      "camp": 1,
-      "x": -0.733,
-      "y": 20.289,
-      "z": -52.802,
-      "hp": 500,
-      "weapon_item_id": 15
-    },
-    {
-      "id": 5038,
-      "kind": "weapon_building",
-      "base_id": 11004,
-      "camp": 1,
-      "x": 11.267,
-      "y": 31.385,
-      "z": -52.802,
-      "hp": 500,
-      "weapon_item_id": 14
-    },
-    {
       "id": 5039,
       "kind": "box",
       "base_id": 16007,
@@ -487,5 +421,6 @@
       "z": -28.41,
       "hp": 100
     }
-  ]
+  ],
+  "revision": 1
 }

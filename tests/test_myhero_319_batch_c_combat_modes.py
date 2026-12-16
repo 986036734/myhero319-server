@@ -89,7 +89,11 @@ class BatchCCombatModes319Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(struct.unpack_from("<H", tf[0], 7)[0], STATUS_TREE_FORM)
 
         # World mechanics: Worker repair (Skill 15), Princess drop on death, Suite 3040 portal buff
-        world = BattleWorld319(3, "玛雅黄金城", "huangjincheng.osm", 1, combat, layout_store=MapLayoutStore319())
+        with tempfile.TemporaryDirectory() as fix_tmp:
+            fix_dir = Path(fix_tmp)
+            sample_id3 = Path(__file__).resolve().parent / "fixtures" / "huangjincheng_id3_sample.json"
+            (fix_dir / "huangjincheng_id3.json").write_bytes(sample_id3.read_bytes())
+            world = BattleWorld319(3, "玛雅黄金城", "huangjincheng.osm", 1, combat, layout_store=MapLayoutStore319(fix_dir))
         blue_bld = next(n for n in world.npcs.values() if n.kind == "weapon_building" and n.camp == 1)
         blue_bld.cur_hp = 200
         rep_frames, rep_won = world.handle_npc_hit(1, blue_bld.npc_id, 20, skill_id=15)

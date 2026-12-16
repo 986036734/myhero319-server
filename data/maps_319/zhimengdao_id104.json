@@ -6,7 +6,7 @@
   "mode_type": 2,
   "provenance": {
     "collision_and_water": "[原版已验证] 来自 3.19 zhimengdao.osm SceneCollision 与水体/曲线 (.shapes)",
-    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+    "dynamic_entities": "[待老玩家修复] 已清空自动生成的建筑位置（职业建筑/哨塔/碉堡）；原生 .osm 锚点与模式实体已保留，待老玩家通过 /ed 摆放并保存草稿、管理员 /ed 发布 后生效"
   },
   "camp_anchors": {
     "blue_throne": [
@@ -164,82 +164,6 @@
       "pair_id": 5011
     },
     {
-      "id": 5013,
-      "kind": "weapon_building",
-      "base_id": 11008,
-      "camp": 0,
-      "x": 13.5,
-      "y": 61.032,
-      "z": 0.0,
-      "hp": 500,
-      "weapon_item_id": 11
-    },
-    {
-      "id": 5014,
-      "kind": "weapon_building",
-      "base_id": 11006,
-      "camp": 0,
-      "x": 6.5,
-      "y": 60.84,
-      "z": 12.124,
-      "hp": 500,
-      "weapon_item_id": 12
-    },
-    {
-      "id": 5015,
-      "kind": "weapon_building",
-      "base_id": 11002,
-      "camp": 0,
-      "x": -7.5,
-      "y": 60.873,
-      "z": 12.124,
-      "hp": 500,
-      "weapon_item_id": 13
-    },
-    {
-      "id": 5016,
-      "kind": "weapon_building",
-      "base_id": 11001,
-      "camp": 0,
-      "x": -14.5,
-      "y": 60.007,
-      "z": 0.0,
-      "hp": 500,
-      "weapon_item_id": 15
-    },
-    {
-      "id": 5017,
-      "kind": "weapon_building",
-      "base_id": 11009,
-      "camp": 0,
-      "x": -7.5,
-      "y": 60.755,
-      "z": -12.124,
-      "hp": 500,
-      "weapon_item_id": 16
-    },
-    {
-      "id": 5018,
-      "kind": "weapon_building",
-      "base_id": 11004,
-      "camp": 0,
-      "x": -0.788,
-      "y": 74.046,
-      "z": -14.331,
-      "hp": 500,
-      "weapon_item_id": 14
-    },
-    {
-      "id": 5019,
-      "kind": "tower",
-      "base_id": 12000,
-      "camp": 0,
-      "x": -0.5,
-      "y": 60.151,
-      "z": 0.0,
-      "hp": 800
-    },
-    {
       "id": 5020,
       "kind": "box",
       "base_id": 16007,
@@ -259,5 +183,6 @@
       "z": 0.0,
       "hp": 100
     }
-  ]
+  ],
+  "revision": 1
 }

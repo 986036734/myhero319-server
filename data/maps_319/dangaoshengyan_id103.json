@@ -6,7 +6,7 @@
   "mode_type": 2,
   "provenance": {
     "collision_and_water": "[原版已验证] 来自 3.19 dangaoshengyan.osm SceneCollision 与水体/曲线 (.shapes)",
-    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+    "dynamic_entities": "[待老玩家修复] 已清空自动生成的建筑位置（职业建筑/哨塔/碉堡）；原生 .osm 锚点与模式实体已保留，待老玩家通过 /ed 摆放并保存草稿、管理员 /ed 发布 后生效"
   },
   "camp_anchors": {
     "blue_throne": [
@@ -76,82 +76,6 @@
       "pair_id": 5003
     },
     {
-      "id": 5005,
-      "kind": "weapon_building",
-      "base_id": 11008,
-      "camp": 0,
-      "x": 14.412,
-      "y": 2.429,
-      "z": -0.554,
-      "hp": 500,
-      "weapon_item_id": 11
-    },
-    {
-      "id": 5006,
-      "kind": "weapon_building",
-      "base_id": 11006,
-      "camp": 0,
-      "x": 7.412,
-      "y": 2.429,
-      "z": 11.57,
-      "hp": 500,
-      "weapon_item_id": 12
-    },
-    {
-      "id": 5007,
-      "kind": "weapon_building",
-      "base_id": 11002,
-      "camp": 0,
-      "x": -6.588,
-      "y": 2.429,
-      "z": 11.57,
-      "hp": 500,
-      "weapon_item_id": 13
-    },
-    {
-      "id": 5008,
-      "kind": "weapon_building",
-      "base_id": 11001,
-      "camp": 0,
-      "x": -13.588,
-      "y": 2.429,
-      "z": -0.554,
-      "hp": 500,
-      "weapon_item_id": 15
-    },
-    {
-      "id": 5009,
-      "kind": "weapon_building",
-      "base_id": 11009,
-      "camp": 0,
-      "x": -6.588,
-      "y": 2.429,
-      "z": -12.678,
-      "hp": 500,
-      "weapon_item_id": 16
-    },
-    {
-      "id": 5010,
-      "kind": "weapon_building",
-      "base_id": 11004,
-      "camp": 0,
-      "x": 7.412,
-      "y": 2.429,
-      "z": -12.678,
-      "hp": 500,
-      "weapon_item_id": 14
-    },
-    {
-      "id": 5011,
-      "kind": "tower",
-      "base_id": 12000,
-      "camp": 0,
-      "x": 0.412,
-      "y": 5.316,
-      "z": -0.554,
-      "hp": 800
-    },
-    {
       "id": 5012,
       "kind": "box",
       "base_id": 16007,
@@ -171,5 +95,6 @@
       "z": -0.554,
       "hp": 100
     }
-  ]
+  ],
+  "revision": 1
 }

@@ -6,7 +6,7 @@
   "mode_type": 17,
   "provenance": {
     "collision_and_water": "[原版已验证] 来自 3.19 maliao.osm SceneCollision 与水体/曲线 (.shapes)",
-    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+    "dynamic_entities": "[待老玩家修复] 已清空自动生成的建筑位置（职业建筑/哨塔/碉堡）；原生 .osm 锚点与模式实体已保留，待老玩家通过 /ed 摆放并保存草稿、管理员 /ed 发布 后生效"
   },
   "camp_anchors": {
     "blue_throne": [
@@ -31,50 +31,6 @@
     ]
   },
   "entities": [
-    {
-      "id": 5001,
-      "kind": "weapon_building",
-      "base_id": 11008,
-      "camp": 0,
-      "x": 16.698,
-      "y": 12.08,
-      "z": -0.313,
-      "hp": 500,
-      "weapon_item_id": 11
-    },
-    {
-      "id": 5002,
-      "kind": "weapon_building",
-      "base_id": 11006,
-      "camp": 0,
-      "x": 0.0,
-      "y": 12.08,
-      "z": 16.601,
-      "hp": 500,
-      "weapon_item_id": 12
-    },
-    {
-      "id": 5003,
-      "kind": "weapon_building",
-      "base_id": 11001,
-      "camp": 0,
-      "x": -16.0,
-      "y": 12.08,
-      "z": 0.601,
-      "hp": 500,
-      "weapon_item_id": 15
-    },
-    {
-      "id": 5004,
-      "kind": "weapon_building",
-      "base_id": 11002,
-      "camp": 0,
-      "x": -0.0,
-      "y": 11.253,
-      "z": -15.399,
-      "hp": 500,
-      "weapon_item_id": 13
-    },
     {
       "id": 5005,
       "kind": "gold",
@@ -145,5 +101,6 @@
       "z": 0.601,
       "hp": 100
     }
-  ]
+  ],
+  "revision": 1
 }

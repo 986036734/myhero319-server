@@ -78,6 +78,9 @@ class LivePlaytestFixes319Test(unittest.IsolatedAsyncioTestCase):
         src_maps = Path(__file__).resolve().parents[1] / "data" / "maps_319"
         for f in src_maps.glob("*.json"):
             (self.maps_dir / f.name).write_bytes(f.read_bytes())
+        # Use populated sample fixture for Map 3 mechanics tests (production maps have buildings cleared for player restoration)
+        sample_id3 = Path(__file__).resolve().parent / "fixtures" / "huangjincheng_id3_sample.json"
+        (self.maps_dir / "huangjincheng_id3.json").write_bytes(sample_id3.read_bytes())
 
         self.log_buf = io.StringIO()
         self.logger = logging.getLogger(f"test_live_fixes_{id(self)}")

@@ -969,6 +969,18 @@ class Rooms319:
             world = settings.current.world if (settings and settings.current) else None
             pos = settings.current.positions.get(cid) if (settings and settings.current) else None
             reply, bc = self.map_editor.handle_command(account, cid, text, world, pos)
+            parts = text.strip().split()
+            if (
+                settings is not None
+                and settings.current is not None
+                and world is not None
+                and not getattr(world, "finished", False)
+                and len(parts) >= 2
+                and parts[1].lower() in ("extend", "延时", "加时")
+                and self.map_editor.is_admin(account)
+            ):
+                settings.current.deadline = max(settings.current.deadline, time.monotonic() + 3600.0)
+                reply = "[地图编辑器] 本房编辑时间已延长 60 分钟（不会被超时踢回准备房）。"
             if room is not None and bc:
                 self._broadcast_battle(room, bc, {})
             return reply

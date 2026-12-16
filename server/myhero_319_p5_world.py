@@ -30,7 +30,7 @@ from typing import Any
 from server import myhero_postauth_codec as post
 from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
-from server.myhero_319_map_editor import MapLayoutStore319, validate_entity_specs
+from server.myhero_319_map_editor import BUILDING_KINDS, MapLayoutStore319, validate_entity_specs
 from server.myhero_319_map_geometry import MapGeometry319, default_map_geometry319
 from server.myhero_319_p4_combat import (
     BOMB_SKILLS,
@@ -812,8 +812,8 @@ class BattleWorld319:
         if c is None or not c.alive or char_id in self.carrying:
             return [], [self.encode_fail_carry(target_id, target_type)]
 
-        # Case A: Princess carry (targetType == 2 or target_id in npcs)
-        if target_type == CARRY_OBJ_NPC or target_id in self.npcs:
+        # Case A: Princess carry (targetType == 2, or legacy unspecified type matching an NPC; NEVER intercept CARRY_OBJ_ITEM!)
+        if target_type == CARRY_OBJ_NPC or (target_type != CARRY_OBJ_ITEM and target_id in self.npcs):
             npc = self.npcs.get(target_id)
             if npc is None or npc.kind != "princess" or npc.carrier_id:
                 return [], [self.encode_fail_carry(target_id, target_type)]
@@ -1496,7 +1496,16 @@ class BattleWorld319:
             has_non_boss = any(int(s["base_id"]) not in BOSS_PVE_MONSTERS for s in new_templates)
             new_total_waves = 3 if (len(new_templates) >= 3 and has_boss and has_non_boss) else 1
             boss_total = sum(1 for s in new_templates if int(s["base_id"]) in BOSS_PVE_MONSTERS)
-            bosses_allowed = 0 if (new_total_waves == 3 and self.pve_wave < new_total_waves) else max(0, boss_total - self.pve_killed_bosses)
+            # Count killed bosses strictly against templates present in THIS blueprint so deleting a dead boss's
+            # corpse never subtracts from an unrelated surviving boss on single-wave multi-boss maps!
+            killed_in_specs = sum(
+                1 for s in new_templates
+                if int(s["base_id"]) in BOSS_PVE_MONSTERS and int(s["id"]) in self.pve_killed_boss_template_ids
+            )
+            bosses_allowed = (
+                0 if (new_total_waves == 3 and self.pve_wave < new_total_waves)
+                else max(0, boss_total - killed_in_specs)
+            )
         else:
             new_total_waves = 1
             bosses_allowed = 999999
@@ -1616,14 +1625,44 @@ class BattleWorld319:
             frames.append(self.encode_remove_item(npc.spawned_item_id, 0))
         return frames
 
+    def editor_set_camp(self, npc_id: int, camp: int) -> list[bytes]:
+        """Change an existing entity's camp live and sync both client model and static blueprint."""
+        npc = self.npcs.get(npc_id)
+        if npc is None or camp not in (0, 1, 2):
+            return []
+        npc.camp = int(camp)
+        if npc_id in self._editor_blueprint:
+            self._editor_blueprint[npc_id]["camp"] = int(camp)
+        frames = [self.encode_remove_npc(npc_id, 0), self.encode_add_npc(npc)]
+        if npc.kind == "weapon_building":
+            frames.append(struct.pack("<BBI", 4, 0x40, npc_id))
+            frames.append(self.encode_prof_building(npc_id, npc.need_wood, npc.need_ore))
+        elif npc.kind == "tower":
+            frames.append(self.encode_tower_occupy(npc))
+        return frames
+
+    def editor_clear_buildings(self) -> tuple[int, list[bytes]]:
+        """Clear ONLY building entities (`weapon_building`/`tower`/`bunker`) while preserving portals/springs/princesses/monsters/resources."""
+        target_ids = [nid for nid, n in list(self.npcs.items()) if n.kind in BUILDING_KINDS]
+        bp_target_ids = [nid for nid, sp in list(self._editor_blueprint.items()) if str(sp.get("kind", "")) in BUILDING_KINDS]
+        frames: list[bytes] = []
+        for nid in target_ids:
+            frames.extend(self.editor_delete_npc(nid))
+        for nid in bp_target_ids:
+            self._editor_blueprint.pop(nid, None)
+        return max(len(target_ids), len(bp_target_ids)), frames
+
     def editor_clear_all(self) -> tuple[int, list[bytes]]:
         count = len(self.npcs)
+        # Phase 1: Pre-encode ALL removal frames BEFORE mutating carry state, speed, npcs, or items!
+        remove_npc_frames = [self.encode_remove_npc(nid, 0) for nid in list(self.npcs)]
+        remove_item_frames = [self.encode_remove_item(iid, 0) for iid in list(self.items)]
+        # Phase 2: Commit state release & clear (cannot fail mid-way)
         frames: list[bytes] = []
-        # Cleanly release ALL carried objects before clearing so carry_speed_factor resets to 1.0 & 04/20 is broadcast
         for cid in list(self.carrying):
             frames.extend(self._release_carry_state(cid))
-        frames.extend(self.encode_remove_npc(nid, 0) for nid in list(self.npcs))
-        frames.extend(self.encode_remove_item(iid, 0) for iid in list(self.items))
+        frames.extend(remove_npc_frames)
+        frames.extend(remove_item_frames)
         self.npcs.clear()
         self._editor_blueprint.clear()
         self.items.clear()

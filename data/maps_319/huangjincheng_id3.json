@@ -6,40 +6,113 @@
   "mode_type": 1,
   "provenance": {
     "throne_and_prison": "[原版已验证] 源自 3.19 huangjincheng.osm 实体锚点",
-    "dynamic_entities": "[重构版自定] 原版服务端动态布点表缺失；以下为可玩初版坐标，支持管理员通过 /ed 命令现场调整并覆盖保存"
+    "dynamic_entities": "[待老玩家修复] 已清空自动生成的建筑位置（职业建筑/哨塔/碉堡）；原生 .osm 锚点与模式实体已保留，待老玩家通过 /ed 摆放并保存草稿、管理员 /ed 发布 后生效"
   },
   "camp_anchors": {
-    "blue_throne": [-65.006, 16.053, -43.531],
-    "red_throne": [66.122, 19.452, -43.564],
-    "blue_prison": [-34.465, 7.949, -9.028],
-    "red_prison": [36.784, 7.949, -8.652]
+    "blue_throne": [
+      -65.006,
+      16.053,
+      -43.531
+    ],
+    "red_throne": [
+      66.122,
+      19.452,
+      -43.564
+    ],
+    "blue_prison": [
+      -34.465,
+      7.949,
+      -9.028
+    ],
+    "red_prison": [
+      36.784,
+      7.949,
+      -8.652
+    ]
   },
   "entities": [
-    {"id": 9001, "kind": "princess", "base_id": 13000, "camp": 1, "x": 36.784, "y": 7.949, "z": -8.652, "hp": 1000},
-    {"id": 9002, "kind": "princess", "base_id": 13000, "camp": 2, "x": -34.465, "y": 7.949, "z": -9.028, "hp": 1000},
-
-    {"id": 9101, "kind": "weapon_building", "base_id": 11000, "camp": 1, "x": -76.0, "y": 14.0, "z": -24.0, "hp": 500, "weapon_item_id": 10},
-    {"id": 9102, "kind": "weapon_building", "base_id": 11001, "camp": 1, "x": -72.0, "y": 14.0, "z": -16.0, "hp": 500, "weapon_item_id": 15},
-    {"id": 9103, "kind": "weapon_building", "base_id": 11008, "camp": 1, "x": -62.0, "y": 14.0, "z": -24.0, "hp": 500, "weapon_item_id": 11},
-    {"id": 9104, "kind": "weapon_building", "base_id": 11002, "camp": 1, "x": -62.0, "y": 14.0, "z": -12.0, "hp": 500, "weapon_item_id": 13},
-    {"id": 9105, "kind": "weapon_building", "base_id": 11004, "camp": 1, "x": -52.0, "y": 14.0, "z": -20.0, "hp": 500, "weapon_item_id": 14},
-
-    {"id": 9111, "kind": "weapon_building", "base_id": 11000, "camp": 2, "x": 76.0, "y": 14.0, "z": -24.0, "hp": 500, "weapon_item_id": 10},
-    {"id": 9112, "kind": "weapon_building", "base_id": 11001, "camp": 2, "x": 72.0, "y": 14.0, "z": -16.0, "hp": 500, "weapon_item_id": 15},
-    {"id": 9113, "kind": "weapon_building", "base_id": 11008, "camp": 2, "x": 62.0, "y": 14.0, "z": -24.0, "hp": 500, "weapon_item_id": 11},
-    {"id": 9114, "kind": "weapon_building", "base_id": 11002, "camp": 2, "x": 62.0, "y": 14.0, "z": -12.0, "hp": 500, "weapon_item_id": 13},
-    {"id": 9115, "kind": "weapon_building", "base_id": 11004, "camp": 2, "x": 52.0, "y": 14.0, "z": -20.0, "hp": 500, "weapon_item_id": 14},
-
-    {"id": 9201, "kind": "tower", "base_id": 12000, "camp": 1, "x": -26.0, "y": 10.0, "z": 6.0, "hp": 800},
-    {"id": 9202, "kind": "tower", "base_id": 12000, "camp": 0, "x": 0.0, "y": 10.0, "z": 4.0, "hp": 800},
-    {"id": 9203, "kind": "tower", "base_id": 12000, "camp": 2, "x": 26.0, "y": 10.0, "z": 6.0, "hp": 800},
-
-    {"id": 9301, "kind": "portal", "base_id": 17014, "camp": 0, "x": -16.0, "y": 8.0, "z": 18.0, "hp": 9999, "pair_id": 9302},
-    {"id": 9302, "kind": "portal", "base_id": 17014, "camp": 0, "x": 16.0, "y": 8.0, "z": 18.0, "hp": 9999, "pair_id": 9301},
-
-    {"id": 9401, "kind": "tree", "base_id": 20000, "camp": 0, "x": -18.0, "y": 8.0, "z": -4.0, "hp": 60},
-    {"id": 9402, "kind": "tree", "base_id": 20000, "camp": 0, "x": 18.0, "y": 8.0, "z": -4.0, "hp": 60},
-    {"id": 9403, "kind": "ore", "base_id": 20002, "camp": 0, "x": -10.0, "y": 8.0, "z": 12.0, "hp": 80},
-    {"id": 9404, "kind": "ore", "base_id": 20002, "camp": 0, "x": 10.0, "y": 8.0, "z": 12.0, "hp": 80}
-  ]
+    {
+      "id": 9001,
+      "kind": "princess",
+      "base_id": 13000,
+      "camp": 1,
+      "x": 36.784,
+      "y": 7.949,
+      "z": -8.652,
+      "hp": 1000
+    },
+    {
+      "id": 9002,
+      "kind": "princess",
+      "base_id": 13000,
+      "camp": 2,
+      "x": -34.465,
+      "y": 7.949,
+      "z": -9.028,
+      "hp": 1000
+    },
+    {
+      "id": 9301,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -16.0,
+      "y": 8.0,
+      "z": 18.0,
+      "hp": 9999,
+      "pair_id": 9302
+    },
+    {
+      "id": 9302,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 16.0,
+      "y": 8.0,
+      "z": 18.0,
+      "hp": 9999,
+      "pair_id": 9301
+    },
+    {
+      "id": 9401,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": -18.0,
+      "y": 8.0,
+      "z": -4.0,
+      "hp": 60
+    },
+    {
+      "id": 9402,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": 18.0,
+      "y": 8.0,
+      "z": -4.0,
+      "hp": 60
+    },
+    {
+      "id": 9403,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": -10.0,
+      "y": 8.0,
+      "z": 12.0,
+      "hp": 80
+    },
+    {
+      "id": 9404,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": 10.0,
+      "y": 8.0,
+      "z": 12.0,
+      "hp": 80
+    }
+  ],
+  "revision": 1
 }
