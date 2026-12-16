@@ -179,6 +179,22 @@ class Characters319(chars.CharacterStore):
                 )
             return role
 
+    def delete_owned_character(self, account: str, char_id: int) -> bool:
+        with self._connect() as db, self._write_transaction(db):
+            owner = chars._account_id_for(db, account)
+            role = chars._character_for_account_id(db, owner)
+            if role is None or role.char_id != char_id:
+                return False
+            for tbl, col in (
+                ('wallet_operations', 'char_id'),
+                ('character_wallets', 'char_id'),
+                ('character_levels', 'char_id'),
+            ):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+                    db.execute(f'DELETE FROM {tbl} WHERE {col}=?', (char_id,))
+            db.execute('DELETE FROM characters WHERE char_id=?', (char_id,))
+            return True
+
     def finish_guide_name(self, account, name):
         with self._connect() as db, self._write_transaction(db):
             owner = chars._account_id_for(db, account)
@@ -297,6 +313,9 @@ class Game319(gw.GameHandshakeSession):
     def _square_actor_frames(self, cid: int, pos: tuple[float, float, float], *, include_user_data: bool = False) -> list[bytes]:
         frames: list[bytes] = []
         if include_user_data and self.p3 is not None:
+            # 0e/48 S2C_AddRoomRestUserCommand populates SceneObjectDataManager's map (0x102759f0)
+            # so 04/01 never logs "ID=X 的玩家，缺失基本数据!", and 07/21 supplies full profile info.
+            frames.append(self.p3.encode_room_rest_user_0e48(cid))
             frames.append(self.p3.encode_user_data_0721(cid))
         frames.append(scene319.actor(cid, pos))
         if self.p2 is not None:
@@ -327,7 +346,7 @@ class Game319(gw.GameHandshakeSession):
         insp = self.protocol319.inspect_frame(payload, expected_direction='C2S')
         cmd_hex = payload[:2].hex()
         is_noisy = self.quiet_movement_logs and cmd_hex in (
-            '0001', '0209', '0403', '0405', '0406', '0407', '0408', '0409', '042c', '0447',
+            '0001', '0209', '0403', '0405', '0406', '0407', '0408', '0409', '042c', '0447', '0450', '0451',
         )
         self._log(logging.DEBUG if is_noisy else logging.INFO, 'game_319',
                   command=cmd_hex, length=len(payload),
@@ -462,6 +481,13 @@ class Game319(gw.GameHandshakeSession):
                 self.pending_name = None
             machine.phase = PHASE.AWAITING_CHAR_LIST
             return [post.CreateCharResponse(post.CreateCharStatus.OK).encode()]
+        if key == b'\x03\x04' and machine.phase == PHASE.CHAR_SELECT and len(payload) == 6:
+            req_cid, = struct.unpack_from('<I', payload, 2)
+            if self.character_store.delete_owned_character(self.authenticated_account, req_cid):
+                machine.character = None
+                machine.phase = PHASE.CHAR_CREATE
+                return [b'\x03\x01\x00']
+            return [b'\x03\x05\x01']
         if key == b'\x03\x06' and machine.phase == PHASE.CHAR_SELECT:
             select = post.SelectCharRequest.decode(payload)
             self._load_owned_character()
@@ -516,13 +542,16 @@ class Game319(gw.GameHandshakeSession):
         if key in MOVES or key in (b'\x0e\x00', b'\x0e\x02', b'\x0e\x11', b'\x0e\x1b', b'\x0e\x20',
                                    b'\x0e\x26', b'\x0e\x27', b'\x0e\x17', b'\x0e\x19', b'\x0e\x37'):
             return self.rooms319.handle(self, payload)
-        if key in (b'\x08\x01', b'\x08\x05', b'\x08\x16', b'\x08\x18', b'\x08\x1c',
+        if key in (b'\x08\x01', b'\x08\x05', b'\x08\x16', b'\x08\x18', b'\x08\x1b', b'\x08\x1c',
                    b'\x08\x1d', b'\x08\x1e', b'\x08\x24', b'\x08\x26', b'\x08\x27', b'\x08\x29', b'\x08\x2a', b'\x0e\x77'):
             return self.rooms319.handle_combat(self, payload)
         if key in (b'\x04\x10', b'\x04\x11', b'\x04\x13', b'\x04\x1d', b'\x04\x2b',
-                   b'\x04\x3d', b'\x04\x3e', b'\x04\x41', b'\x04\x72', b'\x04\x74',
-                   b'\x0e\x13', b'\x0e\x15', b'\x0e\x1c', b'\x0e\x47', b'\x0e\x4f', b'\x0e\x66'):
-            if key == b'\x0e\x47' and machine.phase == PHASE.SQUARE:
+                   b'\x04\x3d', b'\x04\x3e', b'\x04\x41', b'\x04\x50', b'\x04\x51',
+                   b'\x04\x64', b'\x04\x72', b'\x04\x74', b'\x04\xab',
+                   b'\x0e\x0f', b'\x0e\x13', b'\x0e\x15', b'\x0e\x1c', b'\x0e\x1e',
+                   b'\x0e\x3f', b'\x0e\x47', b'\x0e\x4f', b'\x0e\x66', b'\x0e\x6d',
+                   b'\x0e\x71', b'\x0e\x73'):
+            if key in (b'\x0e\x47', b'\x0e\x6d') and machine.phase == PHASE.SQUARE:
                 self._broadcast_leave_square(self.selected_character_id)
             return self.rooms319.handle_world(self, payload)
         if self.p2 is not None and self.p2.handles(key):

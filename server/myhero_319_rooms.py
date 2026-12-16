@@ -163,6 +163,23 @@ class Rooms319:
                 unread_bytes_at_2b=struct.pack('<BBHB', 0, bouts, seconds, 0)))
         return RoomListResponse(CHANNEL, tuple(entries)).encode()
 
+    def listing_filtered(self, *, pk_mode: int = 0, map_id: int = 0) -> bytes:
+        entries = []
+        for room in self.registry.list_rooms():
+            if pk_mode and room.game_mode != pk_mode:
+                continue
+            if map_id and room.map_id != map_id:
+                continue
+            settings = self.settings[room.room_id]
+            bouts = MAP.unpack(settings.raw)[4]
+            seconds = self.catalog.maps[room.map_id]['TimeOfOneBoutInSec']
+            state = 1 if settings.current is None else (4 if settings.current.started_ms else 3)
+            entries.append(RoomListEntry(
+                room.room_id, room.room_name, room.map_id, bool(settings.password),
+                len(room.players), room.capacity, state, unread_u8_at_24=room.game_mode,
+                unread_bytes_at_2b=struct.pack('<BBHB', 0, bouts, seconds, 0)))
+        return RoomListResponse(CHANNEL, tuple(entries)).encode()
+
     def refresh(self):
         for viewer in self.lobby:
             viewer.list_changed = True
@@ -565,6 +582,8 @@ class Rooms319:
             if key == b'\x08\x18':
                 bc, priv = combat.handle_fly_effect(cid, payload, settings.current.positions)
                 return self._broadcast_battle(room, bc, priv, exclude=cid)
+            if key == b'\x08\x1b':  # C2S_EndLockSkillCommand -> unlock notify 04/0f
+                return self._broadcast_battle(room, [struct.pack('<BBI', 4, 0x0F, cid)], {}, exclude=cid)
             if key == b'\x08\x1c':
                 bc, priv_self = combat.handle_change_profession_level(cid)
                 return self._broadcast_battle(room, bc, {cid: priv_self}, exclude=cid)
@@ -644,13 +663,40 @@ class Rooms319:
         with self.lock:
             cid = session.selected_character_id
             key = payload[:2]
-            # Cake Rest Room (0e/47 enter, 0e/66 change rest room, 04/72 construct cake, 04/74 end)
-            if key in (b'\x0e\x47', b'\x0e\x66'):
+            # Cake Rest Room (0e/47 enter, 0e/66 change rest room, 0e/6d friend rest room, 04/72 construct cake, 04/74 end)
+            if key in (b'\x0e\x47', b'\x0e\x66', b'\x0e\x6d'):
                 self.leave(session)
                 role = session.postauth_machine.character
                 session.postauth_machine.phase = PHASE.SQUARE
                 session.postauth_machine.scene_sync_acked = False
                 return self.rest_room.enter(session, role.level if role else 1)
+            if key == b'\x0e\x0f' and len(payload) == 7:  # C2S_RequestSpecificRoomUserCommand -> filtered 0e/04
+                pk_mode, req_map, _state, _maxp = struct.unpack_from('<BHBB', payload, 2)
+                return [self.listing_filtered(pk_mode=pk_mode, map_id=req_map)]
+            if key == b'\x0e\x71' and len(payload) == 6:  # C2S_RequestBroadcastMonsterMissionCooperation
+                req_map, = struct.unpack_from('<I', payload, 2)
+                role = session.postauth_machine.character
+                cname = role.char_name if role else f'Hero_{cid}'
+                tip = encode_system_message(f'{cname} 正在招募队友挑战副本 (地图 #{req_map})！')
+                for peer in tuple(self.lobby):
+                    if peer is not session:
+                        peer.pending_frames.append(tip)
+                return [tip]
+            if key == b'\x0e\x73' and len(payload) == 3:  # C2S_RequestFastSelectMonsterRoomUserCommand
+                pk_mode = payload[2] or 16
+                for r in self.registry.list_rooms():
+                    st = self.settings.get(r.room_id)
+                    if st is not None and st.current is None and len(r.players) < r.capacity and r.game_mode == pk_mode:
+                        return self.handle(session, struct.pack('<BBIB', 14, 2, r.room_id, 0))
+                # Pick first valid GameMap matching pk_mode and read its exact native limits from GameMap.tbl32
+                cand_mid = next((mid for mid, row in self.catalog.maps.items() if int(row.get('ModeType', 0)) == pk_mode), 2003)
+                cand_row = self.catalog.maps.get(cand_mid, {})
+                cand_mode = int(cand_row.get('ModeType', pk_mode))
+                cand_secs = int(str(cand_row.get('timeLimitList') or '1200').split(';')[0] or 1200)
+                cand_cap = int(str(cand_row.get('userNumMaxLimitList') or '5').split(';')[0] or 5)
+                cand_diff = int(cand_row.get('difficulty') or 0)
+                opts = MAP.pack(cand_mid, cand_secs, cand_cap, cand_mode, 0, 0, cand_diff)
+                return self.handle(session, struct.pack('<BBB32s32s', 14, 0, 2, '副本协作房'.encode('utf-8'), b'') + opts)
             if key == b'\x04\x72' and len(payload) == 6:
                 return self.rest_room.construct_cake(cid)
             if key == b'\x04\x74':
@@ -663,7 +709,9 @@ class Rooms319:
             if settings is None:
                 return []
 
-            # Prepare-room option tuning (0e/13 maxPlayers, 0e/15 campLife, 0e/1c timeLimit, 0e/4f boutTimes)
+            # Prepare-room option tuning (0e/13 maxPlayers, 0e/15 campLife, 0e/1c timeLimit, 0e/4f boutTimes) & 0e/1e item setup
+            if key == b'\x0e\x1e':  # C2S_RequestSetItemCommand in prepare room
+                return [struct.pack('<BBI', 14, 0x1F, cid)]
             if settings.current is None and cid == room.host_char_id and session.postauth_machine.phase == PHASE.PREPARE_ROOM:
                 mid, secs, cap, mode, bouts, lives, diff = MAP.unpack(settings.raw)
                 changed = False
@@ -689,9 +737,29 @@ class Rooms319:
                     return [notice]
                 return []
 
+            if key == b'\x0e\x3f':  # C2S_CancelLoadRoomCommand -> safely return to prepare room
+                if settings.current is not None and session.postauth_machine.phase in (PHASE.BATTLE_LOADING, PHASE.BATTLE):
+                    self._return(room, settings)
+                return []
             if session.postauth_machine.phase != PHASE.BATTLE or settings.current is None or settings.current.world is None:
                 return []
             world = settings.current.world
+            if key == b'\x04\x51' and len(payload) == 54:  # C2S_RequestSceneItemPosCommand -> 04/23
+                item_id, px, pz = struct.unpack_from('<Iff', payload, 2)
+                bc = world.handle_scene_item_pos(item_id, px, pz)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x04\x50' and len(payload) == 54:  # C2S_RequestNpcPosCommand -> 04/22
+                npc_id, px, pz = struct.unpack_from('<Iff', payload, 2)
+                bc = world.handle_npc_pos(npc_id, px, pz)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x04\x64' and len(payload) == 11:  # C2S_RequestObjTriggerNpcCommand
+                obj_id, obj_type, npc_id = struct.unpack_from('<IBI', payload, 2)
+                bc = world.handle_trigger_npc(cid, obj_id, obj_type, npc_id, settings.current.positions)
+                return self._broadcast_battle(room, bc, {}, exclude=cid)
+            if key == b'\x04\xab' and len(payload) == 23:  # C2S_EndFlyObjProxyCommand
+                op_id, cx, cy, cz, ctype, cid_hit = struct.unpack_from('<IfffBI', payload, 2)
+                bc, priv = world.handle_end_fly_obj(cid, op_id, cx, cy, cz, ctype, cid_hit, settings.current.positions)
+                return self._broadcast_battle(room, bc, priv, exclude=cid)
             if key == b'\x04\x10' and len(payload) == 7:
                 tid, ttype = struct.unpack_from('<IB', payload, 2)
                 bc, priv_self = world.handle_carry_request(cid, tid, ttype)

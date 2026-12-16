@@ -681,6 +681,48 @@ class BattleWorld319:
             frames.append(self.encode_add_item(it))
         return frames
 
+    # ---- Batch A: real-time scene item/NPC pos sync, trigger NPC & fly-obj collision ----
+
+    def handle_scene_item_pos(self, item_id: int, pos_x: float, pos_z: float) -> list[bytes]:
+        """Handle C2S 04/51 (54B) -> update dropped/movable item pos and broadcast 04/23 (14B)."""
+        it = self.items.get(item_id)
+        if it is not None:
+            it.x = pos_x
+            it.z = pos_z
+            return [struct.pack("<BBIff", 4, 0x23, item_id, it.x, it.z)]
+        return [struct.pack("<BBIff", 4, 0x23, item_id, pos_x, pos_z)]
+
+    def handle_npc_pos(self, npc_id: int, pos_x: float, pos_z: float) -> list[bytes]:
+        """Handle C2S 04/50 (54B) -> update movable NPC pos (e.g. princess) and broadcast 04/22 (14B)."""
+        npc = self.npcs.get(npc_id)
+        if npc is not None:
+            npc.x = pos_x
+            npc.z = pos_z
+            return [struct.pack("<BBIff", 4, 0x22, npc_id, npc.x, npc.z)]
+        return [struct.pack("<BBIff", 4, 0x22, npc_id, pos_x, pos_z)]
+
+    def handle_trigger_npc(
+        self, char_id: int, obj_id: int, obj_type: int, npc_id: int, positions: dict[int, tuple[float, float, float]]
+    ) -> list[bytes]:
+        """Handle C2S 04/64 (11B C2S_RequestObjTriggerNpcCommand): springs, portals, towers."""
+        npc = self.npcs.get(npc_id)
+        if npc is None:
+            return []
+        if npc.kind in ("tower", "portal"):
+            return self.handle_into_tower(char_id, npc_id, positions)
+        if npc.kind == "spring":
+            pos = positions.get(char_id, (npc.x, npc.y, npc.z))
+            return [struct.pack("<BBIfff", 4, 0x28, char_id, pos[0], pos[1] + 12.0, pos[2])]
+        return []
+
+    def handle_end_fly_obj(
+        self, char_id: int, op_id: int, cx: float, cy: float, cz: float,
+        collide_type: int, collide_id: int, positions: dict[int, tuple[float, float, float]],
+    ) -> tuple[list[bytes], dict[int, list[bytes]]]:
+        """Handle C2S 04/ab (23B C2S_EndFlyObjProxyCommand): resolve projectile/bomb impact at collidePos."""
+        synth_0801 = struct.pack("<BBHBfffB", 8, 1, 28, 1, cx, cz, cy, 0)
+        return self.combat.handle_skill_cast(char_id, synth_0801, positions)
+
 
 class SettlementService319:
     """Match settlement, 3.19 CharacterLevel EXP/LevelUp & FightBox reward dispenser."""

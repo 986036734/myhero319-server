@@ -514,6 +514,102 @@ class P2Store319:
                 db.execute("UPDATE bag_items_319 SET num=? WHERE serial_id=?", (rem, serial_id))
             return item, rem
 
+    def split_item(self, char_id: int, serial_id: int, split_num: int, dest_pkg: int, dest_slot: int) -> tuple[BagItem319, BagItem319]:
+        if split_num <= 0 or dest_pkg not in VALID_PACKAGES or not 0 <= dest_slot <= 255:
+            raise ValueError("invalid split request")
+        with self._connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT serial_id,char_id,base_id,pkg_id,slot,num,bind,overdue_sec,used,viewed,init_day "
+                "FROM bag_items_319 WHERE char_id=? AND serial_id=?",
+                (char_id, serial_id),
+            ).fetchone()
+            if row is None or int(row[5]) <= split_num:
+                raise ValueError("insufficient stack to split")
+            occ = db.execute(
+                "SELECT serial_id FROM bag_items_319 WHERE char_id=? AND pkg_id=? AND slot=?",
+                (char_id, dest_pkg, dest_slot),
+            ).fetchone()
+            if occ is not None:
+                raise ValueError("destination slot occupied")
+            rem = int(row[5]) - split_num
+            db.execute("UPDATE bag_items_319 SET num=?, viewed=1 WHERE serial_id=?", (rem, serial_id))
+            cur = db.execute(
+                "INSERT INTO bag_items_319(char_id,base_id,pkg_id,slot,num,bind,overdue_sec,used,viewed,init_day,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (char_id, int(row[2]), dest_pkg, dest_slot, split_num, int(row[6]), int(row[7]), 0, 1, int(row[10]), _utc_now()),
+            )
+            src_it = BagItem319(
+                int(row[0]), char_id, int(row[2]), int(row[3]), int(row[4]),
+                rem, bool(row[6]), int(row[7]), bool(row[8]), True, int(row[10]),
+            )
+            dst_it = BagItem319(
+                int(cur.lastrowid), char_id, int(row[2]), dest_pkg, dest_slot,
+                split_num, bool(row[6]), int(row[7]), False, True, int(row[10]),
+            )
+            return src_it, dst_it
+
+    def union_items(self, char_id: int, src_id: int, dest_id: int) -> BagItem319:
+        if src_id == dest_id:
+            raise ValueError("cannot union item with itself")
+        with self._connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            srow = db.execute(
+                "SELECT serial_id,char_id,base_id,pkg_id,slot,num,bind,overdue_sec,used,viewed,init_day "
+                "FROM bag_items_319 WHERE char_id=? AND serial_id=?",
+                (char_id, src_id),
+            ).fetchone()
+            drow = db.execute(
+                "SELECT serial_id,char_id,base_id,pkg_id,slot,num,bind,overdue_sec,used,viewed,init_day "
+                "FROM bag_items_319 WHERE char_id=? AND serial_id=?",
+                (char_id, dest_id),
+            ).fetchone()
+            if srow is None or drow is None or int(srow[2]) != int(drow[2]):
+                raise ValueError("union mismatch")
+            merged_num = min(65535, int(srow[5]) + int(drow[5]))
+            merged_bind = 1 if (int(srow[6]) or int(drow[6])) else 0
+            db.execute("DELETE FROM bag_items_319 WHERE serial_id=?", (src_id,))
+            db.execute(
+                "UPDATE bag_items_319 SET num=?, bind=?, viewed=1 WHERE serial_id=?",
+                (merged_num, merged_bind, dest_id),
+            )
+            return BagItem319(
+                int(drow[0]), char_id, int(drow[2]), int(drow[3]), int(drow[4]),
+                merged_num, bool(merged_bind), int(drow[7]), bool(drow[8]), True, int(drow[10]),
+            )
+
+    def bind_item(self, char_id: int, serial_id: int) -> BagItem319 | None:
+        with self._connect() as db, db:
+            row = db.execute(
+                "SELECT serial_id,char_id,base_id,pkg_id,slot,num,bind,overdue_sec,used,viewed,init_day "
+                "FROM bag_items_319 WHERE char_id=? AND serial_id=?",
+                (char_id, serial_id),
+            ).fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE bag_items_319 SET bind=1, viewed=1 WHERE serial_id=?", (serial_id,))
+            return BagItem319(
+                int(row[0]), char_id, int(row[2]), int(row[3]), int(row[4]),
+                int(row[5]), True, int(row[7]), bool(row[8]), True, int(row[10]),
+            )
+
+    def extend_overdue(self, char_id: int, serial_id: int, add_sec: int) -> BagItem319 | None:
+        with self._connect() as db, db:
+            row = db.execute(
+                "SELECT serial_id,char_id,base_id,pkg_id,slot,num,bind,overdue_sec,used,viewed,init_day "
+                "FROM bag_items_319 WHERE char_id=? AND serial_id=?",
+                (char_id, serial_id),
+            ).fetchone()
+            if row is None:
+                return None
+            base_ts = max(int(time.time()), int(row[7]))
+            new_ts = base_ts + max(0, add_sec)
+            db.execute("UPDATE bag_items_319 SET overdue_sec=?, viewed=1 WHERE serial_id=?", (new_ts, serial_id))
+            return BagItem319(
+                int(row[0]), char_id, int(row[2]), int(row[3]), int(row[4]),
+                int(row[5]), bool(row[6]), new_ts, bool(row[8]), True, int(row[10]),
+            )
+
     def get_vip(self, char_id: int, catalog: P2Catalog319, now_sec: int | None = None) -> VipState319:
         now = int(time.time()) if now_sec is None else now_sec
         with self._connect() as db, db:
@@ -928,7 +1024,7 @@ class P2Service319:
 
     def handles(self, key: bytes) -> bool:
         fam, sub = key[0], key[1]
-        if fam == 0x06 and sub in (0x04, 0x07, 0x08, 0x1B, 0x1E, 0x21, 0x24, 0x27, 0x2D):
+        if fam == 0x06 and sub in (0x04, 0x05, 0x06, 0x07, 0x08, 0x12, 0x1B, 0x1C, 0x1E, 0x21, 0x24, 0x27, 0x2C, 0x2D, 0x31):
             return True
         if fam == 0x07 and sub in (0x0A, 0x30, 0x31, 0x48, 0x60, 0x64, 0x65, 0x6A, 0x73, 0x79, 0x9D):
             return True
@@ -1046,6 +1142,40 @@ class P2Service319:
         if sub == 0x27 and len(payload) == 3:  # C2S_SyncOpenPackageCommand
             vip = self.store.get_vip(char_id, self.catalog)
             return [self.encode_package_capacities(vip.is_vip, char_id)]
+        if sub == 0x05 and len(payload) == 10:  # C2S_RequestSplitItemUserCommand
+            serial_id, num, dest_pkg, dest_slot = struct.unpack_from("<IHBB", payload, 2)
+            try:
+                src_it, dst_it = self.store.split_item(char_id, serial_id, num, dest_pkg, dest_slot)
+            except ValueError:
+                return []
+            return [struct.pack("<BBIH", 6, 0x0A, src_it.serial_id, src_it.num), self.encode_add_one_item(dst_it)]
+        if sub == 0x06 and len(payload) == 10:  # C2S_RequestUnionItemUserCommand
+            src_id, dest_id = struct.unpack_from("<II", payload, 2)
+            try:
+                merged = self.store.union_items(char_id, src_id, dest_id)
+            except ValueError:
+                return []
+            return [struct.pack("<BBI", 6, 3, src_id), struct.pack("<BBIH", 6, 0x0A, merged.serial_id, merged.num)]
+        if sub == 0x12 and len(payload) == 10:  # RequestBindItem
+            serial_id, _mat = struct.unpack_from("<II", payload, 2)
+            bound = self.store.bind_item(char_id, serial_id)
+            return [self.encode_add_one_item(bound)] if bound is not None else []
+        if sub == 0x1C and len(payload) == 6:  # C2S_RequestItemUserCommand
+            serial_id, = struct.unpack_from("<I", payload, 2)
+            it = self.store.get_item(char_id, serial_id)
+            return [self.encode_add_one_item(it)] if it is not None else []
+        if sub == 0x2C and len(payload) == 10:  # C2S_RequestItemDataUserCommand -> 06/18
+            owner_id, serial_id = struct.unpack_from("<II", payload, 2)
+            it = self.store.get_item(owner_id, serial_id)
+            if it is None:
+                return []
+            return [struct.pack("<BBI", 6, 0x18, owner_id) + self.encode_item_serialize(it)]
+        if sub == 0x31 and len(payload) == 10:  # C2S_AddItemOverdueTimeCommand -> 06/1d
+            serial_id, add_sec = struct.unpack_from("<II", payload, 2)
+            upd = self.store.extend_overdue(char_id, serial_id, add_sec)
+            if upd is None:
+                return []
+            return [struct.pack("<BBII?", 6, 0x1D, upd.serial_id, upd.overdue_sec, upd.used)]
         return []
 
     def _buy_shop_items(self, session: Any, account: str, char_id: int, payload: bytes, *, is_gift: bool) -> list[bytes]:

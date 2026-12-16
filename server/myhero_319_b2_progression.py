@@ -148,6 +148,52 @@ class B2Store319:
                     hero_box_num INTEGER NOT NULL DEFAULT 1
                 )"""
             )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS b2_misc_319 (
+                    char_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    val_json TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY (char_id, kind)
+                )"""
+            )
+
+    def get_misc_list(self, char_id: int, kind: str) -> list[int]:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT val_json FROM b2_misc_319 WHERE char_id=? AND kind=?", (char_id, kind)
+            ).fetchone()
+        return [int(x) for x in json.loads(row[0])] if row else []
+
+    def add_misc_int(self, char_id: int, kind: str, value: int) -> tuple[bool, list[int]]:
+        cur = self.get_misc_list(char_id, kind)
+        added = value not in cur
+        if added:
+            cur = sorted(set(cur) | {value})
+            with self._connect() as db, db:
+                db.execute(
+                    "INSERT INTO b2_misc_319(char_id,kind,val_json) VALUES (?,?,?) "
+                    "ON CONFLICT(char_id,kind) DO UPDATE SET val_json=excluded.val_json",
+                    (char_id, kind, json.dumps(cur)),
+                )
+        return added, cur
+
+    def get_misc_dict(self, char_id: int, kind: str) -> dict[str, int]:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT val_json FROM b2_misc_319 WHERE char_id=? AND kind=?", (char_id, kind)
+            ).fetchone()
+        return {str(k): int(v) for k, v in json.loads(row[0]).items()} if row else {}
+
+    def set_misc_dict_entry(self, char_id: int, kind: str, key: str, value: int) -> dict[str, int]:
+        cur = self.get_misc_dict(char_id, kind)
+        cur[str(key)] = int(value)
+        with self._connect() as db, db:
+            db.execute(
+                "INSERT INTO b2_misc_319(char_id,kind,val_json) VALUES (?,?,?) "
+                "ON CONFLICT(char_id,kind) DO UPDATE SET val_json=excluded.val_json",
+                (char_id, kind, json.dumps(cur)),
+            )
+        return cur
 
     # ---- PackageOpen ----
     def get_pkg_stages(self, char_id: int) -> dict[int, int]:
@@ -563,7 +609,7 @@ class B2ProgressionService319:
         fam, sub = key[0], key[1]
         if fam == 0x06 and sub in (0x22, 0x34):
             return True
-        if fam == 0x07 and sub in (0x10, 0x11, 0x25, 0x26, 0x37, 0x51, 0x58, 0x75, 0x77, 0x8C, 0x9C):
+        if fam == 0x07 and sub in (0x10, 0x11, 0x25, 0x26, 0x37, 0x51, 0x58, 0x5C, 0x67, 0x75, 0x77, 0x8C, 0x95, 0x97, 0x9C, 0x9E, 0xA2):
             return True
         return False
 
@@ -606,6 +652,52 @@ class B2ProgressionService319:
                 if sub == 0x9C and len(payload) == 7:
                     day_num, is_vip = struct.unpack_from("<I?", payload, 2)
                     return self._handle_sign_day_reward(cid, day_num, is_vip)
+                if sub == 0x95 and len(payload) == 4:  # C2S_RequestBuyFacialActionCommand
+                    action_id, = struct.unpack_from("<H", payload, 2)
+                    _added, owned = self.store.add_misc_int(cid, "facial_actions", action_id)
+                    return [
+                        struct.pack("<BBH", 7, 0x96, len(owned)) + b"".join(struct.pack("<H", a & 0xFFFF) for a in owned),
+                        struct.pack("<BBH", 7, 0xA0, action_id),
+                    ]
+                if sub == 0x97 and len(payload) == 6:  # C2S_BuyUserClubSkillCommand
+                    skill_id, skill_lv = struct.unpack_from("<HH", payload, 2)
+                    skills = self.store.set_misc_dict_entry(cid, "club_skills", str(skill_id), max(1, skill_lv))
+                    return [
+                        struct.pack("<BBHH", 7, 0x98, skill_id, max(1, skill_lv)),
+                        struct.pack("<BBI", 0x0A, 0x30, len(skills)),
+                    ]
+                if sub == 0xA2 and len(payload) == 4:  # C2S_RequestLoginDayRewardCommand
+                    day, = struct.unpack_from("<H", payload, 2)
+                    added, days = self.store.add_misc_int(cid, "login_day_rewards", max(1, day))
+                    frames: list[bytes] = []
+                    if added:
+                        self.wallet_store.apply_for_account(
+                            account, {"cash": 100 * max(1, min(day, 7))},
+                            operation_id=f"login_day_{cid}_{day}_{time.time_ns()}",
+                            reason=f"login day reward {day}",
+                        )
+                        frames.append(self.p2._wallet_frame(account))
+                    body = b"".join(struct.pack("<HB", d & 0xFFFF, 2) for d in days)
+                    frames.append(struct.pack("<BBHI", 7, 0xA3, len(days), int(time.time()) - 86400 * 7) + body)
+                    return frames
+                if sub == 0x9E and len(payload) == 3:  # C2S_CheckOpenWindowCommand
+                    return [struct.pack("<BBB", 7, 0x9F, payload[2])]
+                if sub == 0x5C and len(payload) == 5:  # C2S_GameShareSuccessCommand
+                    share_type = payload[2]
+                    added, _ = self.store.add_misc_int(cid, "game_shares", share_type)
+                    frames = [struct.pack("<BBB", 7, 0x5D, share_type)]
+                    if added:
+                        self.wallet_store.apply_for_account(
+                            account, {"cash": 100},
+                            operation_id=f"share_{cid}_{share_type}_{time.time_ns()}",
+                            reason=f"game share reward type {share_type}",
+                        )
+                        frames.append(self.p2._wallet_frame(account))
+                    return frames
+                if sub == 0x67 and len(payload) == 3:  # C2S_RequestCompleteGuideStageCommand
+                    stage = payload[2]
+                    self.store.add_misc_int(cid, "guide_stages", stage)
+                    return [struct.pack("<BBBH", 7, 0x68, stage, 0)]
         return []
 
     # ---- Individual Handlers ----

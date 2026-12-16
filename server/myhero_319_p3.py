@@ -618,6 +618,33 @@ class P3Service319:
         """Exact 19B S2C_SendWatchedUserDataCommand (0d/21)."""
         return struct.pack("<BBB", 0x0D, 0x21, watch_type & 0xFF) + self._encode_watched_data(char_id)
 
+    def encode_room_rest_user_0e48(self, char_id: int) -> bytes:
+        """Exact 117B S2C_AddRoomRestUserCommand (0e/48): registers peer in SceneObjectDataManager for Square/Rest."""
+        prof, label_id, elo, _flowers, _eggs = self._read_user_snapshot(char_id)
+        elo_val = elo["common_elo"]
+        elo_grp = self.b3.elo_group_for_value(elo_val) if self.b3 is not None else 2
+        has_club = bool(prof["club_name"])
+        total_pvp = elo["wins"] + elo["losses"] + elo["draws"]
+        body = struct.pack(
+            "<IBHH32sHHIIIIIBBBBBI32sHBHBHB",
+            char_id,
+            prof["sex"] & 0xFF,
+            min(65535, prof["level"]),
+            label_id & 0xFFFF,
+            post.encode_fixed_cstring(prof["char_name"], 32, encoding="utf-8"),
+            0, 20,  # worldRank, ping
+            elo["wins"], elo["losses"], elo["draws"], elo["run_offs"], total_pvp,
+            1, 0,  # state=online, nickNameColor
+            min(255, prof["vip_level"]), prof["vip_type"] & 0xFF, 0,  # vipLevel, vipType, blueLevel
+            1 if has_club else 0,
+            post.encode_fixed_cstring(prof["club_name"], 32, encoding="utf-8"),
+            1 if has_club else 0,
+            prof["club_title"] & 0xFF,
+            elo_val & 0xFFFF, elo_grp & 0xFF,
+            elo_val & 0xFFFF, elo_grp & 0xFF,
+        )
+        return b"\x0e\x48" + body
+
     # ---- Passive online/offline presence notifications (0d/25) ----
 
     def notify_presence(self, char_id: int, is_online: bool) -> None:
@@ -658,7 +685,7 @@ class P3Service319:
         fam, sub = key[0], key[1]
         if fam == 0x05 and sub in (0x03, 0x04):
             return True
-        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x0F, 0x12, 0x14, 0x17, 0x1C, 0x20, 0x23, 0x27, 0x33):
+        if fam == 0x0D and sub in (0x00, 0x02, 0x04, 0x06, 0x09, 0x0B, 0x0D, 0x0F, 0x12, 0x14, 0x17, 0x19, 0x1C, 0x20, 0x23, 0x24, 0x27, 0x33):
             return True
         if fam == 0x0A and sub in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x14, 0x17, 0x19, 0x1B, 0x20, 0x28):
             return True
@@ -839,7 +866,18 @@ class P3Service319:
             target_id, = struct.unpack_from("<I", payload, 2)
             self.store.remove_fighter(char_id, target_id)
             return [struct.pack("<BBI", 0x0D, 0x18, target_id)]
-        if sub == 0x20 and len(payload) == 6:  # C2S_RequestWatchedUserDataCommand -> 07/21 + 0d/21
+        if sub == 0x19 and len(payload) >= 4:  # C2S_RequestUserNameCommand -> 0d/1a (NamePair[])
+            cnt, = struct.unpack_from("<H", payload, 2)
+            max_cnt = min(cnt, (len(payload) - 4) // 4, 64)
+            ids = [struct.unpack_from("<I", payload, 4 + i * 4)[0] for i in range(max_cnt)]
+            pairs = []
+            with self.store._connect() as db:
+                for tid in ids:
+                    row = db.execute("SELECT char_name FROM characters WHERE char_id=?", (tid,)).fetchone()
+                    nm = str(row[0]) if row else f"Hero_{tid}"
+                    pairs.append(struct.pack("<I32s", tid, post.encode_fixed_cstring(nm, 32, encoding="utf-8")))
+            return [struct.pack("<BBBH", 0x0D, 0x1A, 0, len(pairs)) + b"".join(pairs)]
+        if sub in (0x20, 0x24) and len(payload) == 6:  # C2S_RequestWatchedUserData / RequestRoleInfo -> 07/21 + 0d/21
             target_id, = struct.unpack_from("<I", payload, 2)
             if self.store.get_char_profile(target_id) is None:
                 return []
