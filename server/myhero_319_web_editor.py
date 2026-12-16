@@ -4,7 +4,7 @@ Security & concurrency guarantees:
 - Authenticates against the real SQLite `AccountStore` (`verify_md5` PBKDF2 timing-safe verifier) with per-IP
   brute-force rate limiting and `HttpOnly; SameSite=Lax` CSPRNG session cookies + `X-Editor-CSRF` header.
 - Strict draft vs public isolation: regular registered players edit the map's shared collaborative
-  layout (`drafts/collab/<map>.json`) and may sync to their own active battle room, but NEVER overwrite public
+  layout (`drafts/.shared_collab/<map>.json`) and may sync to their own active battle room, but NEVER overwrite public
   `data/maps_319/*.json` (enforced via `can_publish_public`, HTTP 403 otherwise).
 - All mutations run under per-map `RLock` + `MapLayoutStore319._map_file_lock` + `validate_entity_specs` +
   atomic JSON writes + per-user undo stacks (two web builders on the same map NEVER undo each other's edits).
@@ -1067,7 +1067,33 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
   let cam = { cx: 0, cz: 0, scale: 4.5 };
   let lastCursorSent = 0;
   let mapLoadToken = 0;
+  let mapLoading = false;
   let opInFlight = 0;
+
+  function isMapReady() {
+    return Boolean(sess && state && curMapId != null && !mapLoading && state.map_id === curMapId);
+  }
+
+  function setControlsBusy(busy) {
+    for (const id of ["undoBtn", "clearBldBtn", "syncRoomBtn", "pubBtn", "selCamp1", "selCamp2", "selCamp0", "selApplyPos", "selDel"]) {
+      const el = $(id);
+      if (el) el.disabled = Boolean(busy);
+    }
+  }
+
+  function applyFreshState(fresh, tok, targetMid) {
+    if (!fresh || tok !== mapLoadToken || curMapId !== targetMid || fresh.map_id !== targetMid) return false;
+    if (
+      state && state.map_id === fresh.map_id &&
+      typeof fresh.collab_revision === "number" && typeof state.collab_revision === "number" &&
+      fresh.collab_revision < state.collab_revision
+    ) {
+      return false;
+    }
+    state = fresh;
+    renderSidebars();
+    return true;
+  }
 
   const KIND_LABELS = {
     11000:"工", 11001:"炸", 11002:"火", 11003:"冰", 11004:"牧",
@@ -1351,8 +1377,8 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
   }
 
   async function doOp(payload) {
-    if (!sess || curMapId == null) return;
-    const targetMid = curMapId;
+    if (!isMapReady()) return;
+    const targetMid = state.map_id;
     const tok = mapLoadToken;
     opInFlight++;
     try {
@@ -1360,10 +1386,7 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
         method: "POST",
         body: JSON.stringify(Object.assign({ map_id: targetMid }, payload)),
       });
-      if (tok === mapLoadToken && curMapId === targetMid) {
-        state = fresh;
-        renderSidebars();
-      }
+      applyFreshState(fresh, tok, targetMid);
     } catch (e) {
       toast(e.message);
     } finally {
@@ -1376,12 +1399,26 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
     const targetMid = Number(mid);
     curMapId = targetMid;
     selectedId = null;
-    const fresh = await api("/api/editor/state?map_id=" + targetMid);
-    if (tok !== mapLoadToken || curMapId !== targetMid) return;
-    state = fresh;
-    renderPalette();
-    renderSidebars();
-    if (refit) fitCamera();
+    draggingId = null;
+    state = null;
+    mapLoading = true;
+    setControlsBusy(true);
+    draw();
+    try {
+      const fresh = await api("/api/editor/state?map_id=" + targetMid);
+      if (tok !== mapLoadToken || curMapId !== targetMid || !fresh || fresh.map_id !== targetMid) return;
+      state = fresh;
+      renderPalette();
+      renderSidebars();
+      if (refit) fitCamera();
+    } catch (e) {
+      if (tok === mapLoadToken) toast(e.message);
+    } finally {
+      if (tok === mapLoadToken) {
+        mapLoading = false;
+        setControlsBusy(false);
+      }
+    }
   }
 
   async function refreshMaps() {
@@ -1421,7 +1458,7 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
       panning = true; panStart = { sx, sy, cx: cam.cx, cz: cam.cz };
       return;
     }
-    if (e.button !== 0 || !state) return;
+    if (e.button !== 0 || !isMapReady()) return;
     const hit = hitTest(sx, sy);
     if (toolMode === "select") {
       selectedId = hit ? hit.id : null;
@@ -1452,9 +1489,9 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
     }
     draw();
     const now = Date.now();
-    if (sess && curMapId != null && now - lastCursorSent > 1200) {
+    if (isMapReady() && now - lastCursorSent > 1200) {
       lastCursorSent = now;
-      api("/api/editor/op", { method: "POST", body: JSON.stringify({ map_id: curMapId, op: "cursor", x: Math.round(wx * 10) / 10, z: Math.round(wz * 10) / 10 }) }).catch(() => {});
+      api("/api/editor/op", { method: "POST", body: JSON.stringify({ map_id: state.map_id, op: "cursor", x: Math.round(wx * 10) / 10, z: Math.round(wz * 10) / 10 }) }).catch(() => {});
     }
   });
   window.addEventListener("mouseup", () => {
@@ -1506,23 +1543,31 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
   $("selApplyPos").onclick = () => selectedId && doOp({ op: "move", id: selectedId, x: Number($("selX").value), z: Number($("selZ").value) });
   $("selDel").onclick = () => { if (selectedId) { const id = selectedId; selectedId = null; doOp({ op: "delete", id }); } };
   $("syncRoomBtn").onclick = async () => {
+    if (!isMapReady()) return;
+    const targetMid = state.map_id;
     try {
-      const r = await api("/api/editor/sync_room", { method: "POST", body: JSON.stringify({ map_id: curMapId }) });
+      const r = await api("/api/editor/sync_room", { method: "POST", body: JSON.stringify({ map_id: targetMid }) });
       toast(r.message || "已同步");
     } catch (e) { toast(e.message); }
   };
   $("pubBtn").onclick = async () => {
-    if (!state || curMapId == null) return;
+    if (!isMapReady()) return;
     const syncSame = $("syncOsmChk").checked;
+    const pubMapId = state.map_id;
     const expRev = state.collab_revision;
-    if (!confirm(`确认将当前共享共建布局 (r${expRev}) 发布为全服公共地图` + (syncSame ? "（并同步建筑层到同地形其他模式图）" : "") + "？旧版会自动备份。")) return;
+    const tok = mapLoadToken;
+    if (!confirm(`确认将地图 #${pubMapId} 的当前共享共建布局 (r${expRev}) 发布为全服公共地图` + (syncSame ? "（并同步建筑层到同地形其他模式图）" : "") + "？旧版会自动备份。")) return;
+    if (tok !== mapLoadToken || !isMapReady() || state.map_id !== pubMapId || state.collab_revision !== expRev) {
+      toast("地图已切换或共享版本已更新，已取消本次发布");
+      return;
+    }
     try {
       const r = await api("/api/editor/publish", {
         method: "POST",
-        body: JSON.stringify({ map_id: curMapId, sync_same_osm: syncSame, expected_collab_revision: expRev }),
+        body: JSON.stringify({ map_id: pubMapId, sync_same_osm: syncSame, expected_collab_revision: expRev }),
       });
       toast(r.message || "发布成功");
-      await loadMap(curMapId, false);
+      if (tok === mapLoadToken && curMapId === pubMapId) await loadMap(pubMapId, false);
     } catch (e) { toast(e.message); }
   };
   $("logoutBtn").onclick = async () => {
@@ -1545,15 +1590,13 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
 
   // Poll shared state every 1.8s so multiple players see each other's changes in real time
   setInterval(async () => {
-    if (!sess || curMapId == null || draggingId != null || opInFlight > 0) return;
-    const targetMid = curMapId;
+    if (!isMapReady() || draggingId != null || opInFlight > 0) return;
+    const targetMid = state.map_id;
     const tok = mapLoadToken;
     try {
       const fresh = await api("/api/editor/state?map_id=" + targetMid);
-      if (tok !== mapLoadToken || curMapId !== targetMid || draggingId != null || opInFlight > 0) return;
-      if (state && state.map_id === fresh.map_id && fresh.collab_revision < state.collab_revision) return;
-      state = fresh;
-      renderSidebars();
+      if (draggingId != null || opInFlight > 0) return;
+      applyFreshState(fresh, tok, targetMid);
     } catch {}
   }, 1800);
 

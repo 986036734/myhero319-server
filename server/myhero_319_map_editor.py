@@ -314,9 +314,16 @@ class MapLayoutStore319:
 
     def load_draft(self, account: str, map_id: int, osm_file: str) -> dict[str, Any] | None:
         p = self.draft_path_for(account, map_id, osm_file)
-        if not p.is_file():
-            return None
-        return json.loads(p.read_text(encoding="utf-8"))
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+        # Read-only legacy fallback: support pre-v2 personal drafts under `drafts/<acct>/` ONLY when scope == "draft"
+        stem = Path(osm_file).stem or f"map{map_id}"
+        legacy = self.drafts_directory / _safe_account_dir(account) / f"{stem}_id{map_id}.json"
+        if legacy.is_file():
+            data = json.loads(legacy.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("scope") == "draft":
+                return data
+        return None
 
     @staticmethod
     def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
@@ -456,16 +463,40 @@ class MapLayoutStore319:
         return p
 
     def collab_path_for(self, map_id: int, osm_file: str) -> Path:
+        """Return isolated dot-prefixed shared collab path (cannot collide with any `[A-Za-z0-9_]` account name)."""
         stem = Path(osm_file).stem or f"map{map_id}"
-        cdir = self.drafts_directory / "collab"
+        cdir = self.drafts_directory / ".shared_collab"
         cdir.mkdir(parents=True, exist_ok=True)
         return cdir / f"{stem}_id{map_id}.json"
 
+    def _maybe_migrate_legacy_collab(self, target: Path, map_id: int, osm_file: str) -> None:
+        """One-time safe migration from legacy `drafts/_collab` or `drafts/collab` ONLY when `scope == 'collab'`."""
+        if target.is_file():
+            return
+        stem = Path(osm_file).stem or f"map{map_id}"
+        fname = f"{stem}_id{map_id}.json"
+        for legacy_dir in ("_collab", "collab"):
+            cand = self.drafts_directory / legacy_dir / fname
+            if not cand.is_file():
+                continue
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(data, dict) and data.get("scope") == "collab" and isinstance(data.get("entities"), list):
+                self._atomic_write_json(target, data)
+                return
+
     def load_collab(self, map_id: int, osm_file: str) -> dict[str, Any] | None:
         p = self.collab_path_for(map_id, osm_file)
-        if not p.is_file():
+        with self._map_file_lock(p):
+            self._maybe_migrate_legacy_collab(p, map_id, osm_file)
+            if not p.is_file():
+                return None
+            data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("scope") != "collab":
             return None
-        return json.loads(p.read_text(encoding="utf-8"))
+        return data
 
     def save_collab(
         self,
@@ -480,16 +511,17 @@ class MapLayoutStore319:
         expected_revision: int | None = None,
         create_backup: bool = True,
     ) -> tuple[Path, int]:
-        """Atomically save shared multi-player collaborative map layout under `drafts/collab/`."""
+        """Atomically save shared multi-player collaborative map layout under `drafts/.shared_collab/`."""
         p = self.collab_path_for(map_id, osm_file)
         with self._map_file_lock(p):
+            self._maybe_migrate_legacy_collab(p, map_id, osm_file)
             disk_rev = 0
             contributors: list[str] = []
             existed = p.is_file()
             if existed:
                 try:
                     prev = json.loads(p.read_text(encoding="utf-8"))
-                    if isinstance(prev, dict):
+                    if isinstance(prev, dict) and prev.get("scope") == "collab":
                         raw_rev = prev.get("revision", 0)
                         if isinstance(raw_rev, int) and not isinstance(raw_rev, bool):
                             disk_rev = raw_rev
@@ -502,10 +534,10 @@ class MapLayoutStore319:
                     f"共享协作草稿已被队友更新 (当前 r{disk_rev} != 预期 r{expected_revision})，请先刷新后再提交"
                 )
             if existed and create_backup:
-                    bak_dir = p.parent / ".backups"
-                    bak_dir.mkdir(parents=True, exist_ok=True)
-                    bak_path = bak_dir / f"{p.stem}_r{disk_rev}_{int(time.time())}_{uuid.uuid4().hex[:8]}.json.bak"
-                    bak_path.write_bytes(p.read_bytes())
+                bak_dir = p.parent / ".backups"
+                bak_dir.mkdir(parents=True, exist_ok=True)
+                bak_path = bak_dir / f"{p.stem}_r{disk_rev}_{int(time.time())}_{uuid.uuid4().hex[:8]}.json.bak"
+                bak_path.write_bytes(p.read_bytes())
             acct_s = str(account)
             if acct_s and acct_s not in contributors:
                 contributors.append(acct_s)
@@ -531,48 +563,60 @@ class MapLayoutStore319:
         return p, new_rev
 
     def collab_summary(self, map_id: int, osm_file: str) -> dict[str, Any] | None:
-        p = self.collab_path_for(map_id, osm_file)
-        if not p.is_file():
-            return None
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or not isinstance(data.get("entities"), list):
-                return None
-            ents = data["entities"]
-            b_cnt = sum(1 for e in ents if isinstance(e, dict) and str(e.get("kind", "")) in BUILDING_KINDS)
-            return {
-                "revision": int(data.get("revision", 0)) if isinstance(data.get("revision"), int) and not isinstance(data.get("revision"), bool) else 0,
-                "author": str(data.get("author", "")),
-                "contributors": [str(c) for c in data.get("contributors", []) if isinstance(c, str)][:16],
-                "total": len(ents),
-                "buildings": b_cnt,
-                "updated_at": int(data.get("updated_at", int(p.stat().st_mtime))),
-            }
+            data = self.load_collab(map_id, osm_file)
         except Exception:
             return None
+        if not isinstance(data, dict) or data.get("scope") != "collab" or not isinstance(data.get("entities"), list):
+            return None
+        p = self.collab_path_for(map_id, osm_file)
+        ents = data["entities"]
+        b_cnt = sum(1 for e in ents if isinstance(e, dict) and str(e.get("kind", "")) in BUILDING_KINDS)
+        mtime = int(p.stat().st_mtime) if p.is_file() else 0
+        return {
+            "revision": int(data.get("revision", 0)) if isinstance(data.get("revision"), int) and not isinstance(data.get("revision"), bool) else 0,
+            "author": str(data.get("author", "")),
+            "contributors": [str(c) for c in data.get("contributors", []) if isinstance(c, str)][:16],
+            "total": len(ents),
+            "buildings": b_cnt,
+            "updated_at": int(data.get("updated_at", mtime)),
+        }
 
     def list_drafts(self, map_id: int, osm_file: str) -> list[dict[str, Any]]:
-        """List all saved personal player drafts for `(map_id, osm_file)` under isolated `drafts/users/`."""
-        users_dir = self.drafts_directory / "users"
-        if not users_dir.is_dir():
-            return []
+        """List all saved personal player drafts for `(map_id, osm_file)` under `drafts/users/` (+ legacy `scope=='draft'`)."""
         stem = Path(osm_file).stem.lower()
         target_name = f"{stem}_id{map_id}.json"
+        seen_cf: set[str] = set()
         out: list[dict[str, Any]] = []
-        for acct_dir in sorted(users_dir.iterdir()):
-            if not acct_dir.is_dir() or acct_dir.name.startswith("."):
-                continue
+        scan_dirs: list[Path] = []
+        users_dir = self.drafts_directory / "users"
+        if users_dir.is_dir():
+            scan_dirs.extend(sorted(d for d in users_dir.iterdir() if d.is_dir() and not d.name.startswith(".")))
+        if self.drafts_directory.is_dir():
+            scan_dirs.extend(
+                sorted(
+                    d for d in self.drafts_directory.iterdir()
+                    if d.is_dir() and not d.name.startswith(".") and d.name != "users"
+                )
+            )
+        for acct_dir in scan_dirs:
             p = acct_dir / target_name
             if not p.is_file():
                 continue
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or data.get("scope") != "draft":
+                    continue
                 ents = data.get("entities", [])
                 if not isinstance(ents, list):
                     continue
+                acct_name = str(data.get("author") or acct_dir.name)
+                if acct_name.casefold() in seen_cf:
+                    continue
+                seen_cf.add(acct_name.casefold())
                 b_cnt = sum(1 for e in ents if isinstance(e, dict) and str(e.get("kind", "")) in BUILDING_KINDS)
                 out.append({
-                    "account": str(data.get("author") or acct_dir.name),
+                    "account": acct_name,
                     "total": len(ents),
                     "buildings": b_cnt,
                     "mtime": int(p.stat().st_mtime),
@@ -1388,11 +1432,16 @@ class AdminMapEditor319:
 
         if sub == "clearb":
             prev_building_specs = [s.to_dict() for s in self._blueprint_specs(world) if s.kind in BUILDING_KINDS]
+            prev_collab_rev = int(getattr(world, "collab_revision", 0))
             count, frames = world.editor_clear_buildings()
             if count > 0 and prev_building_specs:
                 seq = self._bump_seq(world)
                 self._clear_room_undo(world, keep_account=account)
-                self._push_undo(world, {"op": "restore_buildings", "specs": prev_building_specs, "expected_seq": seq}, account=account)
+                self._push_undo(
+                    world,
+                    {"op": "restore_buildings", "specs": prev_building_specs, "expected_seq": seq, "prev_collab_revision": prev_collab_rev},
+                    account=account,
+                )
             saved_tip = ""
             if self._autosave_enabled(world, account):
                 try:
@@ -1407,10 +1456,15 @@ class AdminMapEditor319:
 
         if sub == "clear":
             prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
+            prev_collab_rev = int(getattr(world, "collab_revision", 0))
             count, frames = world.editor_clear_all()
             seq = self._bump_seq(world)
             self._clear_room_undo(world, keep_account=account)
-            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs, "expected_seq": seq}, account=account)
+            self._push_undo(
+                world,
+                {"op": "restore_clear", "specs": prev_specs, "expected_seq": seq, "prev_collab_revision": prev_collab_rev},
+                account=account,
+            )
             saved_tip = ""
             if self._autosave_enabled(world, account):
                 try:
@@ -1475,6 +1529,8 @@ class AdminMapEditor319:
             stack.pop()
             self._bump_seq(world)
             if op in ("restore_clear", "restore_buildings"):
+                if "prev_collab_revision" in action:
+                    setattr(world, "collab_revision", int(action["prev_collab_revision"]))
                 self._clear_room_undo(world, keep_account=account)
             if self._autosave_enabled(world, account):
                 try:
@@ -1530,6 +1586,7 @@ class AdminMapEditor319:
             except ValueError as exc:
                 return f"[地图编辑器] 共享协作草稿校验失败，已拒绝加载（现场未修改）：{exc}", []
             prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
+            prev_collab_rev = int(getattr(world, "collab_revision", 0))
             try:
                 frames = world.editor_restore_snapshot(validated_entities)
             except (ValueError, TypeError, KeyError, OverflowError, Exception) as exc:
@@ -1538,7 +1595,11 @@ class AdminMapEditor319:
             setattr(world, "collab_revision", raw_rev if (isinstance(raw_rev, int) and not isinstance(raw_rev, bool)) else 0)
             seq = self._bump_seq(world)
             self._clear_room_undo(world, keep_account=account)
-            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs, "expected_seq": seq}, account=account)
+            self._push_undo(
+                world,
+                {"op": "restore_clear", "specs": prev_specs, "expected_seq": seq, "prev_collab_revision": prev_collab_rev},
+                account=account,
+            )
             return (
                 f"[地图编辑器] 已加载共享协作草稿 (r{draft.get('revision', 0)}，最近提交:{draft.get('author', '')})，当前实体数={len(world.npcs)}",
                 frames,
@@ -1569,10 +1630,9 @@ class AdminMapEditor319:
             if added_ids:
                 self._push_undo(world, {"op": "delete_many", "npc_ids": added_ids}, account=account)
                 self._bump_seq(world)
-            if src_low in ("共享", "collab", "shared"):
-                raw_rev = draft.get("revision", 0)
-                if isinstance(raw_rev, int) and not isinstance(raw_rev, bool):
-                    setattr(world, "collab_revision", max(int(getattr(world, "collab_revision", 0)), raw_rev))
+            # Note: incremental merge ONLY appends missing buildings and never reconciles deletions,
+            # so `world.collab_revision` intentionally stays at its prior baseline (use `/ed 加载共享`
+            # to adopt the full shared baseline, or `/ed 提交 force` to override consciously).
             return (
                 f"[地图编辑器] 已从 {src_label} 合并新增 {len(added_ids)} 座建筑（自动跳过 {skipped_dup} 座重复位置），可 /ed 撤销 还原。",
                 frames,
@@ -1644,13 +1704,18 @@ class AdminMapEditor319:
             except ValueError as exc:
                 return f"[地图编辑器] 草稿校验失败，已拒绝加载（现场未修改）：{exc}", []
             prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
+            prev_collab_rev = int(getattr(world, "collab_revision", 0))
             try:
                 frames = world.editor_restore_snapshot(validated_entities)
             except (ValueError, TypeError, KeyError, OverflowError, Exception) as exc:
                 return f"[地图编辑器] 草稿实体构建/编码失败，已拒绝加载（现场未修改）：{exc}", []
             seq = self._bump_seq(world)
             self._clear_room_undo(world, keep_account=account)
-            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs, "expected_seq": seq}, account=account)
+            self._push_undo(
+                world,
+                {"op": "restore_clear", "specs": prev_specs, "expected_seq": seq, "prev_collab_revision": prev_collab_rev},
+                account=account,
+            )
             return f"[地图编辑器] 已加载账号 {target_acct} 的草稿布局，当前实体数={len(world.npcs)}", frames
 
         if sub == "reload":

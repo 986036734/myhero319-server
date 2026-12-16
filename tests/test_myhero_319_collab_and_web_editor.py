@@ -492,6 +492,29 @@ class CollabAndWebEditor319Test(unittest.IsolatedAsyncioTestCase):
         _, st_after_stale = sb.request("GET", "/api/editor/state?map_id=3")
         self.assertTrue(any(e["id"] == b2_id for e in st_after_stale["entities"]))
 
+        # P1-3a (merge-after-delete): load rN -> Web deletes entity (rN+1) -> in-game `/ed 合并草稿 共享` MUST NOT advance collab_revision!
+        rep_lc = self.gw.rooms319.handle_editor_chat(sess_a, "/ed 加载共享")
+        self.assertIn("已加载共享协作草稿", rep_lc)
+        loaded_rev = world.collab_revision
+        self.assertEqual(loaded_rev, st_after_stale["collab_revision"])
+        self.assertEqual(sb.request("POST", "/api/editor/op", {"map_id": 3, "op": "delete", "id": b2_id})[0], 200)
+        self.gw.rooms319.handle_editor_chat(sess_a, "/ed 合并草稿 共享")
+        self.assertEqual(world.collab_revision, loaded_rev)
+        rep_sub_after_merge = self.gw.rooms319.handle_editor_chat(sess_a, "/ed 提交")
+        self.assertIn("共享提交被拒", rep_sub_after_merge)
+        _, st_still_del = sb.request("GET", "/api/editor/state?map_id=3")
+        self.assertFalse(any(e["id"] == b2_id for e in st_still_del["entities"]))
+
+        # P1-3b (loadcollab -> undo): undoing `/ed 加载共享` MUST revert `world.collab_revision` so stale `/ed 提交` is still rejected!
+        world.collab_revision = 0
+        self.gw.rooms319.handle_editor_chat(sess_a, "/ed 加载共享")
+        self.assertEqual(world.collab_revision, st_still_del["collab_revision"])
+        rep_undo_lc = self.gw.rooms319.handle_editor_chat(sess_a, "/ed 撤销")
+        self.assertIn("已撤销", rep_undo_lc)
+        self.assertEqual(world.collab_revision, 0)
+        rep_sub_after_undo = self.gw.rooms319.handle_editor_chat(sess_a, "/ed 提交")
+        self.assertIn("共享提交被拒", rep_sub_after_undo)
+
         # P1-6: Account named `_collab` saving personal draft MUST NOT collide with shared collab file!
         store = self.gw.rooms319.layout_store
         p_personal = store.draft_path_for("_collab", 3, "huangjincheng.osm")
@@ -500,7 +523,34 @@ class CollabAndWebEditor319Test(unittest.IsolatedAsyncioTestCase):
         store.save_draft("_collab", 3, "黄金城", "huangjincheng.osm", 1, [])
         shared_data = json.loads(p_shared.read_text(encoding="utf-8"))
         self.assertEqual(shared_data.get("scope"), "collab")
-        self.assertTrue(any(e["id"] == b2_id for e in shared_data["entities"]))
+
+        # P1-6b: Legacy personal draft at `drafts/collab/miwusenlin_id1.json` (scope='draft') MUST NOT hijack collab view!
+        legacy_personal_dir = store.drafts_directory / "collab"
+        legacy_personal_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_personal_dir / "miwusenlin_id1.json").write_text(
+            json.dumps({"schema_version": 2, "scope": "draft", "revision": 1, "author": "collab", "map_id": 1, "entities": []}),
+            encoding="utf-8",
+        )
+        self.assertIsNone(store.load_collab(1, "miwusenlin.osm"))
+        self.assertIsNone(store.collab_summary(1, "miwusenlin.osm"))
+        leg_draft = store.load_draft("collab", 1, "miwusenlin.osm")
+        self.assertIsNotNone(leg_draft)
+        self.assertEqual(leg_draft.get("scope"), "draft")
+        pub_m1 = json.loads((self.maps_dir / "miwusenlin_id1.json").read_text(encoding="utf-8"))
+        _, st_m1 = sb.request("GET", "/api/editor/state?map_id=1")
+        self.assertEqual(len(st_m1["entities"]), len(pub_m1["entities"]))
+
+        # P1-6c: Legacy shared collab at `drafts/_collab/haizeilaixi_id2000.json` (scope='collab') auto-migrates cleanly!
+        legacy_collab_dir = store.drafts_directory / "_collab"
+        legacy_collab_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_collab_dir / "haizeilaixi_id2000.json").write_text(
+            json.dumps({"schema_version": 2, "scope": "collab", "revision": 4, "author": "old_vet", "map_id": 2000, "entities": []}),
+            encoding="utf-8",
+        )
+        mig = store.load_collab(2000, "haizeilaixi.osm")
+        self.assertIsNotNone(mig)
+        self.assertEqual(mig["revision"], 4)
+        self.assertTrue(store.collab_path_for(2000, "haizeilaixi.osm").is_file())
 
         # P2-1: Peace Mode freezes active burn DoT!
         self.gw.rooms319.handle_editor_chat(sess_a, "/ed 和平 开")
@@ -561,6 +611,138 @@ class CollabAndWebEditor319Test(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status, 403)
         finally:
             conn.close()
+
+    def test_4_frontend_js_out_of_order_writes_and_mid_switch_publish_guard(self) -> None:
+        """Execute real EDITOR_HTML <script> in Node to prove P1-4 & P2-5 async race fixes."""
+        import re
+        import shutil
+        import subprocess
+        from server.myhero_319_web_editor import EDITOR_HTML
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available")
+        m = re.search(r"<script>\s*(.*)\s*</script>", EDITOR_HTML, re.S)
+        self.assertIsNotNone(m)
+        script_body = m.group(1)
+        harness = r"""
+const assert = require("assert");
+const els = {};
+function makeEl(id) {
+  return {
+    id, value: "", textContent: "", checked: true, disabled: false,
+    style: {},
+    classList: { toggle() {} },
+    parentElement: { getBoundingClientRect: () => ({ width: 800, height: 600 }) },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    getContext: () => ({
+      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() {}, setLineDash() {}, fillRect() {}, strokeRect() {}, arc() {}, fill() {},
+      closePath() {}, fillText() {}, save() {}, restore() {},
+    }),
+    addEventListener() {},
+    querySelectorAll: () => [],
+    appendChild() {}, append() {},
+  };
+}
+const getEl = id => (els[id] = els[id] || makeEl(id));
+global.document = {
+  getElementById: getEl,
+  createElement: () => makeEl("dyn"),
+  activeElement: null,
+};
+global.window = { devicePixelRatio: 1, addEventListener() {} };
+global.confirm = () => true;
+global.setInterval = () => 0;
+
+function mkState(mapId, rev) {
+  return {
+    map_id: mapId, map_name: "M" + mapId, osm_file: "x.osm", mode_type: 1, mode_name: "夺旗",
+    public_revision: 1, collab_revision: rev, last_author: "a",
+    camp_anchors: {}, entities: [],
+    geometry: { waters: [], shapes: [], starts: [], bounds: { min_x: -50, max_x: 50, min_z: -50, max_z: 50 } },
+    presence: [], live_players: [], recent_log: [], my_undo_depth: 1,
+    can_publish: true, palette: [], max_entities: 128,
+  };
+}
+function deferred() {
+  let res;
+  const p = new Promise(r => { res = r; });
+  return { p, resolve: v => res({ ok: true, status: 200, json: async () => v }) };
+}
+
+const opResolvers = [];
+let map503Def = null;
+const publishCalls = [];
+
+global.fetch = (url, opts = {}) => {
+  if (url === "/api/editor/me") {
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ account: "986036734", csrf: "tok", can_publish: true }) });
+  }
+  if (url === "/api/editor/maps") {
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ maps: [
+      { map_id: 3, map_name: "黄金城", mode_name: "夺旗", collab_buildings: 0, online_editors: 1 },
+      { map_id: 503, map_name: "黄金城团队", mode_name: "团队", collab_buildings: 0, online_editors: 1 },
+    ] }) });
+  }
+  if (url === "/api/editor/state?map_id=3") {
+    return Promise.resolve({ ok: true, status: 200, json: async () => mkState(3, 2) });
+  }
+  if (url === "/api/editor/state?map_id=503") {
+    if (!map503Def) {
+      map503Def = deferred();
+      return map503Def.p;
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => mkState(503, 7) });
+  }
+  if (url === "/api/editor/op") {
+    const d = deferred();
+    opResolvers.push(d);
+    return d.p;
+  }
+  if (url === "/api/editor/publish") {
+    publishCalls.push(JSON.parse(opts.body));
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, message: "ok" }) });
+  }
+  throw new Error("unexpected url: " + url);
+};
+""" + "\n" + script_body + r"""
+(async () => {
+  // Wait for boot -> Map 3 loaded at r2
+  await new Promise(r => setTimeout(r, 30));
+  assert.strictEqual(els.revBadge.textContent, "共享 r2 / 公共 r1");
+
+  // Scenario 1 (P2-5): Two concurrent write ops on Map 3 -> r3 resolves BEFORE r2 -> UI MUST NOT roll back to r2!
+  const p1 = els.undoBtn.onclick();
+  const p2 = els.undoBtn.onclick();
+  assert.strictEqual(opResolvers.length, 2);
+  opResolvers[1].resolve(mkState(3, 3));
+  await p2;
+  assert.strictEqual(els.revBadge.textContent, "共享 r3 / 公共 r1");
+  opResolvers[0].resolve(mkState(3, 2));
+  await p1;
+  assert.strictEqual(els.revBadge.textContent, "共享 r3 / 公共 r1");
+
+  // Scenario 2 (P1-4): Switch Map 3 -> Map 503; while Map 503 load is pending, click Publish -> MUST send ZERO publish requests!
+  const loadP = els.mapSel.onchange({ target: { value: "503" } });
+  assert.strictEqual(els.pubBtn.disabled, true);
+  await els.pubBtn.onclick();
+  assert.strictEqual(publishCalls.length, 0);
+
+  // Once Map 503 finishes loading at r7, Publish sends exact {map_id: 503, expected_collab_revision: 7}!
+  map503Def.resolve(mkState(503, 7));
+  await loadP;
+  assert.strictEqual(els.pubBtn.disabled, false);
+  await els.pubBtn.onclick();
+  assert.strictEqual(publishCalls.length, 1);
+  assert.strictEqual(publishCalls[0].map_id, 503);
+  assert.strictEqual(publishCalls[0].expected_collab_revision, 7);
+  console.log("JS_RACE_GUARDS_OK");
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        self.assertIn("JS_RACE_GUARDS_OK", proc.stdout)
 
 
 if __name__ == "__main__":
