@@ -306,10 +306,15 @@ class MapEditorV2AndClearedMapsTest(unittest.IsolatedAsyncioTestCase):
             # P1-4: Mirrored pair undo (`delete_many`) with error injected on 2nd tower MUST leave BOTH towers intact!
             c4 = BattleCombat319(3, "huangjincheng.osm", {1: 1}, {1: (-20.0, 10.0, 0.0)}, mode_type=1)
             w4 = BattleWorld319(3, "maya", "huangjincheng.osm", 1, c4, layout_store=None)
-            # P2-2: Invalid mirror arg rejected without toggling
-            rep_badm, _ = editor.handle_command("986036734", 1, "/ed 镜像 xxx", w4, (-20.0, 10.0, 0.0))
-            self.assertIn("参数无效", rep_badm)
-            self.assertFalse(editor._mirror_enabled(w4))
+            # P2-2: Invalid OR extra trailing mirror/autosave args rejected without toggling
+            for bad_m in ("/ed 镜像 xxx", "/ed 镜像 on xxx"):
+                rep_badm, _ = editor.handle_command("986036734", 1, bad_m, w4, (-20.0, 10.0, 0.0))
+                self.assertIn("参数", rep_badm)
+                self.assertFalse(editor._mirror_enabled(w4))
+            for bad_a in ("/ed autosave xxx", "/ed autosave on xxx"):
+                rep_bada, _ = editor.handle_command("986036734", 1, bad_a, w4, (-20.0, 10.0, 0.0))
+                self.assertIn("参数", rep_bada)
+                self.assertFalse(editor._autosave_enabled(w4))
             editor.handle_command("986036734", 1, "/ed 镜像 开", w4, (-20.0, 10.0, 0.0))
             editor.handle_command("986036734", 1, "/ed 放 塔", w4, (-20.0, 10.0, 0.0))
             ids_before = sorted(w4.npcs.keys())
@@ -352,6 +357,23 @@ class MapEditorV2AndClearedMapsTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("已发布", rep_ps)
             self.assertIn("失败 1 张", rep_ps)
             self.assertIn("huangjincheng_id503.json", rep_ps)
+
+            # P2-3 (malformed sibling JSON: root=[], revision="bad", entities=null) MUST record failed & still sync next sibling!
+            for bad_sib_text in (
+                "[]",
+                json.dumps({"osm_file": "huangjincheng.osm", "revision": "bad", "entities": []}),
+                json.dumps({"osm_file": "huangjincheng.osm", "revision": 1, "entities": None}),
+            ):
+                (maps_dir / "huangjincheng_id503.json").write_text(bad_sib_text, encoding="utf-8")
+                (maps_dir / "huangjincheng_id808.json").write_text(
+                    json.dumps({"schema_version": 2, "revision": 1, "map_id": 808, "map_name": "maya808", "osm_file": "huangjincheng.osm", "mode_type": 10, "entities": []}),
+                    encoding="utf-8",
+                )
+                rep_ms, _ = editor.handle_command("986036734", 1, "/ed 发布 force 同图", w4, (0.0, 10.0, 0.0))
+                self.assertIn("失败 1 张", rep_ms)
+                self.assertIn("huangjincheng_id503.json", rep_ms)
+                self.assertIn("huangjincheng_id808.json", rep_ms)
+                self.assertEqual(json.loads((maps_dir / "huangjincheng_id808.json").read_text(encoding="utf-8"))["revision"], 2)
 
     async def test_4_solo_room_extend_timer_via_ed_chat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

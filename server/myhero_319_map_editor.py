@@ -508,16 +508,27 @@ class MapLayoutStore319:
                     except Exception as exc:
                         result["failed"].append(f"{p.name}({exc})")
                         continue
+                    if not isinstance(data, dict):
+                        result["failed"].append(f"{p.name}(根节点非对象)")
+                        continue
                     if str(data.get("osm_file", "")).lower() != osm_file.lower():
                         continue
+                    raw_ents = data.get("entities")
+                    if not isinstance(raw_ents, list):
+                        result["failed"].append(f"{p.name}(entities非列表)")
+                        continue
+                    raw_rev = data.get("revision", 0)
+                    if isinstance(raw_rev, bool) or not isinstance(raw_rev, int):
+                        result["failed"].append(f"{p.name}(revision非法)")
+                        continue
                     kept = [
-                        e for e in data.get("entities", [])
+                        e for e in raw_ents
                         if isinstance(e, dict) and str(e.get("kind", "")) not in BUILDING_KINDS
                     ]
                     if len(kept) + len(building_specs) > MAX_EDITOR_NPCS:
                         result["skipped"].append(f"{p.name}(超上限)")
                         continue
-                    used_ids = {int(e["id"]) for e in kept if isinstance(e.get("id"), int)}
+                    used_ids = {int(e["id"]) for e in kept if isinstance(e.get("id"), int) and not isinstance(e.get("id"), bool)}
                     next_id = max(used_ids, default=9000) + 1
                     if next_id > 0xFFFFFFFF:
                         next_id = 9500
@@ -533,7 +544,7 @@ class MapLayoutStore319:
                         used_ids.add(cand)
                         d["id"] = cand
                         merged_buildings.append(d)
-                    disk_rev = int(data.get("revision", 0))
+                    disk_rev = raw_rev
                     if create_backup:
                         bak_dir = self.directory / ".backups"
                         bak_dir.mkdir(parents=True, exist_ok=True)
@@ -553,7 +564,7 @@ class MapLayoutStore319:
                     data["entities"] = kept + merged_buildings
                     self._atomic_write_json(p, data)
                     result["updated"].append(p.name)
-            except OSError as exc:
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 result["failed"].append(f"{p.name}({exc})")
         return result
 
@@ -857,6 +868,8 @@ class AdminMapEditor319:
             return f"[地图编辑器] map={world.map_id} 实体数={total} (第{page}/{pages}页): {summary or '空'}", []
 
         if sub == "autosave":
+            if len(parts) > 3:
+                return f"[地图编辑器] 自动保存参数过多：{' '.join(parts[2:])}（请使用 /ed 自动保存 [开/关]）", []
             cur = self._autosave_enabled(world)
             if len(parts) < 3:
                 nxt = not cur
@@ -872,6 +885,8 @@ class AdminMapEditor319:
             return f"[地图编辑器] 本房个人草稿自动保存已{'开启' if nxt else '关闭'}（不影响公共地图）。", []
 
         if sub == "mirrormode":
+            if len(parts) > 3:
+                return f"[地图编辑器] 镜像模式参数过多：{' '.join(parts[2:])}（请使用 /ed 镜像 [开/关]）", []
             cur = self._mirror_enabled(world)
             if len(parts) < 3:
                 nxt = not cur
