@@ -118,6 +118,18 @@ class LevelStore:
             row = db.execute('SELECT exp FROM character_exp WHERE char_id=?', (char_id,)).fetchone()
             return int(row[0]) if row else 0
 
+    @staticmethod
+    def calc_total_exp(level: int, cur_exp: int, level_table: dict[int, dict]) -> int:
+        """Compute cumulative total EXP (`allexp` in UserDataManager.cpp:1785-1790):
+        sum(expNeeded for lv in 1..level-1) + cur_exp.
+        """
+        prior = sum(
+            int(row.get('expNeeded', 0))
+            for lv, row in level_table.items()
+            if 1 <= int(lv) < int(level)
+        )
+        return max(0, prior + max(0, int(cur_exp)))
+
     def add_exp_for_account(
         self,
         account: str,
@@ -125,10 +137,10 @@ class LevelStore:
         level_table: dict[int, dict],
         *,
         max_level: int = 199,
-    ) -> tuple[int, int, int, int]:
+    ) -> tuple[int, int, int, int, int]:
         """Atomically add EXP into the unified SQLite ledger and apply any level-ups.
 
-        Returns `(old_level, new_level, new_exp, next_level_need_exp)`.
+        Returns `(old_level, new_level, new_exp, next_level_need_exp, total_exp)`.
         """
         _level(max_level)
         gain = max(0, int(gain_exp))
@@ -156,4 +168,5 @@ class LevelStore:
             db.execute('UPDATE character_exp SET exp=?, updated_at=? WHERE char_id=?',
                        (new_exp, now_iso, char_id))
             next_need = int(level_table.get(new_lv, {}).get('expNeeded', 99999999))
-            return old_lv, new_lv, new_exp, next_need
+            total_exp = self.calc_total_exp(new_lv, new_exp, level_table)
+            return old_lv, new_lv, new_exp, next_need, total_exp

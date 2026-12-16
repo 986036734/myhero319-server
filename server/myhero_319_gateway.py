@@ -512,10 +512,16 @@ class Game319(gw.GameHandshakeSession):
                 return []
             self._evict_stale_sessions(self.authenticated_account, role.char_id)
             self.selected_character_id = role.char_id
+            cur_exp = 0
+            if self.level_store is not None and self.authenticated_account and hasattr(self.level_store, "get_exp_for_account"):
+                try:
+                    cur_exp = self.level_store.get_exp_for_account(self.authenticated_account)
+                except Exception:
+                    cur_exp = 0
             need = self.rooms319.catalog.levels.get(role.level, {}).get("expNeeded", 0)
             total = sum(row['expNeeded'] for level, row in self.rooms319.catalog.levels.items()
-                        if 1 <= level < role.level)
-            head = [main_character(role, zone, level=role.level, required=need, total_exp=total),
+                        if 1 <= level < role.level) + cur_exp
+            head = [main_character(role, zone, level=role.level, exp=cur_exp, required=need, total_exp=total),
                     self._encode_fight_data_0703(role.char_id), self._wallet_snapshot()]
             if self.p3 is not None:
                 self.p3.notify_presence(role.char_id, True)

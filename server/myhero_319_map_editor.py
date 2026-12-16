@@ -15,6 +15,7 @@ Design & safety boundaries:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, asdict
 import json
 import math
@@ -22,10 +23,21 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import time
 from typing import Any
+import uuid
 
 from server.myhero_319_catalog import default_catalog319
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
 
 DEFAULT_MAPS_DIR = Path(__file__).resolve().parents[1] / "data" / "maps_319"
 DEFAULT_DRAFTS_DIR = Path(__file__).resolve().parents[1] / "data" / "maps_319_drafts"
@@ -118,10 +130,15 @@ CAMP_ALIASES: dict[str, int] = {
     "2": 2, "红": 2, "红方": 2, "red": 2,
 }
 
-# Only designated publishers may overwrite shared public maps (`data/maps_319/*.json`).
-DEFAULT_PUBLISH_ADMINS = frozenset({"admin", "986036734", "p1testa", "test6"})
-# Backwards-compatible alias kept for callers importing DEFAULT_ADMIN_ACCOUNTS
+# Only designated administrators may overwrite shared public maps (`data/maps_319/*.json`).
+# Shared distribution test accounts (`p1testa`/`p1testb`/`p1testc`) MUST NEVER be in this set.
+DEFAULT_PUBLISH_ADMINS = frozenset({"admin"})
 DEFAULT_ADMIN_ACCOUNTS = DEFAULT_PUBLISH_ADMINS
+
+# Canonical NpcBase ID -> preset mapping so numeric `/ed 放 12001` resolves kind="bunker", etc.
+BASE_ID_TO_PRESET: dict[int, dict[str, Any]] = {
+    int(v["base_id"]): v for v in ENTITY_PRESETS.values()
+}
 
 _SAFE_ACCOUNT_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 
@@ -244,6 +261,36 @@ class MapLayoutStore319:
         self._atomic_write_json(p, payload)
         return p
 
+    _thread_locks_guard = threading.Lock()
+    _thread_locks: dict[str, threading.Lock] = {}
+
+    @classmethod
+    @contextmanager
+    def _map_file_lock(cls, target: Path):
+        lock_path = target.parent / f".{target.stem}.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        key = str(lock_path.resolve())
+        with cls._thread_locks_guard:
+            tlock = cls._thread_locks.setdefault(key, threading.Lock())
+        with tlock:
+            with lock_path.open("a+b") as lf:
+                if _fcntl is not None:
+                    _fcntl.flock(lf.fileno(), _fcntl.LOCK_EX)
+                elif _msvcrt is not None:
+                    lf.seek(0)
+                    _msvcrt.locking(lf.fileno(), _msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    if _fcntl is not None:
+                        _fcntl.flock(lf.fileno(), _fcntl.LOCK_UN)
+                    elif _msvcrt is not None:
+                        lf.seek(0)
+                        try:
+                            _msvcrt.locking(lf.fileno(), _msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+
     def save(
         self,
         map_id: int,
@@ -258,37 +305,42 @@ class MapLayoutStore319:
         create_backup: bool = True,
     ) -> Path:
         p = self.path_for(map_id, osm_file)
-        disk_rev = 0
-        if p.is_file():
-            try:
-                disk_rev = int(json.loads(p.read_text(encoding="utf-8")).get("revision", 0))
-            except Exception:
-                disk_rev = 0
-            if expected_revision is not None and disk_rev != expected_revision:
+        with self._map_file_lock(p):
+            disk_rev = 0
+            if p.is_file():
+                try:
+                    disk_rev = int(json.loads(p.read_text(encoding="utf-8")).get("revision", 0))
+                except Exception:
+                    disk_rev = 0
+                if expected_revision is not None and disk_rev != expected_revision:
+                    raise MapLayoutConflictError(
+                        f"公共地图已被更新 (当前磁盘版本 r{disk_rev} != 本房基准版本 r{expected_revision})，请先 /ed 重载 或使用 /ed 发布 force 覆盖"
+                    )
+                if create_backup:
+                    bak_dir = self.directory / ".backups"
+                    bak_dir.mkdir(parents=True, exist_ok=True)
+                    bak_path = bak_dir / f"{p.stem}_r{disk_rev}_{int(time.time())}_{uuid.uuid4().hex[:8]}.json.bak"
+                    bak_path.write_bytes(p.read_bytes())
+            elif expected_revision is not None and expected_revision > 0:
                 raise MapLayoutConflictError(
-                    f"公共地图已被更新 (当前磁盘版本 r{disk_rev} != 本房基准版本 r{expected_revision})，请先 /ed 重载 或使用 /ed 发布 force 覆盖"
+                    f"公共地图文件已丢失或被删除 (预期版本 r{expected_revision})，请使用 /ed 发布 force 确认重建"
                 )
-            if create_backup:
-                bak_dir = self.directory / ".backups"
-                bak_dir.mkdir(parents=True, exist_ok=True)
-                bak_path = bak_dir / f"{p.stem}_r{disk_rev}_{int(time.time())}.json.bak"
-                bak_path.write_bytes(p.read_bytes())
-        payload = {
-            "schema_version": 2,
-            "revision": disk_rev + 1,
-            "author": str(author),
-            "scope": "public",
-            "map_id": map_id,
-            "map_name": map_name,
-            "osm_file": osm_file,
-            "mode_type": mode_type,
-            "provenance": {
-                "dynamic_entities": "[重构版自定] 管理员使用局内地图编辑器 (/ed 发布) 审定并发布的公共坐标",
-            },
-            "camp_anchors": camp_anchors or {},
-            "entities": [e.to_dict() for e in entities],
-        }
-        self._atomic_write_json(p, payload)
+            payload = {
+                "schema_version": 2,
+                "revision": disk_rev + 1,
+                "author": str(author),
+                "scope": "public",
+                "map_id": map_id,
+                "map_name": map_name,
+                "osm_file": osm_file,
+                "mode_type": mode_type,
+                "provenance": {
+                    "dynamic_entities": "[重构版自定] 管理员使用局内地图编辑器 (/ed 发布) 审定并发布的公共坐标",
+                },
+                "camp_anchors": camp_anchors or {},
+                "entities": [e.to_dict() for e in entities],
+            }
+            self._atomic_write_json(p, payload)
         return p
 
 
@@ -433,6 +485,14 @@ class AdminMapEditor319:
         return None
 
     @staticmethod
+    def _validate_coord_pair(x: float, z: float) -> str | None:
+        if not (math.isfinite(x) and math.isfinite(z)):
+            return "[地图编辑器] 坐标无效（存在非有限数值）"
+        if abs(x) > COORD_BOUND or abs(z) > COORD_BOUND:
+            return f"[地图编辑器] 坐标越界（允许范围 ±{COORD_BOUND:.0f}）：({x:.1f}, {z:.1f})"
+        return None
+
+    @staticmethod
     def _parse_coord(token: str, label: str) -> tuple[float | None, str | None]:
         try:
             v = float(token)
@@ -519,7 +579,8 @@ class AdminMapEditor319:
                     bid = int(kind_key)
                     if not (1 <= bid <= 65535) or bid not in self._npc_base_ids():
                         return f"[地图编辑器] 无效的 NpcBase ID：{bid}（不在 3.19 NpcBase.tbl32 中）", []
-                    preset = {"kind": "custom", "base_id": bid, "hp": 500}
+                    # Canonical classification for known NpcBase IDs (e.g. 12001 -> bunker, 12000 -> tower)
+                    preset = BASE_ID_TO_PRESET.get(bid, {"kind": "custom", "base_id": bid, "hp": 500})
                 else:
                     return f"[地图编辑器] 未知类型 {parts[2]}，支持: 工人/炸弹/火法/冰法/牧师/祭祀/弓箭/火枪/战士/骑士/哨塔/碉堡/公主/传送门/大弹簧/树/矿", []
             camp = 0
@@ -538,6 +599,9 @@ class AdminMapEditor319:
                 if err is not None:
                     return err, []
             assert x is not None and z is not None
+            coord_err = self._validate_coord_pair(x, z)
+            if coord_err is not None:
+                return coord_err, []
             npc, frames = world.editor_place_npc(
                 kind=preset["kind"],
                 base_id=preset["base_id"],
@@ -575,6 +639,9 @@ class AdminMapEditor319:
             opp_camp = 2 if last["camp"] == 1 else (1 if last["camp"] == 2 else 0)
             mx = -float(last["x"])
             mz = float(last["z"])
+            coord_err = self._validate_coord_pair(mx, mz)
+            if coord_err is not None:
+                return coord_err, []
             npc, frames = world.editor_place_npc(
                 kind=last["kind"], base_id=last["base_id"], camp=opp_camp,
                 x=mx, y=float(last["y"]), z=mz, hp=int(last["hp"]),
@@ -619,11 +686,21 @@ class AdminMapEditor319:
                 if err is not None:
                     return err, []
             assert x is not None and z is not None
-            old_pos = (old_npc.x, old_npc.y, old_npc.z)
+            coord_err = self._validate_coord_pair(x, z)
+            if coord_err is not None:
+                return coord_err, []
+            old_rt_pos = (old_npc.x, old_npc.y, old_npc.z)
+            old_bp = world.editor_get_blueprint_spec(nid) if hasattr(world, "editor_get_blueprint_spec") else None
+            old_bp_pos = (float(old_bp["x"]), float(old_bp["y"]), float(old_bp["z"])) if old_bp is not None else None
             frames = world.editor_move_npc(nid, x, py, z)
             if not frames:
                 return f"[地图编辑器] 未找到实体 #{nid}", []
-            self._push_undo(world, {"op": "move", "npc_id": nid, "x": old_pos[0], "y": old_pos[1], "z": old_pos[2]})
+            self._push_undo(world, {
+                "op": "move",
+                "npc_id": nid,
+                "rt_pos": old_rt_pos,
+                "bp_pos": old_bp_pos,
+            })
             saved_tip = ""
             if self._autosave_enabled(world):
                 try:
@@ -646,19 +723,22 @@ class AdminMapEditor319:
                 nid = int(target)
             else:
                 return "[地图编辑器] 用法: /ed del <npc_id|near>", []
-            old_spec = world.editor_get_blueprint_spec(nid) if hasattr(world, "editor_get_blueprint_spec") else None
-            if old_spec is None and nid in world.npcs:
-                e = world.npcs[nid]
-                old_spec = MapEntitySpec(
-                    id=e.npc_id, kind=e.kind, base_id=e.base_id, camp=e.camp,
-                    x=round(e.x, 3), y=round(e.y, 3), z=round(e.z, 3),
-                    hp=e.max_hp, weapon_item_id=e.weapon_item_id, pair_id=e.pair_id,
-                ).to_dict()
+            cur_npc = world.npcs.get(nid)
+            if cur_npc is None:
+                return f"[地图编辑器] 未找到实体 #{nid}", []
+            if getattr(cur_npc, "carrier_id", 0):
+                return f"[地图编辑器] 实体 #{nid} 正被玩家携带，无法直接删除，请等待放下后再试。", []
+            old_bp = world.editor_get_blueprint_spec(nid) if hasattr(world, "editor_get_blueprint_spec") else None
+            was_in_blueprint = old_bp is not None
+            old_spec = old_bp if old_bp is not None else MapEntitySpec(
+                id=cur_npc.npc_id, kind=cur_npc.kind, base_id=cur_npc.base_id, camp=cur_npc.camp,
+                x=round(cur_npc.x, 3), y=round(cur_npc.y, 3), z=round(cur_npc.z, 3),
+                hp=cur_npc.max_hp, weapon_item_id=cur_npc.weapon_item_id, pair_id=cur_npc.pair_id,
+            ).to_dict()
             frames = world.editor_delete_npc(nid)
             if not frames:
                 return f"[地图编辑器] 未找到实体 #{nid}", []
-            if old_spec is not None:
-                self._push_undo(world, {"op": "restore_one", "spec": old_spec})
+            self._push_undo(world, {"op": "restore_one", "spec": old_spec, "in_blueprint": was_in_blueprint})
             saved_tip = ""
             if self._autosave_enabled(world):
                 try:
@@ -694,10 +774,16 @@ class AdminMapEditor319:
             if op == "delete":
                 frames = world.editor_delete_npc(int(action["npc_id"]))
             elif op == "move":
-                frames = world.editor_move_npc(int(action["npc_id"]), float(action["x"]), float(action["y"]), float(action["z"]))
+                rx, ry, rz = action["rt_pos"]
+                bp_pos = action.get("bp_pos")
+                frames = world.editor_move_npc(
+                    int(action["npc_id"]), float(rx), float(ry), float(rz),
+                    blueprint_pos=tuple(bp_pos) if bp_pos is not None else None,
+                    update_blueprint=(bp_pos is not None),
+                )
             elif op == "restore_one":
                 if hasattr(world, "editor_restore_one"):
-                    frames = world.editor_restore_one(action["spec"])
+                    frames = world.editor_restore_one(action["spec"], add_to_blueprint=bool(action.get("in_blueprint", True)))
                 else:
                     frames = world.editor_restore_snapshot([action["spec"]])
             elif op == "restore_clear":
@@ -746,9 +832,16 @@ class AdminMapEditor319:
             draft = self.store.load_draft(target_acct, world.map_id, world.osm_file)
             if draft is None:
                 return f"[地图编辑器] 未找到账号 {target_acct} 在当前地图的草稿布局。", []
+            draft_entities = draft.get("entities", [])
+            if len(draft_entities) > MAX_EDITOR_NPCS:
+                return f"[地图编辑器] 草稿实体数 ({len(draft_entities)}) 超过上限 ({MAX_EDITOR_NPCS})，已拒绝加载。", []
+            for ent in draft_entities:
+                ce = self._validate_coord_pair(float(ent.get("x", 0.0)), float(ent.get("z", 0.0)))
+                if ce is not None:
+                    return f"[地图编辑器] 草稿包含非法坐标，已拒绝加载：{ce}", []
             prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
             self._push_undo(world, {"op": "restore_clear", "specs": prev_specs})
-            frames = world.editor_restore_snapshot(draft.get("entities", []))
+            frames = world.editor_restore_snapshot(draft_entities)
             return f"[地图编辑器] 已加载账号 {target_acct} 的草稿布局，当前实体数={len(world.npcs)}", frames
 
         if sub == "reload":

@@ -553,7 +553,11 @@ class Rooms319:
             if now >= settings.current.deadline:
                 if self.full_p5_world and settings.current.world is not None and not settings.current.world.finished and settings.current.started_ms:
                     w = settings.current.world
-                    win_camp = 1 if w.camp_scores.get(1, 0) >= w.camp_scores.get(2, 0) else 2
+                    if w.mode_type in (15, 16):
+                        # Expedition timeout without clearing all waves = co-op defeat (monster camp 2 wins)
+                        win_camp = 2
+                    else:
+                        win_camp = 1 if w.camp_scores.get(1, 0) >= w.camp_scores.get(2, 0) else 2
                     self._trigger_settlement(room, settings, win_camp, now)
                 else:
                     self._return(room, settings)
@@ -922,7 +926,7 @@ class Rooms319:
                 bc = world.handle_throw_start(cid, payload)
                 return self._broadcast_battle(room, bc, {}, exclude=cid)
             if key == b'\x04\x13' and len(payload) == 20:
-                bc, won = world.handle_throw_end(cid, payload)
+                bc, won = world.handle_throw_end(cid, payload, actor_pos=settings.current.positions.get(cid))
                 out = self._broadcast_battle(room, bc, {}, exclude=cid)
                 if won:
                     out.extend(self._trigger_settlement(room, settings, world.win_camp, exclude=cid))
@@ -933,7 +937,9 @@ class Rooms319:
                 return self._broadcast_battle(room, bc, {}, exclude=cid)
             if key == b'\x04\x3e' and len(payload) == 19:
                 _otype, _oid, dx, dz, dest_npc = struct.unpack_from('<BIffI', payload, 2)
-                bc, won = world.handle_putdown_end(cid, dx, dz, dest_npc)
+                bc, won = world.handle_putdown_end(
+                    cid, dx, dz, dest_npc, actor_pos=settings.current.positions.get(cid)
+                )
                 out = self._broadcast_battle(room, bc, {}, exclude=cid)
                 if won:
                     out.extend(self._trigger_settlement(room, settings, world.win_camp, exclude=cid))
@@ -1016,6 +1022,7 @@ class Rooms319:
                 or session.postauth_machine.phase != PHASE.PREPARE_ROOM):
             return []
         raw = payload[2:]
+        prev_mode = room.game_mode
         try:
             live_lv = self._live_level(session)
             settings.levels[cid] = live_lv
@@ -1032,8 +1039,16 @@ class Rooms319:
         settings.raw = raw
         notices = [b'\x0e\x12' + raw]
         # Clear non-host ready flags when map/mode changes so guests re-confirm on the new map.
-        # In Expedition co-op (15, 16) unify all players to camp 1; otherwise ensure valid Blue(1)/Red(2) camp.
+        # In Expedition co-op (15, 16) unify all players to camp 1; when switching FROM co-op back to PvP,
+        # rebalance players evenly across Blue(1)/Red(2) so PvP never stays all-Blue.
+        was_coop_pve = prev_mode in (15, 16)
         is_coop_pve = updated.game_mode in (15, 16)
+        if was_coop_pve and not is_coop_pve:
+            for idx, player in enumerate(updated.players):
+                new_camp = 1 if (idx % 2 == 0) else 2
+                if settings.camps.get(player.char_id) != new_camp:
+                    settings.camps[player.char_id] = new_camp
+                    notices.append(struct.pack('<BBIB', 14, 0x28, player.char_id, new_camp))
         counts = Counter(c for c in settings.camps.values() if c in (1, 2))
         for player in updated.players:
             if is_coop_pve:

@@ -262,13 +262,21 @@ class P4CombatReconnect319Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(hp_frames), 1)
         self.assertEqual(struct.unpack_from("<I", hp_frames[0], 10)[0], 63)
 
-        # 3. Kill-me (0e/77) -> die + relive options -> relive (08/05) restores full HP
+        # 3. Kill-me (0e/77) -> die + relive options -> early relive (08/05) rejected -> after countdown relive restores full HP
         await b_re.send(b"\x0e\x77")
         die_res = await self._collect_until_ping(b_re)
         self.assertIn("0415", [f[:2].hex() for f in die_res])
         self.assertIn("080c", [f[:2].hex() for f in die_res])
         self.assertFalse(combat.combatants[b_id].alive)
 
+        # Early manual 08/05 before dead_until must NOT skip countdown!
+        await b_re.send(struct.pack("<BBB", 8, 5, 1))
+        early_res = await self._collect_until_ping(b_re)
+        self.assertFalse(combat.combatants[b_id].alive)
+        self.assertNotIn("0809", [f[:2].hex() for f in early_res])
+
+        # Once countdown completes, manual 08/05 revives with full HP
+        combat.combatants[b_id].dead_until = time.monotonic() - 0.1
         await b_re.send(struct.pack("<BBB", 8, 5, 1))
         rel_res = await self._collect_until_ping(b_re)
         self.assertIn("0809", [f[:2].hex() for f in rel_res])

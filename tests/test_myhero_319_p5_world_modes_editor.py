@@ -176,7 +176,9 @@ class P5WorldModesEditor319Test(unittest.IsolatedAsyncioTestCase):
         carry_ore_frames = await self._collect_until_ping(b_cli)
         self.assertTrue(any(f[:2] == b"\x04\x1f" for f in carry_ore_frames))
         self.assertLess(combat.combatants[b_id].move_speed, spd_before_ore)
-        await b_cli.send(struct.pack("<BBBIffI", 4, 0x3E, 3, ore_drop.item_id, 76.0, -24.0, 9111))
+        bld9111 = world.npcs[9111]
+        settings.current.positions[b_id] = (bld9111.x, bld9111.y, bld9111.z)
+        await b_cli.send(struct.pack("<BBBIffI", 4, 0x3E, 3, ore_drop.item_id, bld9111.x, bld9111.z, 9111))
         deliv_frames = await self._collect_until_ping(b_cli)
         self.assertTrue(any(f[:2] == b"\x0e\x0d" and struct.unpack_from("<I", f, 2)[0] == 1 for f in deliv_frames))
         self.assertEqual(world.camp_mineral[2], 1)

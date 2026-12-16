@@ -197,9 +197,11 @@ async def run_server(args) -> None:
             gateway.account_store.enable_native(acc, pwd)
             logging.info("Verified existing test account: %s", acc)
 
-    # Authorize registered accounts for in-room `/ed` editing & personal drafts (public publish stays admin-only)
+    # Authorize registered accounts for in-room `/ed` editing & personal drafts.
+    # Public map publish (`/ed 发布`) is STRICTLY restricted to explicit --publish-admin accounts (NEVER shared test accounts!).
     gateway.rooms319.map_editor.allow_all_registered = True
     gateway.rooms319.map_editor.default_auto_save = False
+    gateway.rooms319.map_editor.publish_admins = {a.casefold() for a in args.publish_admin if a}
     try:
         import sqlite3
         with sqlite3.connect(db_path) as _db:
@@ -255,6 +257,7 @@ def main() -> None:
     parser.add_argument("--verbose-movement-logs", action="store_true", default=False)
     parser.add_argument("--invite-only", action="store_true", default=False)
     parser.add_argument("--seed-account", action="append", default=[])
+    parser.add_argument("--publish-admin", action="append", default=["986036734"])
     args = parser.parse_args()
     handlers: list[logging.Handler] = []
     if args.log_file:

@@ -66,9 +66,9 @@ class BatchCCombatModes319Test(unittest.IsolatedAsyncioTestCase):
         init_suites = combat.initial_suite_status_frames()
         self.assertGreaterEqual(len(init_suites), 5)
 
-        # Captain America (3030): revive gives 6s invincibility (Status 8) + timed 3031 haste!
+        # Captain America (3030): revive after countdown gives 6s invincibility (Status 8) + timed 3031 haste!
         combat.handle_suicide(1, allow_during_invincible=True)
-        rev1, _ = combat.handle_relive(1)
+        rev1, _ = combat.handle_relive(1, now=combat.combatants[1].dead_until + 0.1)
         inv_frame = next(f for f in rev1 if f[:2] == b"\x08\x12" and struct.unpack_from("<H", f, 7)[0] == STATUS_REVIVE_INVINCIBLE)
         self.assertEqual(struct.unpack_from("<H", inv_frame, 14)[0], 6)
         self.assertTrue(any(f[:2] == b"\x08\x12" and struct.unpack_from("<H", f, 7)[0] == 3031 for f in rev1))

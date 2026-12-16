@@ -233,19 +233,24 @@ class P6Store319:
                 })
         return updated
 
-    def turn_in_quest(self, char_id: int, quest_id: int) -> dict[str, Any] | None:
+    def turn_in_quest(self, char_id: int, quest_id: int, *, day_key: str | None = None) -> dict[str, Any] | None:
+        day = day_key or _utc_day()
         with self._connect() as db, db:
             row = db.execute(
-                "SELECT state, reward_id FROM quests_319 WHERE char_id=? AND quest_id=?",
+                "SELECT state, reward_id, day_key FROM quests_319 WHERE char_id=? AND quest_id=?",
                 (char_id, quest_id),
             ).fetchone()
             if row is None or int(row[0]) != QUEST_STATE_COMPLETED:
+                return None
+            q_day = str(row[2])
+            if q_day != GROWTH_DAY_KEY and q_day != day:
+                # Reject stale previous-day daily quests atomically inside the transaction
                 return None
             db.execute(
                 "UPDATE quests_319 SET state=? WHERE char_id=? AND quest_id=?",
                 (QUEST_STATE_TURNED_IN, char_id, quest_id),
             )
-            return {"quest_id": quest_id, "reward_id": int(row[1])}
+            return {"quest_id": quest_id, "reward_id": int(row[1]), "day_key": q_day}
 
     def accept_next_daily(
         self, char_id: int, daily_defs: list[tuple[int, int]], *, day_key: str | None = None
@@ -668,6 +673,8 @@ class P6QuestActivityService319:
 
         if sub == 0x06 and len(payload) == 5:  # C2S_HandOverQuestCommand
             qid, _opt = struct.unpack_from("<HB", payload, 2)
+            # Refresh cross-day boundary before turn-in so stale yesterday dailies are purged & rejected
+            self.store.ensure_daily_quests(cid, self.daily_defs)
             done = self.store.turn_in_quest(cid, qid)
             if done is None:
                 return [struct.pack("<BBH", 0x16, 0x13, 1)]
@@ -676,7 +683,7 @@ class P6QuestActivityService319:
             active_gain = max(20, int(rew.get("activeValue", 20) or 20))
             self.wallet_store.apply_for_account(
                 account, {"cash": star_gain},
-                operation_id=f"p6_quest_{cid}_{qid}_{_utc_day()}",
+                operation_id=f"p6_quest_{cid}_{qid}_{done['day_key']}",
                 reason=f"quest {qid} reward",
             )
             new_active = self.store.add_active(cid, active_gain)

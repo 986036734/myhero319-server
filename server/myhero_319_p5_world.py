@@ -246,6 +246,7 @@ class BattleWorld319:
         self.pve_wave: int = 1
         self.pve_total_waves: int = 3
         self.pve_killed_bosses: int = 0
+        self.trial_wave: int = 1
         self._pve_wave_templates: list[dict[str, Any]] = []
         self._tower_heal_cd: dict[int, float] = {}
         # Static editor blueprint strictly separated from live combat NPC state
@@ -285,6 +286,7 @@ class BattleWorld319:
             self.camp_anchors = dict(data["camp_anchors"])
         self._editor_blueprint.clear()
         self._pve_wave_templates.clear()
+        parsed_specs: list[dict[str, Any]] = []
         for ent in data.get("entities", []):
             nid = int(ent["id"])
             base_id = int(ent["base_id"])
@@ -304,12 +306,21 @@ class BattleWorld319:
             self._editor_blueprint[nid] = dict(spec)
             if spec["kind"] == "monster":
                 self._pve_wave_templates.append(dict(spec))
-                # In Expedition modes with 3 waves, Wave 1 spawns non-boss vanguard + keeps boss for Wave 3 (final wave)
-                # If a map has only bosses or <= 2 monsters, spawn all immediately in Wave 1.
+            parsed_specs.append(spec)
+        if self.mode_type in EXPEDITION_MODES:
+            has_boss = any(int(s["base_id"]) in BOSS_PVE_MONSTERS for s in self._pve_wave_templates)
+            has_non_boss = any(int(s["base_id"]) not in BOSS_PVE_MONSTERS for s in self._pve_wave_templates)
+            self.pve_total_waves = 3 if (len(self._pve_wave_templates) >= 3 and has_boss and has_non_boss) else 1
+        else:
+            self.pve_total_waves = 1
+        for spec in parsed_specs:
+            # In 3-wave Expedition, Wave 1 spawns non-boss vanguard ONLY; Bosses spawn exclusively in Wave 3!
+            if self.pve_total_waves == 3 and spec["kind"] == "monster" and int(spec["base_id"]) in BOSS_PVE_MONSTERS:
+                continue
             npc = WorldNpc319(
-                npc_id=nid,
+                npc_id=int(spec["id"]),
                 kind=spec["kind"],
-                base_id=base_id,
+                base_id=int(spec["base_id"]),
                 camp=spec["camp"],
                 x=spec["x"],
                 y=spec["y"],
@@ -319,14 +330,9 @@ class BattleWorld319:
                 weapon_item_id=spec.get("weapon_item_id", 0),
                 pair_id=spec.get("pair_id", 0),
             )
-            self.npcs[nid] = npc
+            self.npcs[npc.npc_id] = npc
             if npc.kind == "weapon_building" and npc.weapon_item_id:
                 self._spawn_building_weapon(npc)
-        if self.mode_type in EXPEDITION_MODES:
-            has_boss = any(int(s["base_id"]) in BOSS_PVE_MONSTERS for s in self._pve_wave_templates)
-            self.pve_total_waves = 3 if (len(self._pve_wave_templates) >= 3 and has_boss) else 1
-        else:
-            self.pve_total_waves = 1
 
     def _spawn_building_weapon(self, bld: WorldNpc319) -> SceneItem319:
         iid = self._next_item_id
@@ -762,7 +768,8 @@ class BattleWorld319:
             npc.carrier_id = char_id
             npc.princess_state = 1
             self.carrying[char_id] = (CARRY_OBJ_NPC, npc.npc_id, npc.base_id, npc.camp)
-            c.move_speed = round(c.move_speed * PRINCESS_CARRY_SPEED_FACTOR, 3)
+            c.carry_speed_factor = PRINCESS_CARRY_SPEED_FACTOR
+            c.recompute_move_speed()
             bc = [
                 self.encode_set_carry(char_id, npc.npc_id, CARRY_OBJ_NPC, npc.base_id, npc.camp),
                 struct.pack("<BBBBf", 14, 9, npc.camp & 0xFF, 1, npc.x),
@@ -792,31 +799,45 @@ class BattleWorld319:
             ]
             return bc, []
 
-        # Neutral wood (7) or ore (8): any team can carry; ore applies slowdown
+        # Neutral wood (7) or ore (8): any team can carry; ore applies slowdown via unified carry_speed_factor
         item.carried_by = char_id
         self.carrying[char_id] = (CARRY_OBJ_ITEM, item.item_id, item.base_id, 0)
         if item.base_id == ITEM_ORE:
-            c.move_speed = round(c.move_speed * ORE_CARRY_SPEED_FACTOR, 3)
+            c.carry_speed_factor = ORE_CARRY_SPEED_FACTOR
+            c.recompute_move_speed()
         bc = [
             self.encode_remove_item(item.item_id, 1),
             self.encode_set_carry(char_id, item.item_id, CARRY_OBJ_ITEM, item.base_id, 0),
         ]
         return bc, []
 
+    def _release_carry_state(self, char_id: int) -> list[bytes]:
+        """Unified carry cleanup: pop carrying map, restore carry_speed_factor=1.0 via recompute_move_speed, emit 04/20."""
+        self.carrying.pop(char_id, None)
+        c = self.combat.combatants.get(char_id)
+        if c is not None:
+            c.carry_speed_factor = 1.0
+            c.recompute_move_speed()
+        return [self.encode_clear_carry(char_id)]
+
     def handle_putdown_end(
-        self, char_id: int, dest_x: float, dest_z: float, dest_npc_id: int
+        self,
+        char_id: int,
+        dest_x: float,
+        dest_z: float,
+        dest_npc_id: int,
+        *,
+        actor_pos: tuple[float, float, float] | None = None,
     ) -> tuple[list[bytes], bool]:
-        """Handle C2S 04/3e (put down / deliver). Returns `(broadcast_frames, triggered_victory)`."""
-        carried = self.carrying.pop(char_id, None)
+        """Handle C2S 04/3e (put down / deliver). Validates finite coords & server position."""
+        if not (math.isfinite(dest_x) and math.isfinite(dest_z)):
+            return [], False
+        carried = self.carrying.get(char_id)
         if carried is None:
             return [], False
         obj_type, obj_id, base_id, camp = carried
         c = self.combat.combatants.get(char_id)
-        if c is not None:
-            # Restore profession base move speed when releasing carried object
-            c.apply_profession(c.prof_id, c.prof_level, keep_ratio=True)
-
-        frames: list[bytes] = [self.encode_clear_carry(char_id)]
+        frames: list[bytes] = self._release_carry_state(char_id)
         if obj_type == CARRY_OBJ_NPC:
             npc = self.npcs.get(obj_id)
             if npc is not None and npc.kind == "princess":
@@ -851,7 +872,9 @@ class BattleWorld319:
                 if cands:
                     near_bld = min(cands, key=lambda n: math.hypot(n.x - dest_x, n.z - dest_z))
             if near_bld is not None:
-                deliv = self._deliver_material_to_building(char_id, obj_id, near_bld, drop_pos=(dest_x, dest_z))
+                deliv = self._deliver_material_to_building(
+                    char_id, obj_id, near_bld, drop_pos=(dest_x, dest_z), actor_pos=actor_pos
+                )
                 if deliv:
                     frames.extend(deliv)
                     return frames, False
@@ -868,10 +891,12 @@ class BattleWorld319:
         bld: WorldNpc319,
         *,
         drop_pos: tuple[float, float] | None = None,
+        actor_pos: tuple[float, float, float] | None = None,
     ) -> list[bytes]:
         """Unified Wood/Ore building delivery used by BOTH C2S 04/3e (putdown) and C2S 04/64 (trigger).
 
-        Validates actor camp == building camp, building alive, item is Wood/Ore, and proximity <= 15m.
+        Validates finite coordinates, actor camp == building camp, building alive, item is Wood/Ore,
+        and proximity <= 15m for both drop/item position and authoritative actor server position (if provided).
         """
         it = self.items.get(item_id)
         if it is None or it.base_id not in (ITEM_WOOD, ITEM_ORE):
@@ -882,8 +907,15 @@ class BattleWorld319:
         if actor is None or not actor.alive or actor.camp not in (1, 2) or bld.camp != actor.camp:
             return []
         check_x, check_z = drop_pos if drop_pos is not None else (it.x, it.z)
+        if not (math.isfinite(check_x) and math.isfinite(check_z)):
+            return []
         if math.hypot(check_x - bld.x, check_z - bld.z) > BUILDING_DELIVER_RANGE:
             return []
+        if actor_pos is not None:
+            if not (math.isfinite(actor_pos[0]) and math.isfinite(actor_pos[2])):
+                return []
+            if math.hypot(actor_pos[0] - bld.x, actor_pos[2] - bld.z) > BUILDING_DELIVER_RANGE:
+                return []
         camp = actor.camp
         if it.base_id == ITEM_WOOD:
             self.camp_wood[camp] = self.camp_wood.get(camp, 0) + 1
@@ -928,11 +960,13 @@ class BattleWorld319:
         dx, dz, ux, uy, uz = struct.unpack_from("<fffff", payload, 2)
         return [struct.pack("<BBIfffffBI", 4, 0x12, char_id, dx, dz, ux, uy, uz, 0, 0)]
 
-    def handle_throw_end(self, char_id: int, payload: bytes) -> tuple[list[bytes], bool]:
+    def handle_throw_end(
+        self, char_id: int, payload: bytes, *, actor_pos: tuple[float, float, float] | None = None
+    ) -> tuple[list[bytes], bool]:
         if len(payload) < 20:
             return [], False
         _otype, _oid, dx, dz, _dotype, dest_id = struct.unpack_from("<BIffBI", payload, 2)
-        return self.handle_putdown_end(char_id, dx, dz, dest_id)
+        return self.handle_putdown_end(char_id, dx, dz, dest_id, actor_pos=actor_pos)
 
     # ---- Watchtower (15s capture +1/s + friendly heal + teleport) & Portals ----
 
@@ -1304,7 +1338,7 @@ class BattleWorld319:
             frames.append(self.encode_tower_occupy(npc))
         return npc, frames
 
-    def editor_restore_one(self, ent: dict[str, Any]) -> list[bytes]:
+    def editor_restore_one(self, ent: dict[str, Any], *, add_to_blueprint: bool = True) -> list[bytes]:
         """Targeted single-entity restore (used by undo of `/ed del` without touching other live combat state)."""
         nid = int(ent["id"])
         self._next_npc_id = max(self._next_npc_id, nid + 1)
@@ -1322,10 +1356,11 @@ class BattleWorld319:
             pair_id=int(ent.get("pair_id", 0)),
         )
         self.npcs[nid] = npc
-        self._editor_blueprint[nid] = self._entity_spec_dict(
-            nid, npc.kind, npc.base_id, npc.camp, npc.x, npc.y, npc.z, npc.max_hp,
-            weapon_item_id=npc.weapon_item_id, pair_id=npc.pair_id,
-        )
+        if add_to_blueprint:
+            self._editor_blueprint[nid] = self._entity_spec_dict(
+                nid, npc.kind, npc.base_id, npc.camp, npc.x, npc.y, npc.z, npc.max_hp,
+                weapon_item_id=npc.weapon_item_id, pair_id=npc.pair_id,
+            )
         frames = [self.encode_add_npc(npc)]
         if npc.kind == "weapon_building":
             frames.append(struct.pack("<BBI", 4, 0x40, nid))
@@ -1341,18 +1376,28 @@ class BattleWorld319:
         """Restore world NPCs from a full snapshot (used only for undo of `/ed clear` or `/ed loaddraft`)."""
         _, frames = self.editor_clear_all()
         for ent in specs:
-            frames.extend(self.editor_restore_one(ent))
+            frames.extend(self.editor_restore_one(ent, add_to_blueprint=True))
         return frames
 
-    def editor_move_npc(self, npc_id: int, x: float, y: float, z: float) -> list[bytes]:
+    def editor_move_npc(
+        self,
+        npc_id: int,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        blueprint_pos: tuple[float, float, float] | None = None,
+        update_blueprint: bool = True,
+    ) -> list[bytes]:
         npc = self.npcs.get(npc_id)
         if npc is None:
             return []
         npc.x, npc.y, npc.z = x, y, z
-        if npc_id in self._editor_blueprint:
-            self._editor_blueprint[npc_id]["x"] = round(float(x), 3)
-            self._editor_blueprint[npc_id]["y"] = round(float(y), 3)
-            self._editor_blueprint[npc_id]["z"] = round(float(z), 3)
+        if update_blueprint and npc_id in self._editor_blueprint:
+            bx, by, bz = blueprint_pos if blueprint_pos is not None else (x, y, z)
+            self._editor_blueprint[npc_id]["x"] = round(float(bx), 3)
+            self._editor_blueprint[npc_id]["y"] = round(float(by), 3)
+            self._editor_blueprint[npc_id]["z"] = round(float(bz), 3)
         return [self.encode_npc_pos(npc_id, x, z)]
 
     def editor_delete_npc(self, npc_id: int) -> list[bytes]:
@@ -1479,14 +1524,16 @@ class BattleWorld319:
                 return []
             if npc.kind in ("weapon_building", "bunker"):
                 if it.base_id in (ITEM_WOOD, ITEM_ORE):
-                    # Validate actor camp, building alive & proximity via unified helper (also clears carry if held)
+                    # Validate actor camp, building alive & proximity via unified helper (also releases carry + 04/20 + speed!)
                     if it.carried_by and it.carried_by != char_id:
                         return []
-                    deliv = self._deliver_material_to_building(char_id, obj_id, npc)
+                    was_carried = (it.carried_by == char_id)
+                    actor_pos = positions.get(char_id) if was_carried else None
+                    deliv = self._deliver_material_to_building(char_id, obj_id, npc, actor_pos=actor_pos)
                     if not deliv:
                         return []
-                    if it.carried_by == char_id:
-                        self.carrying.pop(char_id, None)
+                    if was_carried:
+                        return [*self._release_carry_state(char_id), *deliv]
                     return deliv
                 it.last_trigger_npc_id = npc_id
                 return [struct.pack("<BBI", 4, 0x65, npc_id)]
@@ -1644,10 +1691,10 @@ class BattleWorld319:
     def handle_start_challenge(self, char_id: int, now_sec: int | None = None) -> list[bytes]:
         """[原版已验证] Handle C2S 04/85 C2S_RequestStartChallengeCommand (ArsenalBattleManager.cpp:364-384).
 
-        Starts/advances the Arsenal profession trial wave: spawns trial dummy NPC (04/05),
-        emits 04/86 S2C_SendChallengeSceneDataCommand, 04/87 S2C_SendChallengeLevelCommand,
-        and 18/04 S2C_StartGuideToKillNpcCommand.
+        Restricted strictly to Arsenal/trial modes (NEVER mutates Expedition `pve_wave` in modes 15/16!).
         """
+        if self.mode_type in EXPEDITION_MODES:
+            return []
         ts = int(time.time()) if now_sec is None else now_sec
         comb = self.combat.combatants.get(char_id)
         prof_id = comb.prof_id if comb else 1
@@ -1659,8 +1706,8 @@ class BattleWorld319:
             x=6.0, y=10.0, z=0.0, cur_hp=120, max_hp=120,
         )
         self.npcs[nid] = dummy
-        cur_lv = max(1, min(3, self.pve_wave))
-        self.pve_wave = min(3, self.pve_wave + 1)
+        cur_lv = max(1, min(3, self.trial_wave))
+        self.trial_wave = min(3, self.trial_wave + 1)
         return [
             self.encode_add_npc(dummy, 4),
             self.encode_npc_move(nid, (6.0, 10.0, 0.0), (4.0, 10.0, 0.0), ts * 1000),
@@ -1728,8 +1775,9 @@ class SettlementService319:
 
             old_lv = 1
             next_need = int(self.levels.get(1, {}).get("expNeeded", 99999999))
+            total_exp = 0
             if account and level_store is not None and hasattr(level_store, "add_exp_for_account"):
-                old_lv, new_lv, new_exp, next_need = level_store.add_exp_for_account(
+                old_lv, new_lv, new_exp, next_need, total_exp = level_store.add_exp_for_account(
                     account, base_exp + extra_exp, self.levels, max_level=199
                 )
                 self._exp_by_char[cid] = new_exp
@@ -1740,10 +1788,13 @@ class SettlementService319:
                 new_lv, new_exp = self.calc_level_up(old_lv, old_exp, base_exp + extra_exp)
                 self._exp_by_char[cid] = new_exp
                 next_need = int(self.levels.get(new_lv, {}).get("expNeeded", 99999999))
+                total_exp = sum(
+                    int(row.get("expNeeded", 0)) for lv, row in self.levels.items() if 1 <= int(lv) < new_lv
+                ) + new_exp
                 if account and level_store is not None and new_lv > old_lv:
                     level_store.set_for_account(account, new_lv, max_level=199)
-            # [原版已验证] 07/0e S2C_SendExpCommand syncs current EXP; 07/05 + 07/0f ONLY on level-up!
-            private.setdefault(cid, []).append(struct.pack("<BBII", 7, 0x0E, new_exp, next_need))
+            # [原版已验证] 07/0e S2C_SendExpCommand: (curExp, totalExp/allexp); 07/05 + 07/0f ONLY on level-up!
+            private.setdefault(cid, []).append(struct.pack("<BBII", 7, 0x0E, new_exp, total_exp))
             if new_lv > old_lv:
                 if sess is not None and getattr(sess.postauth_machine, "character", None) is not None:
                     sess.postauth_machine.character = dataclasses.replace(
@@ -2025,10 +2076,13 @@ class RestRoomService319:
             self._encode_cream_num(cid),
         ]
 
-        # Broadcast newcomer to existing peers already in the channel
+        # Broadcast newcomer ONLY to peers that have already completed 04/1a scene sync (P2-A: un-ACKed peers
+        # receive all channel members once cleanly in on_scene_ready without duplicate 0e/48 + 04/01!)
         newcomer_broadcast = [self_0e48, self_actor, *self_equips]
         for _peer_cid, peer_sess in existing_peers:
-            peer_sess.pending_frames.extend(newcomer_broadcast)
+            pm = getattr(peer_sess, "postauth_machine", None)
+            if pm is None or pm.scene_sync_acked:
+                peer_sess.pending_frames.extend(newcomer_broadcast)
 
         frames.append(b"\x02\x0d\x01")
         return frames
@@ -2215,12 +2269,12 @@ class RestRoomService319:
                     bsess.pending_frames.append(
                         encode_system_message(f"蛋糕制作完成！获得 {exp_gain} 点经验（累计 {st.exp_sum}，剩余奶油：{st.cream_left}）")
                     )
-                    # [原版已验证] Persist EXP into unified SQLite ledger; emit 07/0e (curExp, totalExp),
+                    # [原版已验证] Persist EXP into unified SQLite ledger; emit 07/0e (curExp, totalExp/allexp),
                     # and ONLY emit 07/05 + 07/0f (level, levelUpNeedExp) ONCE when level actually increases!
                     account = getattr(bsess, "authenticated_account", None)
                     if account and level_store is not None and level_table:
                         if hasattr(level_store, "add_exp_for_account"):
-                            cur_lv, new_lv, carry, next_need = level_store.add_exp_for_account(
+                            cur_lv, new_lv, carry, next_need, total_exp = level_store.add_exp_for_account(
                                 account, exp_gain, level_table, max_level=199
                             )
                             self._exp_carry[bcid] = carry
@@ -2236,9 +2290,12 @@ class RestRoomService319:
                                 new_lv += 1
                             self._exp_carry[bcid] = carry
                             next_need = int(level_table.get(new_lv, {}).get("expNeeded", 99999999))
+                            total_exp = sum(
+                                int(row.get("expNeeded", 0)) for lv, row in level_table.items() if 1 <= int(lv) < new_lv
+                            ) + carry
                             if new_lv > cur_lv:
                                 level_store.set_for_account(account, new_lv, max_level=199)
-                        bsess.pending_frames.append(struct.pack("<BBII", 7, 0x0E, carry, next_need))
+                        bsess.pending_frames.append(struct.pack("<BBII", 7, 0x0E, carry, total_exp))
                         if new_lv > cur_lv:
                             if getattr(bsess.postauth_machine, "character", None) is not None:
                                 bsess.postauth_machine.character = dataclasses.replace(

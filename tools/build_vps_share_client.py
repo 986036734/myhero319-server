@@ -96,11 +96,12 @@ def build_share_client(
     )
     (out_dir / "联机测试说明.txt").write_text(readme, encoding="utf-8", newline="\r\n")
 
-    # Auto-clean residual engine logs launcher script
+    # Auto-clean residual engine logs launcher script (strictly scoped to client directory & verified MyHeroes.exe)
     bat_content = (
         "@echo off\r\n"
-        "cd /d \"%~dp0\"\r\n"
-        "del /q /f exe_*.log core_*.log ui_*.log log_*.txt 2>nul\r\n"
+        "cd /d \"%~dp0\" || exit /b 1\r\n"
+        "if not exist \"%~dp0MyHeroes.exe\" exit /b 1\r\n"
+        "del /q /f \"%~dp0exe_*.log\" \"%~dp0core_*.log\" \"%~dp0ui_*.log\" 2>nul\r\n"
         "start \"\" \"%~dp0MyHeroes.exe\"\r\n"
     )
     (out_dir / "启动游戏.bat").write_text(bat_content, encoding="gb18030", newline="")

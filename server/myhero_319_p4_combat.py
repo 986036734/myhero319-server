@@ -198,6 +198,7 @@ class Combatant319:
     attack: int = 15
     defence: int = 5
     base_move_speed: float = 1.15
+    carry_speed_factor: float = 1.0
     move_speed: float = 1.15
     alive: bool = True
     shielding: bool = False
@@ -222,9 +223,9 @@ class Combatant319:
     last_prof_switch_ts: float = 0.0
 
     def recompute_move_speed(self) -> float:
-        """Recompute move_speed from base profession speed + active timed statuses (never compounds)."""
-        mult = 1.25 if STATUS_SUITE_REVIVE_HASTE in self.statuses else 1.0
-        self.move_speed = round(self.base_move_speed * mult, 3)
+        """Recompute move_speed from base profession speed × timed statuses × carry slowdown (never compounds/leaks)."""
+        haste = 1.25 if STATUS_SUITE_REVIVE_HASTE in self.statuses else 1.0
+        self.move_speed = round(self.base_move_speed * haste * self.carry_speed_factor, 3)
         return self.move_speed
 
     def apply_profession(self, prof_id: int, prof_level: int, *, keep_ratio: bool = True) -> None:
@@ -510,6 +511,7 @@ class BattleCombat319:
         victim.active_lock_skill_id = 0
         victim.lock_target_id = 0
         victim.lock_target_type = 0
+        victim.carry_speed_factor = 1.0
         victim.statuses.clear()
         victim.recompute_move_speed()
         is_player_killer = (not killer_is_npc) and killer_id != victim.char_id and killer_id in self.combatants
@@ -561,14 +563,18 @@ class BattleCombat319:
         return self._kill_combatant(victim, char_id, skill_id, time.monotonic())
 
     def handle_relive(self, char_id: int, now: float | None = None) -> tuple[list[bytes], tuple[float, float, float] | None]:
-        """Handle C2S 08/05 or automatic 5s respawn: reposition first, then 08/09, 04/1c, 07/02 & Status 8."""
+        """Handle C2S 08/05 or automatic respawn: enforces dead_until countdown, then repositions & emits 08/09, 04/1c, 07/02 & Status 8."""
         c = self.combatants.get(char_id)
         if c is None or c.alive:
             return [], None
         t = time.monotonic() if now is None else now
+        if c.dead_until > 0.0 and t < c.dead_until:
+            return [], None
         c.alive = True
+        c.dead_until = 0.0
         c.cur_hp = c.max_hp
         c.resting = False
+        c.carry_speed_factor = 1.0
         c.statuses.clear()
         # Suite 3030 (美国队长/SWAT/铁头套装): extra revive invincibility (6s vs 3s) + timed Status 3031 haste!
         inv_sec = 6 if STATUS_SUITE_REVIVE_BOOST in c.suite_buffs else 3
