@@ -255,6 +255,7 @@ class BattleWorld319:
         # Static editor blueprint strictly separated from live combat NPC state
         self.layout_revision: int = 0
         self.layout_existed_on_disk: bool = False
+        self.editor_peace_mode: bool = False
         self._editor_blueprint: dict[int, dict[str, Any]] = {}
 
         if layout_store is not None:
@@ -1290,6 +1291,8 @@ class BattleWorld319:
         self, now: float, positions: dict[int, tuple[float, float, float]]
     ) -> tuple[list[bytes], dict[int, list[bytes]]]:
         """[重构版自定] Expedition PVE AI: co-op monsters chase & attack ALL alive players with 12B DefencerResult."""
+        if self.editor_peace_mode:
+            return [], {}
         broadcast: list[bytes] = []
         private: dict[int, list[bytes]] = {}
         now_ms = int(time.time() * 1000)
@@ -1690,6 +1693,108 @@ class BattleWorld319:
 
     def editor_delete_npc(self, npc_id: int) -> list[bytes]:
         return self.editor_delete_npcs([npc_id])
+
+    def editor_set_peace_mode(self, enabled: bool) -> None:
+        """Toggle co-building peace mode (disables PvP & PVE monster damage inside this room only)."""
+        flag = bool(enabled)
+        self.editor_peace_mode = flag
+        self.combat.peace_mode = flag
+
+    def editor_merge_buildings(
+        self,
+        incoming_specs: list[dict[str, Any]],
+        *,
+        min_dist: float = 1.0,
+    ) -> tuple[list[int], int, list[bytes]]:
+        """Atomically merge ONLY `BUILDING_KINDS` entities from another draft into this world.
+
+        Skips buildings within `min_dist` meters of an existing same-(base_id, camp) building,
+        allocates guaranteed non-colliding uint32 IDs, and pre-encodes ALL frames before mutating.
+        Returns `(added_npc_ids, skipped_duplicates, spawn_frames)`.
+        """
+        validated = validate_entity_specs(incoming_specs)
+        candidates = [e for e in validated if e["kind"] in BUILDING_KINDS]
+        existing_blds = [
+            (n.base_id, n.camp, n.x, n.z)
+            for n in self.npcs.values()
+            if n.kind in BUILDING_KINDS
+        ]
+        to_add: list[dict[str, Any]] = []
+        skipped_dup = 0
+        for ent in candidates:
+            bid = int(ent["base_id"])
+            camp = int(ent["camp"])
+            ex, ez = float(ent["x"]), float(ent["z"])
+            if any(eb == bid and ec == camp and math.hypot(ex - ox, ez - oz) < min_dist for eb, ec, ox, oz in existing_blds):
+                skipped_dup += 1
+                continue
+            existing_blds.append((bid, camp, ex, ez))
+            to_add.append(ent)
+        if not to_add:
+            return [], skipped_dup, []
+        if len(self.npcs) + len(to_add) > MAX_EDITOR_NPCS or len(self._editor_blueprint) + len(to_add) > MAX_EDITOR_NPCS:
+            raise ValueError(f"合并后实体数将超过上限 ({MAX_EDITOR_NPCS})")
+        # Phase 1: Pre-allocate non-colliding IDs & pre-encode ALL frames
+        used_npc_ids = set(self.npcs.keys()) | set(self._editor_blueprint.keys())
+        used_item_ids = set(self.items.keys()) | {p.item_id for p in self.pending_pickups.values()}
+        planned_npc_cur = self._next_npc_id
+        planned_item_cur = self._next_item_id
+        new_npcs: dict[int, WorldNpc319] = {}
+        new_items: dict[int, SceneItem319] = {}
+        new_bp: dict[int, dict[str, Any]] = {}
+        added_ids: list[int] = []
+        frames: list[bytes] = []
+        for ent in to_add:
+            cand = planned_npc_cur if (1 <= planned_npc_cur <= 0xFFFFFFFF) else 9500
+            for _ in range(len(used_npc_ids) + 4):
+                if cand not in used_npc_ids:
+                    break
+                cand = (cand + 1) if cand < 0xFFFFFFFF else 1
+            else:
+                raise ValueError("NPC ID space exhausted")
+            nid = cand
+            used_npc_ids.add(nid)
+            planned_npc_cur = (nid + 1) if nid < 0xFFFFFFFF else 9500
+            kind = str(ent["kind"])
+            bid = int(ent["base_id"])
+            camp = int(ent["camp"])
+            ex, ey, ez = float(ent["x"]), float(ent["y"]), float(ent["z"])
+            ey = self._resolve_server_y(ex, ez, ey)
+            hp = int(ent["hp"])
+            wid = int(ent["weapon_item_id"])
+            pid = int(ent["pair_id"])
+            npc = WorldNpc319(
+                npc_id=nid, kind=kind, base_id=bid, camp=camp,
+                x=ex, y=ey, z=ez, cur_hp=hp, max_hp=hp, weapon_item_id=wid, pair_id=pid,
+                template_id=nid,
+            )
+            frames.append(self.encode_add_npc(npc))
+            if kind == "weapon_building":
+                frames.append(struct.pack("<BBI", 4, 0x40, nid))
+                frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
+                if wid:
+                    iid, planned_item_cur = self._peek_alloc_item_id(planned_item_cur, used_item_ids)
+                    used_item_ids.add(iid)
+                    it = SceneItem319(
+                        item_id=iid, base_id=wid,
+                        x=npc.x + (2.0 if npc.camp == 1 else -2.0), y=npc.y, z=npc.z,
+                        owner_type=0, camp=0, source_npc_id=nid,
+                    )
+                    npc.spawned_item_id = iid
+                    new_items[iid] = it
+                    frames.append(self.encode_add_item(it))
+            elif kind == "tower":
+                frames.append(self.encode_tower_occupy(npc))
+            new_npcs[nid] = npc
+            new_bp[nid] = self._entity_spec_dict(nid, kind, bid, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid)
+            added_ids.append(nid)
+        # Phase 2: Atomic commit
+        self.npcs.update(new_npcs)
+        self.items.update(new_items)
+        self._editor_blueprint.update(new_bp)
+        self._next_npc_id = planned_npc_cur
+        self._next_item_id = planned_item_cur
+        return added_ids, skipped_dup, frames
 
     def editor_clear_buildings(self) -> tuple[int, list[bytes]]:
         """Clear ONLY building entities (`weapon_building`/`tower`/`bunker`) atomically without touching non-buildings or carry state."""

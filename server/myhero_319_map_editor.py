@@ -127,8 +127,13 @@ SUBCMD_ALIASES: dict[str, str] = {
     "clear": "clear", "清空": "clear",
     "undo": "undo", "撤销": "undo", "撤回": "undo",
     "save": "save", "保存": "save",
+    "savecollab": "savecollab", "提交": "savecollab", "共享保存": "savecollab", "提交共享": "savecollab",
+    "loadcollab": "loadcollab", "加载共享": "loadcollab", "拉取": "loadcollab",
+    "merge": "merge", "合并": "merge", "合并草稿": "merge",
+    "peace": "peace", "和平": "peace", "和平模式": "peace",
+    "tp": "tp", "找": "tp", "集合": "tp",
     "publish": "publish", "发布": "publish",
-    "drafts": "drafts", "草稿列表": "drafts", "草稿": "drafts",
+    "drafts": "drafts", "草稿列表": "drafts", "草稿": "drafts", "共建列表": "drafts",
     "loaddraft": "loaddraft", "加载草稿": "loaddraft", "导入草稿": "loaddraft",
     "reload": "reload", "重载": "reload",
     "autosave": "autosave", "自动保存": "autosave",
@@ -450,15 +455,110 @@ class MapLayoutStore319:
             self._atomic_write_json(p, payload)
         return p
 
+    def collab_path_for(self, map_id: int, osm_file: str) -> Path:
+        stem = Path(osm_file).stem or f"map{map_id}"
+        cdir = self.drafts_directory / "_collab"
+        cdir.mkdir(parents=True, exist_ok=True)
+        return cdir / f"{stem}_id{map_id}.json"
+
+    def load_collab(self, map_id: int, osm_file: str) -> dict[str, Any] | None:
+        p = self.collab_path_for(map_id, osm_file)
+        if not p.is_file():
+            return None
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def save_collab(
+        self,
+        account: str,
+        map_id: int,
+        map_name: str,
+        osm_file: str,
+        mode_type: int,
+        entities: list[MapEntitySpec],
+        camp_anchors: dict[str, list[float]] | None = None,
+        *,
+        expected_revision: int | None = None,
+        create_backup: bool = True,
+    ) -> tuple[Path, int]:
+        """Atomically save shared multi-player collaborative map layout under `drafts/_collab/`."""
+        p = self.collab_path_for(map_id, osm_file)
+        with self._map_file_lock(p):
+            disk_rev = 0
+            contributors: list[str] = []
+            if p.is_file():
+                try:
+                    prev = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(prev, dict):
+                        raw_rev = prev.get("revision", 0)
+                        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool):
+                            disk_rev = raw_rev
+                        if isinstance(prev.get("contributors"), list):
+                            contributors = [str(c) for c in prev["contributors"] if isinstance(c, str)][:32]
+                except Exception:
+                    disk_rev = 0
+                if expected_revision is not None and disk_rev != expected_revision:
+                    raise MapLayoutConflictError(
+                        f"共享协作草稿已被队友更新 (当前 r{disk_rev} != 预期 r{expected_revision})，请先刷新后再提交"
+                    )
+                if create_backup:
+                    bak_dir = p.parent / ".backups"
+                    bak_dir.mkdir(parents=True, exist_ok=True)
+                    bak_path = bak_dir / f"{p.stem}_r{disk_rev}_{int(time.time())}_{uuid.uuid4().hex[:8]}.json.bak"
+                    bak_path.write_bytes(p.read_bytes())
+            acct_s = str(account)
+            if acct_s and acct_s not in contributors:
+                contributors.append(acct_s)
+            new_rev = disk_rev + 1
+            payload = {
+                "schema_version": 2,
+                "scope": "collab",
+                "revision": new_rev,
+                "author": acct_s,
+                "contributors": contributors[-32:],
+                "updated_at": int(time.time()),
+                "map_id": map_id,
+                "map_name": map_name,
+                "osm_file": osm_file,
+                "mode_type": mode_type,
+                "provenance": {
+                    "dynamic_entities": f"[老玩家共享共建] 最近提交：{acct_s} (r{new_rev})；管理员验收后 /ed 发布 生效",
+                },
+                "camp_anchors": camp_anchors or {},
+                "entities": [e.to_dict() for e in entities],
+            }
+            self._atomic_write_json(p, payload)
+        return p, new_rev
+
+    def collab_summary(self, map_id: int, osm_file: str) -> dict[str, Any] | None:
+        p = self.collab_path_for(map_id, osm_file)
+        if not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("entities"), list):
+                return None
+            ents = data["entities"]
+            b_cnt = sum(1 for e in ents if isinstance(e, dict) and str(e.get("kind", "")) in BUILDING_KINDS)
+            return {
+                "revision": int(data.get("revision", 0)) if isinstance(data.get("revision"), int) and not isinstance(data.get("revision"), bool) else 0,
+                "author": str(data.get("author", "")),
+                "contributors": [str(c) for c in data.get("contributors", []) if isinstance(c, str)][:16],
+                "total": len(ents),
+                "buildings": b_cnt,
+                "updated_at": int(data.get("updated_at", int(p.stat().st_mtime))),
+            }
+        except Exception:
+            return None
+
     def list_drafts(self, map_id: int, osm_file: str) -> list[dict[str, Any]]:
-        """List all saved player drafts for `(map_id, osm_file)` across all accounts."""
+        """List all saved personal player drafts for `(map_id, osm_file)` across all accounts (excluding `_collab`)."""
         if not self.drafts_directory.is_dir():
             return []
         stem = Path(osm_file).stem.lower()
         target_name = f"{stem}_id{map_id}.json"
         out: list[dict[str, Any]] = []
         for acct_dir in sorted(self.drafts_directory.iterdir()):
-            if not acct_dir.is_dir():
+            if not acct_dir.is_dir() or acct_dir.name == "_collab" or acct_dir.name.startswith("."):
                 continue
             p = acct_dir / target_name
             if not p.is_file():
@@ -588,11 +688,12 @@ class AdminMapEditor319:
         self.allow_all_registered = allow_all_registered
         self.default_auto_save = auto_save
         self._valid_npc_base_ids = valid_npc_base_ids
-        # Strictly keyed by id(world) so concurrent rooms NEVER share undo/last_placed/autosave/mirror state!
-        self._undo_stacks: dict[int, list[dict[str, Any]]] = {}
-        self._last_placed: dict[int, dict[str, Any]] = {}
-        self._room_autosave: dict[int, bool] = {}
-        self._room_mirror: dict[int, bool] = {}
+        # Strictly keyed by (id(world), account_casefold) so concurrent players in the SAME room NEVER collide
+        # on undo stacks, last_placed, mirror toggles, or autosave toggles!
+        self._undo_stacks: dict[tuple[int, str], list[dict[str, Any]]] = {}
+        self._last_placed: dict[tuple[int, str], dict[str, Any]] = {}
+        self._room_autosave: dict[tuple[int, str], bool] = {}
+        self._room_mirror: dict[tuple[int, str], bool] = {}
 
     def _npc_base_ids(self) -> set[int] | frozenset[int]:
         if self._valid_npc_base_ids is None:
@@ -622,21 +723,37 @@ class AdminMapEditor319:
             if a:
                 self.admins.add(str(a).casefold())
 
+    @staticmethod
+    def _pkey(world: Any, account: str | None) -> tuple[int, str]:
+        return (id(world), str(account or "").casefold())
+
     def cleanup_world(self, world: Any) -> None:
-        """Release per-room editor state when a battle ends or a room closes."""
+        """Release ALL per-player editor state for this room when a battle ends or a room closes."""
         if world is None:
             return
         wkey = id(world)
-        self._undo_stacks.pop(wkey, None)
-        self._last_placed.pop(wkey, None)
-        self._room_autosave.pop(wkey, None)
-        self._room_mirror.pop(wkey, None)
+        for store_dict in (self._undo_stacks, self._last_placed, self._room_autosave, self._room_mirror):
+            for k in [k for k in store_dict if isinstance(k, tuple) and k[0] == wkey]:
+                store_dict.pop(k, None)
 
-    def _autosave_enabled(self, world: Any) -> bool:
-        return self._room_autosave.get(id(world), self.default_auto_save)
+    def _clear_room_undo(self, world: Any, *, keep_account: str | None = None) -> None:
+        """Clear stale per-player undo/last_placed entries after a whole-room reset/reload."""
+        wkey = id(world)
+        keep_cf = str(keep_account or "").casefold() if keep_account is not None else None
+        for store_dict in (self._undo_stacks, self._last_placed):
+            for k in [k for k in store_dict if isinstance(k, tuple) and k[0] == wkey]:
+                if keep_cf is not None and k[1] == keep_cf:
+                    continue
+                store_dict.pop(k, None)
 
-    def _mirror_enabled(self, world: Any) -> bool:
-        return self._room_mirror.get(id(world), False)
+    def _autosave_enabled(self, world: Any, account: str | None = None) -> bool:
+        return self._room_autosave.get(self._pkey(world, account), self.default_auto_save)
+
+    def _mirror_enabled(self, world: Any, account: str | None = None) -> bool:
+        return self._room_mirror.get(self._pkey(world, account), False)
+
+    def undo_depth(self, world: Any, account: str | None = None) -> int:
+        return len(self._undo_stacks.get(self._pkey(world, account), []))
 
     @staticmethod
     def _snap_y(world: Any, x: float, z: float, y_hint: float) -> float:
@@ -674,6 +791,7 @@ class AdminMapEditor319:
         self,
         world: Any,
         *,
+        account: str,
         kind: str,
         base_id: int,
         camp: int,
@@ -684,7 +802,7 @@ class AdminMapEditor319:
         weapon_item_id: int = 0,
     ) -> tuple[list[Any], list[bytes], str | None]:
         """Place 1 entity (or 2 mirrored entities if mirror mode is ON and |x| >= 0.5), enforcing blueprint budget atomically."""
-        mirror_on = self._mirror_enabled(world) and abs(x) >= 0.5
+        mirror_on = self._mirror_enabled(world, account) and abs(x) >= 0.5
         needed = 2 if mirror_on else 1
         if self._blueprint_count(world) + needed > MAX_EDITOR_NPCS:
             return [], [], f"[地图编辑器] 静态蓝图实体数将超过上限 ({MAX_EDITOR_NPCS})，请先删除部分实体。"
@@ -706,16 +824,16 @@ class AdminMapEditor319:
             except Exception as exc:
                 world.editor_delete_npc(npc1.npc_id)
                 return [], [], f"[地图编辑器] 镜像放置失败（已回滚）：{exc}"
-            self._push_undo(world, {"op": "delete_many", "npc_ids": [npc1.npc_id, npc2.npc_id]})
+            self._push_undo(world, {"op": "delete_many", "npc_ids": [npc1.npc_id, npc2.npc_id]}, account=account)
             return [npc1, npc2], frames1 + frames2, None
         npc1, frames1 = world.editor_place_npc(
             kind=kind, base_id=base_id, camp=camp, x=x, y=sy, z=z, hp=hp, weapon_item_id=weapon_item_id,
         )
-        self._push_undo(world, {"op": "delete", "npc_id": npc1.npc_id})
+        self._push_undo(world, {"op": "delete", "npc_id": npc1.npc_id}, account=account)
         return [npc1], frames1, None
 
-    def _push_undo(self, world: Any, entry: dict[str, Any]) -> None:
-        stack = self._undo_stacks.setdefault(id(world), [])
+    def _push_undo(self, world: Any, entry: dict[str, Any], *, account: str | None = None) -> None:
+        stack = self._undo_stacks.setdefault(self._pkey(world, account), [])
         stack.append(entry)
         if len(stack) > 30:
             del stack[:-30]
@@ -832,23 +950,25 @@ class AdminMapEditor319:
         if sub == "help":
             pub_hint = " | /ed 发布 [同图](管理员更新公共地图)" if self.can_publish_public(account) else ""
             return (
-                "[建筑放置工具 /ed] "
-                "放置: /ed 放 <工|炸|火|冰|牧|暗|弓|枪|战|骑|塔|堡|公|门|簧|树|矿> [蓝/红/中] (省略阵营按左右半场自动判) "
-                "| /ed 镜像 [开/关] (双边自动对称) | /ed 复制 | /ed 对称 "
-                "| /ed 调 <东/西/南/北/前/后/左/右> [米数] | /ed 阵营 <蓝/红/中> | /ed 移 | /ed 删 "
-                "| /ed 清建筑 | /ed 撤销 | /ed 延时(加60分) | /ed 坐标 | /ed 列表 "
-                f"| /ed 保存(草稿) | /ed 草稿列表 | /ed 加载草稿{pub_hint}",
+                "[多人建筑共建工具 /ed] "
+                "放置: /ed 放 <工|炸|火|冰|牧|暗|弓|枪|战|骑|塔|堡|公|门|簧|树|矿> [蓝/红/中] "
+                "| /ed 镜像 [开/关] | /ed 复制 | /ed 对称 | /ed 调 <东/西/南/北> [米] | /ed 阵营 <蓝/红/中> | /ed 移 | /ed 删 "
+                "| /ed 清建筑 | /ed 撤销(仅撤自己) | /ed 和平 [开/关] | /ed 找 [队友] | /ed 延时 "
+                "| /ed 提交(共享协作) | /ed 加载共享 | /ed 合并草稿 <共享|账号> | /ed 保存 | /ed 草稿列表"
+                f"{pub_hint}",
                 [],
             )
 
         px, py, pz = player_pos if player_pos else (0.0, 10.0, 0.0)
-        wkey = id(world)
+        pkey = self._pkey(world, account)
 
         if sub == "pos":
-            mirror_tag = "开" if self._mirror_enabled(world) else "关"
+            mirror_tag = "开" if self._mirror_enabled(world, account) else "关"
+            peace_tag = "开" if getattr(world, "editor_peace_mode", False) else "关"
             return (
                 f"[地图编辑器] 当前地图: {world.map_name}(ID={world.map_id}, {world.osm_file}, r{getattr(world, 'layout_revision', 0)}) "
-                f"你的坐标: x={px:.2f}, y={py:.2f}, z={pz:.2f} | 蓝图实体={self._blueprint_count(world)}/{MAX_EDITOR_NPCS} | 镜像模式={mirror_tag}",
+                f"你的坐标: x={px:.2f}, y={py:.2f}, z={pz:.2f} | 蓝图={self._blueprint_count(world)}/{MAX_EDITOR_NPCS} "
+                f"| 我的镜像={mirror_tag} | 共建和平={peace_tag}",
                 [],
             )
 
@@ -870,7 +990,7 @@ class AdminMapEditor319:
         if sub == "autosave":
             if len(parts) > 3:
                 return f"[地图编辑器] 自动保存参数过多：{' '.join(parts[2:])}（请使用 /ed 自动保存 [开/关]）", []
-            cur = self._autosave_enabled(world)
+            cur = self._autosave_enabled(world, account)
             if len(parts) < 3:
                 nxt = not cur
             else:
@@ -881,13 +1001,13 @@ class AdminMapEditor319:
                     nxt = False
                 else:
                     return f"[地图编辑器] 自动保存参数无效：{parts[2]}（请使用 开/关 或省略参数切换）", []
-            self._room_autosave[wkey] = nxt
-            return f"[地图编辑器] 本房个人草稿自动保存已{'开启' if nxt else '关闭'}（不影响公共地图）。", []
+            self._room_autosave[pkey] = nxt
+            return f"[地图编辑器] 你的个人草稿自动保存已{'开启' if nxt else '关闭'}（不影响队友与公共地图）。", []
 
         if sub == "mirrormode":
             if len(parts) > 3:
                 return f"[地图编辑器] 镜像模式参数过多：{' '.join(parts[2:])}（请使用 /ed 镜像 [开/关]）", []
-            cur = self._mirror_enabled(world)
+            cur = self._mirror_enabled(world, account)
             if len(parts) < 3:
                 nxt = not cur
             else:
@@ -898,11 +1018,35 @@ class AdminMapEditor319:
                     nxt = False
                 else:
                     return f"[地图编辑器] 镜像模式参数无效：{parts[2]}（请使用 开/关 或省略参数切换）", []
-            self._room_mirror[wkey] = nxt
+            self._room_mirror[pkey] = nxt
             return (
-                f"[地图编辑器] 双边镜像模式已{'开启（/ed 放 将自动在对面 -X 对称生成敌方建筑，/ed 撤销 成对撤销）' if nxt else '关闭'}。",
+                f"[地图编辑器] 你的双边镜像模式已{'开启（/ed 放 将自动在对面 -X 对称生成敌方建筑，/ed 撤销 成对撤销，不影响队友开关）' if nxt else '关闭'}。",
                 [],
             )
+
+        if sub == "peace":
+            if len(parts) > 3:
+                return f"[地图编辑器] 和平模式参数过多：{' '.join(parts[2:])}（请使用 /ed 和平 [开/关]）", []
+            cur = bool(getattr(world, "editor_peace_mode", False))
+            if len(parts) < 3:
+                nxt = not cur
+            else:
+                arg = parts[2].lower()
+                if arg in ("on", "1", "开", "true"):
+                    nxt = True
+                elif arg in ("off", "0", "关", "false"):
+                    nxt = False
+                else:
+                    return f"[地图编辑器] 和平模式参数无效：{parts[2]}（请使用 开/关 或省略参数切换）", []
+            if hasattr(world, "editor_set_peace_mode"):
+                world.editor_set_peace_mode(nxt)
+            return (
+                f"[地图编辑器] 本房共建和平模式已{'开启（免疫玩家互伤与怪物攻击，可安心多人同图修建筑）' if nxt else '关闭（恢复正常战斗）'}。",
+                [],
+            )
+
+        if sub == "tp":
+            return "[地图编辑器] 请在多人战局房间中使用 /ed 找 [队友名]。", []
 
         if sub == "extend":
             return "[地图编辑器] 已申请延长本房编辑时间 (+60 分钟)。", []
@@ -944,6 +1088,7 @@ class AdminMapEditor319:
                 camp = self._default_camp(world, char_id, preset["kind"], x)
             placed, frames, perr = self._place_with_optional_mirror(
                 world,
+                account=account,
                 kind=preset["kind"],
                 base_id=preset["base_id"],
                 camp=camp,
@@ -956,13 +1101,13 @@ class AdminMapEditor319:
             if perr is not None:
                 return perr, []
             npc = placed[0]
-            self._last_placed[wkey] = {
+            self._last_placed[pkey] = {
                 "kind": preset["kind"], "base_id": preset["base_id"], "camp": camp,
                 "x": npc.x, "y": npc.y, "z": npc.z, "hp": preset["hp"],
                 "weapon_item_id": preset.get("weapon_item_id", 0),
             }
             saved_tip = ""
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                     saved_tip = " [已存草稿]"
@@ -981,7 +1126,7 @@ class AdminMapEditor319:
             )
 
         if sub == "copy":
-            src = self._last_placed.get(wkey)
+            src = self._last_placed.get(pkey)
             if src is None:
                 near = self._find_nearest_npc(world, px, pz)
                 if near is None:
@@ -998,6 +1143,7 @@ class AdminMapEditor319:
                 return f"[地图编辑器] 阵营参数无效：{parts[2]}（请使用 蓝/红/中 或 1/2/0）", []
             placed, frames, perr = self._place_with_optional_mirror(
                 world,
+                account=account,
                 kind=str(src["kind"]),
                 base_id=int(src["base_id"]),
                 camp=camp,
@@ -1010,13 +1156,13 @@ class AdminMapEditor319:
             if perr is not None:
                 return perr, []
             npc = placed[0]
-            self._last_placed[wkey] = {
+            self._last_placed[pkey] = {
                 "kind": npc.kind, "base_id": npc.base_id, "camp": npc.camp,
                 "x": npc.x, "y": npc.y, "z": npc.z, "hp": npc.max_hp,
                 "weapon_item_id": npc.weapon_item_id,
             }
             saved_tip = ""
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                     saved_tip = " [已存草稿]"
@@ -1028,9 +1174,9 @@ class AdminMapEditor319:
             )
 
         if sub == "mirror":
-            last = self._last_placed.get(wkey)
+            last = self._last_placed.get(pkey)
             if last is None:
-                return "[地图编辑器] 本房还没有最近放置的建筑，请先用 /ed 放 放置一个。", []
+                return "[地图编辑器] 你在本房还没有最近放置的建筑，请先用 /ed 放 放置一个。", []
             if self._blueprint_count(world) + 1 > MAX_EDITOR_NPCS:
                 return f"[地图编辑器] 静态蓝图实体数已达上限 ({MAX_EDITOR_NPCS})。", []
             opp_camp = 2 if last["camp"] == 1 else (1 if last["camp"] == 2 else 0)
@@ -1045,9 +1191,9 @@ class AdminMapEditor319:
                 x=mx, y=my, z=mz, hp=int(last["hp"]),
                 weapon_item_id=int(last.get("weapon_item_id", 0)),
             )
-            self._push_undo(world, {"op": "delete", "npc_id": npc.npc_id})
+            self._push_undo(world, {"op": "delete", "npc_id": npc.npc_id}, account=account)
             saved_tip = ""
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                     saved_tip = " [已存草稿]"
@@ -1095,9 +1241,9 @@ class AdminMapEditor319:
             old_bp = world.editor_get_blueprint_spec(nid) if hasattr(world, "editor_get_blueprint_spec") else None
             old_bp_pos = (float(old_bp["x"]), float(old_bp["y"]), float(old_bp["z"])) if old_bp is not None else None
             frames = world.editor_move_npc(nid, nx, ny, nz)
-            self._push_undo(world, {"op": "move", "npc_id": nid, "rt_pos": old_rt_pos, "bp_pos": old_bp_pos})
+            self._push_undo(world, {"op": "move", "npc_id": nid, "rt_pos": old_rt_pos, "bp_pos": old_bp_pos}, account=account)
             saved_tip = ""
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                     saved_tip = " [已存草稿]"
@@ -1128,9 +1274,9 @@ class AdminMapEditor319:
             old_bp = world.editor_get_blueprint_spec(nid) if hasattr(world, "editor_get_blueprint_spec") else None
             old_bp_camp = int(old_bp["camp"]) if old_bp is not None else None
             frames = world.editor_set_camp(nid, new_camp)
-            self._push_undo(world, {"op": "set_camp", "npc_id": nid, "rt_camp": old_camp, "bp_camp": old_bp_camp})
+            self._push_undo(world, {"op": "set_camp", "npc_id": nid, "rt_camp": old_camp, "bp_camp": old_bp_camp}, account=account)
             saved_tip = ""
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                     saved_tip = " [已存草稿]"
@@ -1177,9 +1323,9 @@ class AdminMapEditor319:
                 "npc_id": nid,
                 "rt_pos": old_rt_pos,
                 "bp_pos": old_bp_pos,
-            })
+            }, account=account)
             saved_tip = ""
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                     saved_tip = " [已存草稿]"
@@ -1215,9 +1361,9 @@ class AdminMapEditor319:
             frames = world.editor_delete_npc(nid)
             if not frames:
                 return f"[地图编辑器] 未找到实体 #{nid}", []
-            self._push_undo(world, {"op": "restore_one", "spec": old_spec, "in_blueprint": was_in_blueprint})
+            self._push_undo(world, {"op": "restore_one", "spec": old_spec, "in_blueprint": was_in_blueprint}, account=account)
             saved_tip = ""
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                     saved_tip = " [已存草稿]"
@@ -1229,9 +1375,10 @@ class AdminMapEditor319:
             prev_building_specs = [s.to_dict() for s in self._blueprint_specs(world) if s.kind in BUILDING_KINDS]
             count, frames = world.editor_clear_buildings()
             if count > 0 and prev_building_specs:
-                self._push_undo(world, {"op": "restore_buildings", "specs": prev_building_specs})
+                self._clear_room_undo(world, keep_account=account)
+                self._push_undo(world, {"op": "restore_buildings", "specs": prev_building_specs}, account=account)
             saved_tip = ""
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                     saved_tip = " [已存草稿]"
@@ -1245,9 +1392,10 @@ class AdminMapEditor319:
         if sub == "clear":
             prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
             count, frames = world.editor_clear_all()
-            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs})
+            self._clear_room_undo(world, keep_account=account)
+            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs}, account=account)
             saved_tip = ""
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                     saved_tip = " [已存草稿]"
@@ -1259,9 +1407,9 @@ class AdminMapEditor319:
             )
 
         if sub == "undo":
-            stack = self._undo_stacks.get(wkey)
+            stack = self._undo_stacks.get(pkey)
             if not stack:
-                return "[地图编辑器] 本房没有可撤销的操作。", []
+                return "[地图编辑器] 你在本房没有可撤销的操作。", []
             # Peek first and ONLY pop AFTER the inverse action succeeds so failed undo never loses history!
             action = stack[-1]
             op = action.get("op")
@@ -1304,20 +1452,93 @@ class AdminMapEditor319:
             except Exception as exc:
                 return f"[地图编辑器] 撤销失败（撤销记录已保留，现场未变更）：{exc}", []
             stack.pop()
-            if self._autosave_enabled(world):
+            if self._autosave_enabled(world, account):
                 try:
                     self._save_draft(account, world)
                 except OSError:
                     pass
-            return f"[地图编辑器] 已撤销上一步 ({op})，当前实体数={len(world.npcs)}", frames
+            return f"[地图编辑器] 已撤销你的上一步 ({op})，当前实体数={len(world.npcs)}", frames
 
         if sub == "drafts":
+            collab = self.store.collab_summary(world.map_id, world.osm_file)
             rows = self.store.list_drafts(world.map_id, world.osm_file)
-            if not rows:
-                return f"[地图编辑器] 当前地图 {world.map_name}(ID={world.map_id}) 暂无玩家草稿。", []
-            summary = ", ".join(f"{r['account']}({r['buildings']}建筑/{r['total']}实体)" for r in rows[:12])
-            hint = "（管理员可用 /ed 加载草稿 <账号> 预览）" if self.can_publish_public(account) else ""
-            return f"[地图编辑器] 当前地图草稿共 {len(rows)} 份：{summary}{hint}", []
+            segs: list[str] = []
+            if collab is not None:
+                segs.append(f"[共享协作 r{collab['revision']}: {collab['buildings']}建筑/{collab['total']}实体, 最近:{collab['author']}]")
+            if rows:
+                segs.append("个人草稿: " + ", ".join(f"{r['account']}({r['buildings']}建筑/{r['total']}实体)" for r in rows[:10]))
+            if not segs:
+                return f"[地图编辑器] 当前地图 {world.map_name}(ID={world.map_id}) 暂无共享协作或个人草稿。", []
+            hint = "（/ed 加载共享 拉取共享版；管理员可用 /ed 加载草稿 <账号>）" if self.can_publish_public(account) else "（/ed 加载共享 拉取共享版，/ed 提交 保存至共享版）"
+            return f"[地图编辑器] {world.map_name} {' | '.join(segs)} {hint}", []
+
+        if sub == "savecollab":
+            try:
+                _p, new_rev = self.store.save_collab(
+                    account,
+                    world.map_id, world.map_name, world.osm_file, world.mode_type,
+                    self._blueprint_specs(world),
+                    camp_anchors=world.camp_anchors,
+                )
+            except (OSError, MapLayoutConflictError) as exc:
+                return f"[地图编辑器] 共享协作草稿提交失败：{exc}", []
+            b_cnt = sum(1 for s in self._blueprint_specs(world) if s.kind in BUILDING_KINDS)
+            return (
+                f"[地图编辑器] 已提交至本图共享协作草稿 (r{new_rev}，含 {b_cnt} 座建筑)，队友可随时 /ed 加载共享 或在网页编辑器同步查看！",
+                [],
+            )
+
+        if sub == "loadcollab":
+            try:
+                draft = self.store.load_collab(world.map_id, world.osm_file)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                return f"[地图编辑器] 共享协作草稿损坏，已拒绝加载（现场未修改）：{exc}", []
+            if draft is None or not isinstance(draft, dict):
+                return f"[地图编辑器] 当前地图 {world.map_name} 暂无共享协作草稿，请先摆好后 /ed 提交。", []
+            try:
+                validated_entities = validate_entity_specs(draft.get("entities"), valid_base_ids=self._npc_base_ids())
+            except ValueError as exc:
+                return f"[地图编辑器] 共享协作草稿校验失败，已拒绝加载（现场未修改）：{exc}", []
+            prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
+            try:
+                frames = world.editor_restore_snapshot(validated_entities)
+            except (ValueError, TypeError, KeyError, OverflowError, Exception) as exc:
+                return f"[地图编辑器] 共享协作草稿构建失败，已拒绝加载（现场未修改）：{exc}", []
+            self._clear_room_undo(world, keep_account=account)
+            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs}, account=account)
+            return (
+                f"[地图编辑器] 已加载共享协作草稿 (r{draft.get('revision', 0)}，最近提交:{draft.get('author', '')})，当前实体数={len(world.npcs)}",
+                frames,
+            )
+
+        if sub == "merge":
+            if len(parts) < 3:
+                return "[地图编辑器] 用法: /ed 合并草稿 <共享|自己账号>（管理员可合并任意账号草稿的建筑层）", []
+            src_arg = parts[2].strip()
+            src_low = src_arg.lower()
+            try:
+                if src_low in ("共享", "collab", "shared"):
+                    draft = self.store.load_collab(world.map_id, world.osm_file)
+                    src_label = "共享协作草稿"
+                else:
+                    target_acct = src_arg if self.can_publish_public(account) else account
+                    draft = self.store.load_draft(target_acct, world.map_id, world.osm_file)
+                    src_label = f"账号 {target_acct} 的草稿"
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                return f"[地图编辑器] 草稿文件损坏，合并已取消（现场未修改）：{exc}", []
+            if draft is None or not isinstance(draft, dict):
+                return f"[地图编辑器] 未找到 {src_label}。", []
+            try:
+                validated = validate_entity_specs(draft.get("entities"), valid_base_ids=self._npc_base_ids())
+                added_ids, skipped_dup, frames = world.editor_merge_buildings(validated)
+            except (ValueError, TypeError, OverflowError) as exc:
+                return f"[地图编辑器] 合并建筑失败（现场未修改）：{exc}", []
+            if added_ids:
+                self._push_undo(world, {"op": "delete_many", "npc_ids": added_ids}, account=account)
+            return (
+                f"[地图编辑器] 已从 {src_label} 合并新增 {len(added_ids)} 座建筑（自动跳过 {skipped_dup} 座重复位置），可 /ed 撤销 还原。",
+                frames,
+            )
 
         if sub == "save":
             # Support `/ed save public` or `/ed 保存 公共` as shorthand for publish
@@ -1330,13 +1551,13 @@ class AdminMapEditor319:
                 except OSError as exc:
                     return f"[地图编辑器] 个人草稿保存失败：{exc}", []
                 return (
-                    f"[地图编辑器] 已保存 {len(self._blueprint_specs(world))} 个静态布局实体到个人草稿 {saved.parent.name}/{saved.name}（不影响公共地图）",
+                    f"[地图编辑器] 已保存 {len(self._blueprint_specs(world))} 个静态布局实体到个人草稿 {saved.parent.name}/{saved.name}（不影响公共地图；多人接力请用 /ed 提交）",
                     [],
                 )
 
         if sub == "publish":
             if not self.can_publish_public(account):
-                return "[地图编辑器] 权限不足：仅管理员可使用 /ed 发布 覆盖公共地图，普通账号请使用 /ed 保存 写入个人草稿。", []
+                return "[地图编辑器] 权限不足：仅管理员可使用 /ed 发布 覆盖公共地图，普通账号请使用 /ed 提交（共享协作）或 /ed 保存（个人草稿）。", []
             flags = {p.lower() for p in parts[2:]}
             force = bool(flags & {"force", "强制"})
             sync_same = bool(flags & {"sync", "同图", "同步"})
@@ -1368,6 +1589,8 @@ class AdminMapEditor319:
             )
 
         if sub == "loaddraft":
+            if len(parts) >= 3 and parts[2].strip().lower() in ("共享", "collab", "shared"):
+                return self.handle_command(account, char_id, "/ed 加载共享", world, player_pos)
             target_acct = account
             if len(parts) >= 3 and self.can_publish_public(account):
                 target_acct = parts[2]
@@ -1387,14 +1610,14 @@ class AdminMapEditor319:
                 frames = world.editor_restore_snapshot(validated_entities)
             except (ValueError, TypeError, KeyError, OverflowError, Exception) as exc:
                 return f"[地图编辑器] 草稿实体构建/编码失败，已拒绝加载（现场未修改）：{exc}", []
-            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs})
+            self._clear_room_undo(world, keep_account=account)
+            self._push_undo(world, {"op": "restore_clear", "specs": prev_specs}, account=account)
             return f"[地图编辑器] 已加载账号 {target_acct} 的草稿布局，当前实体数={len(world.npcs)}", frames
 
         if sub == "reload":
             frames = world.reload_from_layout(self.store)
-            # Clear stale pre-reload undo history & last_placed so old undo entries cannot collide or exceed 128!
-            self._undo_stacks.pop(wkey, None)
-            self._last_placed.pop(wkey, None)
-            return f"[地图编辑器] 已从公共地图磁盘重载布局 (r{getattr(world, 'layout_revision', 0)})，当前实体数={len(world.npcs)}（已重置撤销栈）", frames
+            # Clear stale pre-reload undo history & last_placed for ALL players in this room!
+            self._clear_room_undo(world, keep_account=None)
+            return f"[地图编辑器] 已从公共地图磁盘重载布局 (r{getattr(world, 'layout_revision', 0)})，当前实体数={len(world.npcs)}（已重置全房撤销栈）", frames
 
         return f"[地图编辑器] 未知子命令 {sub}，请输入 /ed 帮助 查看用法。", []

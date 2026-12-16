@@ -173,11 +173,11 @@ class MapEditorV2AndClearedMapsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(w1.editor_blueprint_specs()), MAX_EDITOR_NPCS)
 
             # Undo failure must preserve undo stack!
-            editor._push_undo(w1, {"op": "restore_clear", "specs": [{"id": -1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0}]})
-            stack_before = len(editor._undo_stacks[id(w1)])
+            editor._push_undo(w1, {"op": "restore_clear", "specs": [{"id": -1, "kind": "tower", "base_id": 12000, "x": 1.0, "z": 1.0}]}, account="986036734")
+            stack_before = editor.undo_depth(w1, "986036734")
             rep_uf, _ = editor.handle_command("986036734", 1, "/ed 撤销", w1, (0.0, 10.0, 0.0))
             self.assertIn("撤销失败", rep_uf)
-            self.assertEqual(len(editor._undo_stacks[id(w1)]), stack_before)
+            self.assertEqual(editor.undo_depth(w1, "986036734"), stack_before)
 
             # Edge 2: Single-wave dual-boss -> kill 40114 -> `/ed del` corpse -> `/ed clear` + `/ed undo` MUST keep 40141 alive!
             c2 = BattleCombat319(2000, "haizeilaixi.osm", {2: 1}, {2: (0.0, 10.0, 0.0)}, mode_type=15)
@@ -310,11 +310,11 @@ class MapEditorV2AndClearedMapsTest(unittest.IsolatedAsyncioTestCase):
             for bad_m in ("/ed 镜像 xxx", "/ed 镜像 on xxx"):
                 rep_badm, _ = editor.handle_command("986036734", 1, bad_m, w4, (-20.0, 10.0, 0.0))
                 self.assertIn("参数", rep_badm)
-                self.assertFalse(editor._mirror_enabled(w4))
+                self.assertFalse(editor._mirror_enabled(w4, "986036734"))
             for bad_a in ("/ed autosave xxx", "/ed autosave on xxx"):
                 rep_bada, _ = editor.handle_command("986036734", 1, bad_a, w4, (-20.0, 10.0, 0.0))
                 self.assertIn("参数", rep_bada)
-                self.assertFalse(editor._autosave_enabled(w4))
+                self.assertFalse(editor._autosave_enabled(w4, "986036734"))
             editor.handle_command("986036734", 1, "/ed 镜像 开", w4, (-20.0, 10.0, 0.0))
             editor.handle_command("986036734", 1, "/ed 放 塔", w4, (-20.0, 10.0, 0.0))
             ids_before = sorted(w4.npcs.keys())

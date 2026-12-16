@@ -276,6 +276,7 @@ class BattleCombat319:
         self.world = world_index
         self.geometry = map_geometry or default_map_geometry319()
         self.match_started_at: float = time.monotonic()
+        self.peace_mode: bool = False
         self.sit_heal_interval_sec: float = self.geometry.sit_heal_interval_sec()
         self.prof_switch_cd_sec: float = self.geometry.prof_switch_cd_sec()
         self.rng = rng or random.Random()
@@ -363,6 +364,8 @@ class BattleCombat319:
 
         Returns `(broadcast_frames, per_char_private_frames)`.
         """
+        if self.peace_mode:
+            return [], {}
         if len(payload) < 18:
             return [], {}
         attacker = self.combatants.get(attacker_id)

@@ -970,13 +970,14 @@ class Rooms319:
             pos = settings.current.positions.get(cid) if (settings and settings.current) else None
             reply, bc = self.map_editor.handle_command(account, cid, text, world, pos)
             parts = text.strip().split()
+            sub_tok = parts[1].lower() if len(parts) >= 2 else ""
+            room_notice: str | None = None
             if (
                 settings is not None
                 and settings.current is not None
                 and world is not None
                 and not getattr(world, "finished", False)
-                and len(parts) >= 2
-                and parts[1].lower() in ("extend", "延时", "加时")
+                and sub_tok in ("extend", "延时", "加时")
                 and self.map_editor.is_admin(account)
             ):
                 now_m = time.monotonic()
@@ -987,11 +988,107 @@ class Rooms319:
                 rem_min = max(1, int(round((new_dl - now_m) / 60.0)))
                 if added_min > 0:
                     reply = f"[地图编辑器] 本房编辑时间已延长 +{added_min} 分钟（当前剩余 {rem_min} 分钟，上限 240 分钟）。"
+                    room_notice = f"延长了本房编辑时间 +{added_min} 分钟（剩余 {rem_min} 分钟）"
                 else:
                     reply = f"[地图编辑器] 本房编辑时间已达上限（当前剩余 {rem_min} 分钟）。"
-            if room is not None and bc:
-                self._broadcast_battle(room, bc, {})
+            elif (
+                settings is not None
+                and settings.current is not None
+                and world is not None
+                and sub_tok in ("tp", "找", "集合")
+                and self.map_editor.is_admin(account)
+                and room is not None
+            ):
+                target_query = parts[2].strip().casefold() if len(parts) >= 3 else ""
+                others = [p for p in room.players if p.char_id != cid and p.char_id in settings.current.positions]
+                target_p = None
+                if target_query:
+                    for p in others:
+                        if target_query in p.char_name.casefold():
+                            target_p = p
+                            break
+                elif others:
+                    target_p = others[0]
+                if target_p is None:
+                    reply = "[地图编辑器] 当前房间没有可传送的队友（或未找到该角色名）。"
+                else:
+                    tx, ty, tz = settings.current.positions[target_p.char_id]
+                    nx = max(-495.0, min(495.0, tx + 2.0))
+                    ny = world._resolve_server_y(nx, tz, ty)
+                    settings.current.positions[cid] = (nx, ny, tz)
+                    bc = [
+                        struct.pack("<BBIfff", 4, 0x28, cid, 8.0, nx, tz),
+                        world.encode_fresh_user_pos(cid, nx, tz),
+                    ]
+                    reply = f"[地图编辑器] 已传送到队友 {target_p.char_name} 身边 ({nx:.1f}, {tz:.1f})。"
+            if room is not None:
+                if bc:
+                    self._broadcast_battle(room, bc, {})
+                # Broadcast real-time co-building feed to OTHER teammates in the same room
+                if room_notice is None and (
+                    bc or sub_tok in ("savecollab", "提交", "共享保存", "提交共享", "peace", "和平", "和平模式", "publish", "发布")
+                ) and "失败" not in reply and "权限不足" not in reply and "无效" not in reply and "越界" not in reply and "参数" not in reply and "拒绝" not in reply:
+                    room_notice = reply.replace("[地图编辑器] ", "", 1)
+                if room_notice and len(room.players) > 1:
+                    role = getattr(session.postauth_machine, "character", None)
+                    actor_name = getattr(role, "name", None) or str(account or cid)
+                    peer_frame = encode_system_message(f"[共建] {actor_name}: {room_notice}")
+                    priv_peers = {p.char_id: [peer_frame] for p in room.players if p.char_id != cid}
+                    if priv_peers:
+                        self._broadcast_battle(room, [], priv_peers)
             return reply
+
+    def live_players_on_map(self, map_id: int) -> list[dict[str, Any]]:
+        """Read-only snapshot of live character positions in active battle rooms running `map_id` (for Web Editor overlay)."""
+        with self.lock:
+            out: list[dict[str, Any]] = []
+            for room in self.registry.list_rooms():
+                if room.map_id != map_id:
+                    continue
+                st = self.settings.get(room.room_id)
+                if st is None or st.current is None or st.current.world is None:
+                    continue
+                for p in room.players:
+                    pos = st.current.positions.get(p.char_id)
+                    if pos is None:
+                        continue
+                    out.append({
+                        "room_id": room.room_id,
+                        "char_id": p.char_id,
+                        "name": p.char_name,
+                        "camp": int(st.camps.get(p.char_id, 0)),
+                        "x": round(float(pos[0]), 2),
+                        "y": round(float(pos[1]), 2),
+                        "z": round(float(pos[2]), 2),
+                    })
+            return out
+
+    def sync_collab_to_account_room(self, account: str, map_id: int, validated_entities: list[dict[str, Any]]) -> int:
+        """Push a validated layout from the Web Editor straight into any active battle room on `map_id` where `account` is present."""
+        acct_cf = str(account or "").casefold()
+        synced_rooms = 0
+        with self.lock:
+            for room in self.registry.list_rooms():
+                if room.map_id != map_id:
+                    continue
+                st = self.settings.get(room.room_id)
+                if st is None or st.current is None or st.current.world is None:
+                    continue
+                has_member = any(
+                    getattr(self.members.get(p.char_id), "authenticated_account", "").casefold() == acct_cf
+                    for p in room.players
+                )
+                if not has_member and not self.map_editor.can_publish_public(account):
+                    continue
+                world = st.current.world
+                if getattr(world, "finished", False):
+                    continue
+                frames = world.editor_restore_snapshot(validated_entities)
+                self.map_editor._clear_room_undo(world, keep_account=None)
+                notice = encode_system_message(f"[共建] {account} 从网页编辑器同步了最新建筑布局（当前实体={len(world.npcs)}）")
+                self._broadcast_battle(room, [*frames, notice], {})
+                synced_rooms += 1
+        return synced_rooms
 
     def _move(self, session, room, settings, payload):
         machine = session.postauth_machine
