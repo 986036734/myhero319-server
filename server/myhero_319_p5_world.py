@@ -255,7 +255,9 @@ class BattleWorld319:
         # Static editor blueprint strictly separated from live combat NPC state
         self.layout_revision: int = 0
         self.layout_existed_on_disk: bool = False
+        self.collab_revision: int = 0
         self.editor_peace_mode: bool = False
+        self._editor_mutation_seq: int = 0
         self._editor_blueprint: dict[int, dict[str, Any]] = {}
 
         if layout_store is not None:

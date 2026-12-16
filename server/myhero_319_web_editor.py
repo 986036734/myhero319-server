@@ -3,8 +3,8 @@
 Security & concurrency guarantees:
 - Authenticates against the real SQLite `AccountStore` (`verify_md5` PBKDF2 timing-safe verifier) with per-IP
   brute-force rate limiting and `HttpOnly; SameSite=Lax` CSPRNG session cookies + `X-Editor-CSRF` header.
-- Strict draft vs public isolation: regular registered players edit the map's shared `_collab` collaborative
-  layout (`drafts/_collab/<map>.json`) and may sync to their own active battle room, but NEVER overwrite public
+- Strict draft vs public isolation: regular registered players edit the map's shared collaborative
+  layout (`drafts/collab/<map>.json`) and may sync to their own active battle room, but NEVER overwrite public
   `data/maps_319/*.json` (enforced via `can_publish_public`, HTTP 403 otherwise).
 - All mutations run under per-map `RLock` + `MapLayoutStore319._map_file_lock` + `validate_entity_specs` +
   atomic JSON writes + per-user undo stacks (two web builders on the same map NEVER undo each other's edits).
@@ -114,10 +114,11 @@ class WebMapEditorService319:
 
         self._auth_lock = threading.Lock()
         self._sessions: dict[str, dict[str, Any]] = {}
-        self._login_fails: dict[str, list[float]] = {}
+        self._login_attempts: dict[str, list[tuple[float, str]]] = {}
 
         self._meta_lock = threading.Lock()
         self._map_locks: dict[str, threading.RLock] = {}
+        self._map_next_id: dict[str, int] = {}
         self._presence: dict[str, dict[str, dict[str, Any]]] = {}
         self._activity: dict[str, list[dict[str, Any]]] = {}
         self._web_undo: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -137,32 +138,35 @@ class WebMapEditorService319:
         """Verify credentials against SQLite `AccountStore`. Returns `(http_status, payload, sid_or_none)`."""
         now = time.monotonic()
         ip_key = str(client_ip or "unknown")[:64]
+        attempt_tok = secrets.token_hex(8)
         with self._auth_lock:
-            fails = [t for t in self._login_fails.get(ip_key, []) if now - t < LOGIN_WINDOW_SECONDS]
-            self._login_fails[ip_key] = fails
-            if len(fails) >= LOGIN_MAX_ATTEMPTS:
+            attempts = [(t, tok) for (t, tok) in self._login_attempts.get(ip_key, []) if now - t < LOGIN_WINDOW_SECONDS]
+            if len(attempts) >= LOGIN_MAX_ATTEMPTS:
+                self._login_attempts[ip_key] = attempts
                 return 429, {"error": "登录尝试过于频繁，请 1 分钟后再试。"}, None
+            attempts.append((now, attempt_tok))
+            self._login_attempts[ip_key] = attempts
 
         if not isinstance(account, str) or not isinstance(password, str):
-            with self._auth_lock:
-                self._login_fails.setdefault(ip_key, []).append(now)
             return 400, {"error": "账号和密码必须为字符串。"}, None
         acct_clean = account.strip()
         pwd_raw = password
         if not acct_clean or not pwd_raw or len(acct_clean) > 32 or len(pwd_raw) > 64:
-            with self._auth_lock:
-                self._login_fails.setdefault(ip_key, []).append(now)
             return 401, {"error": "账号或密码错误。"}, None
 
-        md5_hex = hashlib.md5(pwd_raw.encode("utf-8")).hexdigest()
+        try:
+            acct_clean.encode("utf-8")
+            pwd_bytes = pwd_raw.encode("utf-8")
+        except UnicodeEncodeError:
+            return 400, {"error": "账号或密码包含非法字符。"}, None
+
+        md5_hex = hashlib.md5(pwd_bytes).hexdigest()
         ok = False
         try:
             ok = bool(self.account_store.verify_md5(acct_clean, md5_hex))
         except Exception:
             ok = False
         if not ok or not self.map_editor.is_admin(acct_clean):
-            with self._auth_lock:
-                self._login_fails.setdefault(ip_key, []).append(now)
             return 401, {"error": "账号或密码错误，请确认已在注册页完成注册。"}, None
 
         sid = secrets.token_urlsafe(32)
@@ -176,7 +180,7 @@ class WebMapEditorService319:
                 "created_at": now,
                 "expires_at": now + SESSION_TTL_SECONDS,
             }
-            self._login_fails.pop(ip_key, None)
+            self._login_attempts.pop(ip_key, None)
         return 200, {
             "account": acct_clean,
             "csrf": csrf,
@@ -222,7 +226,14 @@ class WebMapEditorService319:
 
     @staticmethod
     def verify_csrf(sess: dict[str, Any], token: str | None) -> bool:
-        return bool(token) and secrets.compare_digest(str(sess["csrf"]), str(token))
+        if not token or not isinstance(token, str):
+            return False
+        try:
+            expected = str(sess["csrf"]).encode("utf-8")
+            provided = token.encode("utf-8")
+        except (TypeError, ValueError, UnicodeEncodeError):
+            return False
+        return secrets.compare_digest(expected, provided)
 
     # ---- Map Registry & Geometry ----
 
@@ -448,18 +459,45 @@ class WebMapEditorService319:
             "max_entities": MAX_EDITOR_NPCS,
         }
 
-    def _alloc_unique_id(self, entities: list[dict[str, Any]]) -> int:
+    @staticmethod
+    def _entity_fingerprint(e: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            int(e.get("id", 0)),
+            str(e.get("kind", "")),
+            int(e.get("base_id", 0)),
+            int(e.get("camp", 0)),
+            round(float(e.get("x", 0.0)), 3),
+            round(float(e.get("y", 0.0)), 3),
+            round(float(e.get("z", 0.0)), 3),
+            int(e.get("hp", 0)),
+            e.get("weapon_item_id"),
+            e.get("pair_id"),
+        )
+
+    def _alloc_unique_id(self, mkey: str, entities: list[dict[str, Any]]) -> int:
+        """Allocate a strictly monotonic per-map ID (never immediately reusing deleted IDs)."""
         used = {int(e["id"]) for e in entities if isinstance(e.get("id"), int)}
-        cand = max(used, default=9499) + 1
+        max_used = max(used, default=9499)
+        cur = self._map_next_id.get(mkey, 9500)
+        cand = max(cur, (max_used + 1) if max_used < 0xFFFFFFFF else cur)
         if not (1 <= cand <= 0xFFFFFFFF):
-            cand = 9500
+            cand = 1
         for _ in range(len(used) + 4):
             if cand not in used:
+                self._map_next_id[mkey] = (cand + 1) if cand < 0xFFFFFFFF else 1
                 return cand
             cand = (cand + 1) if cand < 0xFFFFFFFF else 1
         raise ValueError("NPC ID space exhausted")
 
-    def _save_collab_entities(self, info: dict[str, Any], account: str, entities: list[dict[str, Any]], anchors: dict[str, Any]) -> int:
+    def _save_collab_entities(
+        self,
+        info: dict[str, Any],
+        account: str,
+        entities: list[dict[str, Any]],
+        anchors: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> int:
         validated = validate_entity_specs(entities, valid_base_ids=self.map_editor._npc_base_ids())
         specs = [
             MapEntitySpec(
@@ -471,7 +509,7 @@ class WebMapEditorService319:
         ]
         _p, new_rev = self.store.save_collab(
             account, info["map_id"], info["map_name"], info["osm_file"], info["mode_type"],
-            specs, camp_anchors=anchors, create_backup=True,
+            specs, camp_anchors=anchors, create_backup=True, expected_revision=expected_revision,
         )
         return new_rev
 
@@ -491,13 +529,30 @@ class WebMapEditorService319:
 
         if op == "cursor":
             cx, cz = body.get("x"), body.get("z")
-            fx = float(cx) if (isinstance(cx, (int, float)) and not isinstance(cx, bool) and math.isfinite(float(cx))) else None
-            fz = float(cz) if (isinstance(cz, (int, float)) and not isinstance(cz, bool) and math.isfinite(float(cz))) else None
+            try:
+                if cx is None:
+                    fx = None
+                elif isinstance(cx, bool) or not isinstance(cx, (int, float)):
+                    return 400, {"error": "无效光标 X 坐标"}
+                else:
+                    fx = float(cx)
+                    if not math.isfinite(fx) or abs(fx) > COORD_BOUND:
+                        return 400, {"error": "光标 X 坐标越界"}
+                if cz is None:
+                    fz = None
+                elif isinstance(cz, bool) or not isinstance(cz, (int, float)):
+                    return 400, {"error": "无效光标 Z 坐标"}
+                else:
+                    fz = float(cz)
+                    if not math.isfinite(fz) or abs(fz) > COORD_BOUND:
+                        return 400, {"error": "光标 Z 坐标越界"}
+            except (TypeError, ValueError, OverflowError):
+                return 400, {"error": "无效光标坐标"}
             pres = self._touch_presence(mkey, account, fx, fz)
             return 200, {"ok": True, "presence": pres}
 
         with self._map_lock(mkey):
-            entities, anchors, _rev, _author = self._active_layout(info)
+            entities, anchors, cur_rev, _author = self._active_layout(info)
             entities = [dict(e) for e in entities]
             undo_key = (mkey, acf)
 
@@ -537,7 +592,7 @@ class WebMapEditorService319:
                 if len(entities) + needed > MAX_EDITOR_NPCS:
                     return 400, {"error": f"实体数将超过上限 ({MAX_EDITOR_NPCS})"}
                 y1 = self._snap_y(info["osm_file"], x, z)
-                id1 = self._alloc_unique_id(entities)
+                id1 = self._alloc_unique_id(mkey, entities)
                 e1 = {
                     "id": id1, "kind": preset["kind"], "base_id": preset["base_id"], "camp": camp,
                     "x": x, "y": y1, "z": z, "hp": preset["hp"],
@@ -546,11 +601,12 @@ class WebMapEditorService319:
                     e1["weapon_item_id"] = int(preset["weapon_item_id"])
                 entities.append(e1)
                 added_ids = [id1]
+                added_ents = [dict(e1)]
                 if mirror:
                     mx, mz = round(-x, 3), z
                     opp = 2 if camp == 1 else (1 if camp == 2 else 0)
                     y2 = self._snap_y(info["osm_file"], mx, mz, y1)
-                    id2 = self._alloc_unique_id(entities)
+                    id2 = self._alloc_unique_id(mkey, entities)
                     e2 = {
                         "id": id2, "kind": preset["kind"], "base_id": preset["base_id"], "camp": opp,
                         "x": mx, "y": y2, "z": mz, "hp": preset["hp"],
@@ -559,13 +615,16 @@ class WebMapEditorService319:
                         e2["weapon_item_id"] = int(preset["weapon_item_id"])
                     entities.append(e2)
                     added_ids.append(id2)
+                    added_ents.append(dict(e2))
                 try:
-                    new_rev = self._save_collab_entities(info, account, entities, anchors)
+                    new_rev = self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                except MapLayoutConflictError as exc:
+                    return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
                     return 400, {"error": f"保存失败: {exc}"}
                 with self._meta_lock:
                     st = self._web_undo.setdefault(undo_key, [])
-                    st.append({"op": "delete_ids", "ids": added_ids})
+                    st.append({"op": "delete_ids", "ids": added_ids, "expected": added_ents})
                     del st[:-30]
                 label = next((p["label"] for p in WEB_PALETTE if p["key"] == preset_key), preset_key)
                 self._record_activity(mkey, account, f"{'镜像放置' if mirror else '放置'} {label}×{len(added_ids)} @ ({x:.1f},{z:.1f})")
@@ -593,13 +652,23 @@ class WebMapEditorService319:
                 old = dict(entities[idx])
                 ny = self._snap_y(info["osm_file"], nx, nz, float(old.get("y", 10.0)))
                 entities[idx]["x"], entities[idx]["y"], entities[idx]["z"] = nx, ny, nz
+                after_ent = dict(entities[idx])
                 try:
-                    self._save_collab_entities(info, account, entities, anchors)
+                    self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                except MapLayoutConflictError as exc:
+                    return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
                     return 400, {"error": f"保存失败: {exc}"}
                 with self._meta_lock:
                     st = self._web_undo.setdefault(undo_key, [])
-                    st.append({"op": "restore_pos", "id": eid, "x": old["x"], "y": old.get("y", 10.0), "z": old["z"]})
+                    st.append({
+                        "op": "restore_pos",
+                        "id": eid,
+                        "x": old["x"],
+                        "y": old.get("y", 10.0),
+                        "z": old["z"],
+                        "expected": after_ent,
+                    })
                     del st[:-30]
                 self._record_activity(mkey, account, f"移动 #{eid} -> ({nx:.1f},{nz:.1f})")
                 return self.get_map_state(sess, info["map_id"])
@@ -614,13 +683,16 @@ class WebMapEditorService319:
                     return 404, {"error": f"未找到实体 #{eid}"}
                 old_camp = int(entities[idx].get("camp", 0))
                 entities[idx]["camp"] = int(camp)
+                after_ent = dict(entities[idx])
                 try:
-                    self._save_collab_entities(info, account, entities, anchors)
+                    self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                except MapLayoutConflictError as exc:
+                    return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
                     return 400, {"error": f"保存失败: {exc}"}
                 with self._meta_lock:
                     st = self._web_undo.setdefault(undo_key, [])
-                    st.append({"op": "restore_camp", "id": eid, "camp": old_camp})
+                    st.append({"op": "restore_camp", "id": eid, "camp": old_camp, "expected": after_ent})
                     del st[:-30]
                 self._record_activity(mkey, account, f"修改 #{eid} 阵营 -> {camp}")
                 return self.get_map_state(sess, info["map_id"])
@@ -634,7 +706,9 @@ class WebMapEditorService319:
                     return 404, {"error": f"未找到实体 #{eid}"}
                 removed = dict(entities.pop(idx))
                 try:
-                    self._save_collab_entities(info, account, entities, anchors)
+                    self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                except MapLayoutConflictError as exc:
+                    return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
                     return 400, {"error": f"保存失败: {exc}"}
                 with self._meta_lock:
@@ -650,14 +724,16 @@ class WebMapEditorService319:
                 if not removed_blds:
                     return self.get_map_state(sess, info["map_id"])
                 try:
-                    self._save_collab_entities(info, account, kept, anchors)
+                    new_rev = self._save_collab_entities(info, account, kept, anchors, expected_revision=cur_rev)
+                except MapLayoutConflictError as exc:
+                    return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
                     return 400, {"error": f"保存失败: {exc}"}
                 with self._meta_lock:
                     for k in [k for k in self._web_undo if k[0] == mkey and k[1] != acf]:
                         self._web_undo.pop(k, None)
                     st = self._web_undo.setdefault(undo_key, [])
-                    st.append({"op": "restore_buildings", "entities": removed_blds})
+                    st.append({"op": "restore_buildings", "entities": removed_blds, "expected_rev": new_rev})
                     del st[:-30]
                 self._record_activity(mkey, account, f"清空了 {len(removed_blds)} 座建筑")
                 return self.get_map_state(sess, info["map_id"])
@@ -665,7 +741,9 @@ class WebMapEditorService319:
             if op == "restore_public":
                 pub_ents = [dict(e) for e in info["public_data"].get("entities", [])]
                 try:
-                    self._save_collab_entities(info, account, pub_ents, anchors)
+                    self._save_collab_entities(info, account, pub_ents, anchors, expected_revision=cur_rev)
+                except MapLayoutConflictError as exc:
+                    return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
                     return 400, {"error": f"重置失败: {exc}"}
                 with self._meta_lock:
@@ -682,37 +760,51 @@ class WebMapEditorService319:
                     act = st[-1]
                 uop = act.get("op")
                 if uop == "delete_ids":
-                    rm_set = set(act["ids"])
+                    by_id = {e.get("id"): e for e in entities}
+                    expected_list = act.get("expected") or []
+                    if not expected_list:
+                        return 409, {"error": "撤销冲突：缺少实体快照，已取消撤销"}
+                    for exp in expected_list:
+                        cur_ent = by_id.get(exp["id"])
+                        if cur_ent is None or self._entity_fingerprint(cur_ent) != self._entity_fingerprint(exp):
+                            return 409, {"error": f"撤销冲突：实体 #{exp['id']} 已被队友删除、修改或替换，为防止误删已取消撤销"}
+                    rm_set = {exp["id"] for exp in expected_list}
                     entities = [e for e in entities if e.get("id") not in rm_set]
                 elif uop == "restore_pos":
-                    for e in entities:
-                        if e.get("id") == act["id"]:
-                            e["x"], e["y"], e["z"] = act["x"], act["y"], act["z"]
-                            break
+                    cur_ent = next((e for e in entities if e.get("id") == act["id"]), None)
+                    exp = act.get("expected")
+                    if cur_ent is None or exp is None or self._entity_fingerprint(cur_ent) != self._entity_fingerprint(exp):
+                        return 409, {"error": f"撤销冲突：实体 #{act['id']} 已被队友移动、修改或删除，已取消撤销"}
+                    cur_ent["x"], cur_ent["y"], cur_ent["z"] = act["x"], act["y"], act["z"]
                 elif uop == "restore_camp":
-                    for e in entities:
-                        if e.get("id") == act["id"]:
-                            e["camp"] = act["camp"]
-                            break
+                    cur_ent = next((e for e in entities if e.get("id") == act["id"]), None)
+                    exp = act.get("expected")
+                    if cur_ent is None or exp is None or self._entity_fingerprint(cur_ent) != self._entity_fingerprint(exp):
+                        return 409, {"error": f"撤销冲突：实体 #{act['id']} 已被队友修改或删除，已取消撤销"}
+                    cur_ent["camp"] = act["camp"]
                 elif uop == "restore_entity":
                     ent = dict(act["entity"])
                     if len(entities) + 1 > MAX_EDITOR_NPCS:
                         return 400, {"error": f"撤销失败：实体数将超过上限 ({MAX_EDITOR_NPCS})"}
                     if any(e.get("id") == ent["id"] for e in entities):
-                        ent["id"] = self._alloc_unique_id(entities)
+                        return 409, {"error": f"撤销冲突：实体 ID #{ent['id']} 已被新实体占用，已取消恢复"}
                     entities.append(ent)
                 elif uop == "restore_buildings":
+                    exp_rev = act.get("expected_rev")
+                    if exp_rev is not None and cur_rev != int(exp_rev):
+                        return 409, {"error": f"撤销冲突：清空建筑后共享布局已更新至 r{cur_rev}（预期 r{exp_rev}），为避免覆盖队友新放建筑已取消撤销"}
                     blds = [dict(b) for b in act["entities"]]
                     if len(entities) + len(blds) > MAX_EDITOR_NPCS:
                         return 400, {"error": f"撤销失败：恢复后将超过上限 ({MAX_EDITOR_NPCS})"}
                     used_ids = {int(e["id"]) for e in entities if isinstance(e.get("id"), int)}
                     for b in blds:
                         if b["id"] in used_ids:
-                            b["id"] = self._alloc_unique_id(entities)
-                        used_ids.add(b["id"])
-                        entities.append(b)
+                            return 409, {"error": f"撤销冲突：实体 ID #{b['id']} 已被占用，已取消恢复"}
+                    entities.extend(blds)
                 try:
-                    self._save_collab_entities(info, account, entities, anchors)
+                    self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                except MapLayoutConflictError as exc:
+                    return 409, {"error": f"撤销冲突：共享布局刚被队友更新：{exc}"}
                 except (ValueError, OSError) as exc:
                     return 400, {"error": f"撤销失败: {exc}"}
                 with self._meta_lock:
@@ -732,13 +824,15 @@ class WebMapEditorService319:
             return 404, {"error": "未找到地图"}
         mkey = f"{Path(info['osm_file']).stem.lower()}_id{info['map_id']}"
         with self._map_lock(mkey):
-            entities, _anchors, _rev, _author = self._active_layout(info)
+            entities, _anchors, collab_rev, _author = self._active_layout(info)
         try:
             validated = validate_entity_specs(entities, valid_base_ids=self.map_editor._npc_base_ids())
         except ValueError as exc:
             return 400, {"error": f"布局校验失败: {exc}"}
         try:
-            cnt = self.rooms319.sync_collab_to_account_room(sess["account"], info["map_id"], validated) if self.rooms319 is not None else 0
+            cnt = self.rooms319.sync_collab_to_account_room(
+                sess["account"], info["map_id"], validated, collab_revision=collab_rev
+            ) if self.rooms319 is not None else 0
         except Exception as exc:
             return 400, {"error": f"同步到局内房间失败: {exc}"}
         if cnt == 0:
@@ -751,6 +845,9 @@ class WebMapEditorService319:
             return 403, {"error": "权限不足：仅管理员账号可发布到全服公共地图，你的修改已保存在共享协作版中。"}
         if not isinstance(body, dict) or isinstance(body.get("map_id"), bool) or not isinstance(body.get("map_id"), int):
             return 400, {"error": "缺少合法 map_id"}
+        raw_exp_rev = body.get("expected_collab_revision")
+        if isinstance(raw_exp_rev, bool) or not isinstance(raw_exp_rev, int) or raw_exp_rev < 0:
+            return 400, {"error": "缺少合法的 expected_collab_revision（请刷新页面复核最新共享版本后再发布）"}
         info = self._resolve_registered_map(body["map_id"])
         if info is None:
             return 404, {"error": "未找到地图"}
@@ -760,7 +857,12 @@ class WebMapEditorService319:
         sync_same = raw_sync
         mkey = f"{Path(info['osm_file']).stem.lower()}_id{info['map_id']}"
         with self._map_lock(mkey):
-            entities, anchors, _rev, _author = self._active_layout(info)
+            entities, anchors, collab_rev, _author = self._active_layout(info)
+            if collab_rev != raw_exp_rev:
+                return 409, {
+                    "error": f"发布冲突：共享协作草稿已更新至 r{collab_rev}（你当前复核的是 r{raw_exp_rev}），请先刷新核对最新布局后再发布。",
+                    "current_collab_revision": collab_rev,
+                }
             try:
                 validated = validate_entity_specs(entities, valid_base_ids=self.map_editor._npc_base_ids())
             except ValueError as exc:
@@ -792,6 +894,7 @@ class WebMapEditorService319:
         return 200, {
             "ok": True,
             "file": saved.name,
+            "collab_revision": collab_rev,
             "sync": sync_res,
             "message": f"已发布 {saved.name}" + (f"；同地形同步成功 {len(sync_res['updated'])} 张，跳过 {len(sync_res['skipped'])} 张，失败 {len(sync_res['failed'])} 张" if sync_same else ""),
         }
@@ -963,6 +1066,8 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
   let panning = false, panStart = null;
   let cam = { cx: 0, cz: 0, scale: 4.5 };
   let lastCursorSent = 0;
+  let mapLoadToken = 0;
+  let opInFlight = 0;
 
   const KIND_LABELS = {
     11000:"工", 11001:"炸", 11002:"火", 11003:"冰", 11004:"牧",
@@ -1247,21 +1352,33 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
 
   async function doOp(payload) {
     if (!sess || curMapId == null) return;
+    const targetMid = curMapId;
+    const tok = mapLoadToken;
+    opInFlight++;
     try {
-      state = await api("/api/editor/op", {
+      const fresh = await api("/api/editor/op", {
         method: "POST",
-        body: JSON.stringify(Object.assign({ map_id: curMapId }, payload)),
+        body: JSON.stringify(Object.assign({ map_id: targetMid }, payload)),
       });
-      renderSidebars();
+      if (tok === mapLoadToken && curMapId === targetMid) {
+        state = fresh;
+        renderSidebars();
+      }
     } catch (e) {
       toast(e.message);
+    } finally {
+      opInFlight = Math.max(0, opInFlight - 1);
     }
   }
 
   async function loadMap(mid, refit = true) {
-    curMapId = Number(mid);
+    const tok = ++mapLoadToken;
+    const targetMid = Number(mid);
+    curMapId = targetMid;
     selectedId = null;
-    state = await api("/api/editor/state?map_id=" + curMapId);
+    const fresh = await api("/api/editor/state?map_id=" + targetMid);
+    if (tok !== mapLoadToken || curMapId !== targetMid) return;
+    state = fresh;
     renderPalette();
     renderSidebars();
     if (refit) fitCamera();
@@ -1395,10 +1512,15 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
     } catch (e) { toast(e.message); }
   };
   $("pubBtn").onclick = async () => {
+    if (!state || curMapId == null) return;
     const syncSame = $("syncOsmChk").checked;
-    if (!confirm("确认将当前共享共建布局发布为全服公共地图" + (syncSame ? "（并同步建筑层到同地形其他模式图）" : "") + "？旧版会自动备份。")) return;
+    const expRev = state.collab_revision;
+    if (!confirm(`确认将当前共享共建布局 (r${expRev}) 发布为全服公共地图` + (syncSame ? "（并同步建筑层到同地形其他模式图）" : "") + "？旧版会自动备份。")) return;
     try {
-      const r = await api("/api/editor/publish", { method: "POST", body: JSON.stringify({ map_id: curMapId, sync_same_osm: syncSame }) });
+      const r = await api("/api/editor/publish", {
+        method: "POST",
+        body: JSON.stringify({ map_id: curMapId, sync_same_osm: syncSame, expected_collab_revision: expRev }),
+      });
       toast(r.message || "发布成功");
       await loadMap(curMapId, false);
     } catch (e) { toast(e.message); }
@@ -1423,9 +1545,13 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
 
   // Poll shared state every 1.8s so multiple players see each other's changes in real time
   setInterval(async () => {
-    if (!sess || curMapId == null || draggingId != null) return;
+    if (!sess || curMapId == null || draggingId != null || opInFlight > 0) return;
+    const targetMid = curMapId;
+    const tok = mapLoadToken;
     try {
-      const fresh = await api("/api/editor/state?map_id=" + curMapId);
+      const fresh = await api("/api/editor/state?map_id=" + targetMid);
+      if (tok !== mapLoadToken || curMapId !== targetMid || draggingId != null || opInFlight > 0) return;
+      if (state && state.map_id === fresh.map_id && fresh.collab_revision < state.collab_revision) return;
       state = fresh;
       renderSidebars();
     } catch {}

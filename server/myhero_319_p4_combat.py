@@ -806,7 +806,7 @@ class BattleCombat319:
                 is_burn = 301 <= st_id <= 314
                 is_water = st_id == STATUS_WATER and not c.water_immune
                 if (is_burn or is_water) and t >= next_dot:
-                    if STATUS_REVIVE_INVINCIBLE in c.statuses:
+                    if self.peace_mode or STATUS_REVIVE_INVINCIBLE in c.statuses:
                         c.statuses[st_id] = (att_id, exp_ts, t + 1.0)
                         continue
                     dot = BURN_DOT_DAMAGE if is_burn else WATER_DOT_DAMAGE

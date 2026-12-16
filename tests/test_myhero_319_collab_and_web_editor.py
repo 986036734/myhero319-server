@@ -44,16 +44,31 @@ class _HttpSession:
         self.csrf = ""
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def request(self, method: str, path: str, body: dict | None = None, *, send_csrf: bool = True) -> tuple[int, dict]:
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        send_csrf: bool = True,
+        csrf_override: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        raw_body: bytes | None = None,
+    ) -> tuple[int, dict]:
         headers: dict[str, str] = {}
         if self.cookie:
             headers["Cookie"] = self.cookie
-        data = None
+        data = raw_body
         if body is not None:
             data = json.dumps(body).encode("utf-8")
+        if data is not None:
             headers["Content-Type"] = "application/json"
-            if send_csrf and self.csrf:
+            if csrf_override is not None:
+                headers["X-Editor-CSRF"] = csrf_override
+            elif send_csrf and self.csrf:
                 headers["X-Editor-CSRF"] = self.csrf
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         try:
             with self.opener.open(req, timeout=8) as r:
@@ -356,15 +371,196 @@ class CollabAndWebEditor319Test(unittest.IsolatedAsyncioTestCase):
         live_world = self.gw.rooms319.settings[rid_live].current.world
         self.assertEqual(len([n for n in live_world.npcs.values() if n.kind in BUILDING_KINDS]), 7)
 
-        # 7. Regular player CANNOT publish (403); Admin CAN publish + sync_same_osm!
-        st_deny, _ = s1.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True})
+        # 7. Regular player CANNOT publish (403); Admin CANNOT publish with missing/stale rev (400/409); CAN with exact rev!
+        st_deny, _ = s1.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True, "expected_collab_revision": st_after["collab_revision"]})
         self.assertEqual(st_deny, 403)
-        st_pub, pub_res = s_adm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True})
+        st_norev, _ = s_adm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True})
+        self.assertEqual(st_norev, 400)
+        st_stale, _ = s_adm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True, "expected_collab_revision": st_after["collab_revision"] - 1})
+        self.assertEqual(st_stale, 409)
+        st_pub, pub_res = s_adm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True, "expected_collab_revision": st_after["collab_revision"]})
         self.assertEqual(st_pub, 200)
         self.assertIn("huangjincheng_id503.json", pub_res["sync"]["updated"])
         d503 = json.loads((self.maps_dir / "huangjincheng_id503.json").read_text(encoding="utf-8"))
         self.assertEqual(len([e for e in d503["entities"] if e["kind"] in BUILDING_KINDS]), 7)
         self.assertEqual([e for e in d503["entities"] if e["kind"] == "princess"], [])
+
+    async def test_3_review_regression_guards_p1_and_p2(self) -> None:
+        """Regression suite covering all 6 P1 and 5 code P2 findings from external review of b9338d1."""
+        import http.client
+        from server.myhero_319_p4_combat import STATUS_BURN_BASE
+
+        self.gw.account_store.register("986036734", "Admin319!")
+        self.gw.account_store.register("web_a", "Pass319!")
+        self.gw.account_store.register("web_b", "Pass319!")
+        self.gw.account_store.register("_collab", "Pass319!")
+        base = f"http://127.0.0.1:{self.http_port}"
+
+        sa = _HttpSession(base)
+        sb = _HttpSession(base)
+        sadm = _HttpSession(base)
+        self.assertEqual(sa.request("POST", "/api/editor/login", {"account": "web_a", "password": "Pass319!"})[0], 200)
+        self.assertEqual(sb.request("POST", "/api/editor/login", {"account": "web_b", "password": "Pass319!"})[0], 200)
+        self.assertEqual(sadm.request("POST", "/api/editor/login", {"account": "986036734", "password": "Admin319!"})[0], 200)
+
+        # P1-1: Web A places -> B deletes & places new building (monotonic ID, never reused) -> A undo returns 409 & B's entity survives!
+        sc, d_a = sa.request("POST", "/api/editor/op", {"map_id": 3, "op": "place", "preset": "warrior", "camp": 1, "x": -18, "z": 3, "mirror": False})
+        self.assertEqual(sc, 200)
+        a_id = d_a["added_ids"][0]
+        self.assertEqual(sb.request("POST", "/api/editor/op", {"map_id": 3, "op": "delete", "id": a_id})[0], 200)
+        sc_b, d_b = sb.request("POST", "/api/editor/op", {"map_id": 3, "op": "place", "preset": "tower", "camp": 2, "x": 18, "z": 3, "mirror": False})
+        self.assertEqual(sc_b, 200)
+        b_id = d_b["added_ids"][0]
+        self.assertNotEqual(b_id, a_id)
+        sc_u, _ = sa.request("POST", "/api/editor/op", {"map_id": 3, "op": "undo"})
+        self.assertEqual(sc_u, 409)
+        _, st_chk = sb.request("GET", "/api/editor/state?map_id=3")
+        self.assertTrue(any(e["id"] == b_id for e in st_chk["entities"]))
+
+        # P1-1b: Web clear_buildings -> teammate places -> clear_buildings undo returns 409!
+        self.assertEqual(sa.request("POST", "/api/editor/op", {"map_id": 3, "op": "clear_buildings"})[0], 200)
+        sc_b2, d_b2 = sb.request("POST", "/api/editor/op", {"map_id": 3, "op": "place", "preset": "bunker", "camp": 1, "x": -12, "z": -5, "mirror": False})
+        self.assertEqual(sc_b2, 200)
+        b2_id = d_b2["added_ids"][0]
+        sc_u2, _ = sa.request("POST", "/api/editor/op", {"map_id": 3, "op": "undo"})
+        self.assertEqual(sc_u2, 409)
+        _, st_chk2 = sb.request("GET", "/api/editor/state?map_id=3")
+        self.assertTrue(any(e["id"] == b2_id for e in st_chk2["entities"]))
+        web_rev_now = st_chk2["collab_revision"]
+        self.assertGreaterEqual(web_rev_now, 2)
+
+        # P1-4: Admin sees web_rev_now, player updates to web_rev_now + 1 -> Admin publish with old rev returns 409!
+        self.assertEqual(sb.request("POST", "/api/editor/op", {"map_id": 3, "op": "place", "preset": "archer", "camp": 2, "x": 22, "z": -6, "mirror": False})[0], 200)
+        sc_pub_old, _ = sadm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": False, "expected_collab_revision": web_rev_now})
+        self.assertEqual(sc_pub_old, 409)
+
+        # Enter an active Map 3 battle room with two non-admin players (gm_a & gm_b) to verify P1-2, P1-3, P1-5, P1-6, P2-1!
+        ca, cid_a = await self._login_game("gm_a", "局内甲")
+        cb, cid_b = await self._login_game("gm_b", "局内乙")
+        m3 = self.gw.rooms319.catalog.maps[3]
+        opts = MAP.pack(3, 1200, 6, 1, 0, 0, int(m3["difficulty"]))
+        await ca.send(struct.pack("<BBB32s32s", 14, 0, 4, b"GuardRm", b"") + opts)
+        await ca.send(b"\x00\x01")
+        rid = 0
+        while True:
+            f = await ca.receive()
+            if f == b"\x00\x01":
+                break
+            if f[:2] == b"\x0e\x03":
+                rid = struct.unpack_from("<I", f, 2)[0]
+        await cb.send(struct.pack("<BBIB", 14, 2, rid, 0)); await cb.send(b"\x00\x01")
+        while await cb.receive() != b"\x00\x01":
+            pass
+        for c in (ca, cb):
+            await c.send(b"\x04\x1a"); await c.send(b"\x00\x01")
+            while await c.receive() != b"\x00\x01":
+                pass
+        await cb.send(b"\x0e\x1b"); await cb.send(b"\x00\x01")
+        while await cb.receive() != b"\x00\x01":
+            pass
+        await ca.send(b"\x0e\x17")
+        for c in (ca, cb):
+            await c.send(struct.pack("<BBH", 14, 0x37, 3)); await c.send(b"\x00\x01")
+            while await c.receive() != b"\x00\x01":
+                pass
+
+        sess_a = self.gw.rooms319.members[cid_a]
+        sess_b = self.gw.rooms319.members[cid_b]
+        st = self.gw.rooms319.settings[rid]
+        world = st.current.world
+        st.current.positions[cid_a] = (-20.0, 10.0, 2.0)
+        st.current.positions[cid_b] = (20.0, 10.0, 2.0)
+
+        # P1-5: Non-member Admin calling /api/editor/sync_room MUST return synced_rooms=0 and NOT mutate gm_a/gm_b's room!
+        orig_npc_ids = set(world.npcs.keys())
+        sc_sr_adm, sr_adm = sadm.request("POST", "/api/editor/sync_room", {"map_id": 3})
+        self.assertEqual(sc_sr_adm, 200)
+        self.assertEqual(sr_adm["synced_rooms"], 0)
+        self.assertEqual(set(world.npcs.keys()), orig_npc_ids)
+
+        # P1-2: In-game A `/ed clear` -> B `/ed 放 塔` -> A `/ed 撤销` rejected (`撤销冲突`), B's tower survives!
+        self.gw.rooms319.handle_editor_chat(sess_a, "/ed 清空")
+        self.gw.rooms319.handle_editor_chat(sess_b, "/ed 放 塔")
+        b_tower_id = max(world.npcs.keys())
+        rep_conflict = self.gw.rooms319.handle_editor_chat(sess_a, "/ed 撤销")
+        self.assertIn("撤销冲突", rep_conflict)
+        self.assertIn(b_tower_id, world.npcs)
+
+        # P1-3: Stale in-game room (collab_revision=0) calling `/ed 提交` MUST be rejected without overwriting newer Web collab!
+        rep_stale_sub = self.gw.rooms319.handle_editor_chat(sess_a, "/ed 提交")
+        self.assertIn("共享提交被拒", rep_stale_sub)
+        _, st_after_stale = sb.request("GET", "/api/editor/state?map_id=3")
+        self.assertTrue(any(e["id"] == b2_id for e in st_after_stale["entities"]))
+
+        # P1-6: Account named `_collab` saving personal draft MUST NOT collide with shared collab file!
+        store = self.gw.rooms319.layout_store
+        p_personal = store.draft_path_for("_collab", 3, "huangjincheng.osm")
+        p_shared = store.collab_path_for(3, "huangjincheng.osm")
+        self.assertNotEqual(p_personal.resolve(), p_shared.resolve())
+        store.save_draft("_collab", 3, "黄金城", "huangjincheng.osm", 1, [])
+        shared_data = json.loads(p_shared.read_text(encoding="utf-8"))
+        self.assertEqual(shared_data.get("scope"), "collab")
+        self.assertTrue(any(e["id"] == b2_id for e in shared_data["entities"]))
+
+        # P2-1: Peace Mode freezes active burn DoT!
+        self.gw.rooms319.handle_editor_chat(sess_a, "/ed 和平 开")
+        c_state = st.current.combat.combatants[cid_b]
+        c_state.cur_hp = 100
+        now_t = time.monotonic()
+        c_state.statuses[STATUS_BURN_BASE] = (cid_a, now_t + 5.0, now_t - 0.5)
+        st.current.combat.tick(now=now_t + 1.0)
+        self.assertEqual(c_state.cur_hp, 100)
+
+        # P2-2: Strict concurrent login rate limit under _auth_lock before PBKDF2!
+        test_ip = "198.51.100.77"
+        for _ in range(14):
+            sc_f, _, _ = self.web_editor.login(test_ip, "web_a", "wrong_pw")
+            self.assertEqual(sc_f, 401)
+        entered = []
+        enter_lock = threading.Lock()
+        orig_verify = self.gw.account_store.verify_md5
+
+        def _slow_verify(acc: str, md5_hex: str) -> bool:
+            with enter_lock:
+                entered.append(acc)
+            time.sleep(0.08)
+            return orig_verify(acc, md5_hex)
+
+        self.gw.account_store.verify_md5 = _slow_verify
+        try:
+            barrier = threading.Barrier(2)
+            statuses: list[int] = []
+
+            def _worker() -> None:
+                barrier.wait()
+                code_w, _, _ = self.web_editor.login(test_ip, "web_a", "wrong_pw")
+                statuses.append(code_w)
+
+            t1 = threading.Thread(target=_worker)
+            t2 = threading.Thread(target=_worker)
+            t1.start(); t2.start(); t1.join(); t2.join()
+            self.assertEqual(sorted(statuses), [401, 429])
+            self.assertEqual(len(entered), 1)
+        finally:
+            self.gw.account_store.verify_md5 = orig_verify
+
+        # P2-3: Non-ASCII CSRF -> 403, huge 10**400 cursor -> 400, surrogate password -> 400 (ZERO 500s!)
+        self.assertFalse(WebMapEditorService319.verify_csrf({"csrf": "abc"}, "非ASCII令牌"))
+        sc_cur_big, _ = sa.request("POST", "/api/editor/op", raw_body=b'{"map_id":3,"op":"cursor","x":1e400,"z":0}')
+        self.assertEqual(sc_cur_big, 400)
+        sc_cur_huge_int, _ = sa.request("POST", "/api/editor/op", raw_body=b'{"map_id":3,"op":"cursor","x":' + (b"1" + b"0" * 400) + b',"z":0}')
+        self.assertEqual(sc_cur_huge_int, 400)
+        sc_sur, _, _ = self.web_editor.login("198.51.100.88", "web_a", "\ud800")
+        self.assertEqual(sc_sur, 400)
+
+        # P2-4: GET /api/editor/me with forged Host header MUST return 403!
+        conn = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=5)
+        try:
+            conn.request("GET", "/api/editor/me", headers={"Host": "evil.example:18319", "Cookie": sa.cookie})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 403)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

@@ -153,16 +153,31 @@ def make_vps_http(bind_host: str, http_port: int, public_host: str,
             except (UnicodeError, json.JSONDecodeError, TimeoutError):
                 return None
 
-        def _valid_origin(self) -> bool:
+        def _valid_host(self) -> bool:
             host = self.headers.get("Host")
-            origin = self.headers.get("Origin")
-            if host in allowed_hosts and origin in allowed_origins:
+            if host in allowed_hosts:
                 return True
-            # Support ephemeral port=0 in local tests (127.0.0.1:<bound_port>)
             bound_port = self.server.server_address[1]
             dyn_hosts = {f"{public_host}:{bound_port}", f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
-            dyn_origins = {None, *(f"http://{h}" for h in dyn_hosts)}
-            return host in dyn_hosts and origin in dyn_origins
+            return host in dyn_hosts
+
+        def _valid_origin(self) -> bool:
+            if not self._valid_host():
+                return False
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            if origin in allowed_origins:
+                return True
+            bound_port = self.server.server_address[1]
+            dyn_hosts = {f"{public_host}:{bound_port}", f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
+            dyn_origins = {f"http://{h}" for h in dyn_hosts} | {f"https://{h}" for h in dyn_hosts}
+            return origin in dyn_origins
+
+        def _cookie_flags(self) -> str:
+            proto = str(self.headers.get("X-Forwarded-Proto", "")).strip().lower()
+            sec = "; Secure" if proto == "https" else ""
+            return f"HttpOnly; SameSite=Lax; Path=/{sec}"
 
         def do_HEAD(self):
             self.do_GET()
@@ -181,6 +196,8 @@ def make_vps_http(bind_host: str, http_port: int, public_host: str,
                     return self._send(404, b"Editor disabled\n", "text/plain; charset=utf-8")
                 return self._send(200, editor_html_bytes, "text/html; charset=utf-8")
             if low.startswith("/api/editor/"):
+                if not self._valid_host():
+                    return self._send_json(403, {"error": "Invalid host"})
                 if web_editor is None:
                     return self._send_json(404, {"error": "Editor disabled"})
                 sess = web_editor.get_session(self.headers.get("Cookie"))
@@ -235,7 +252,7 @@ def make_vps_http(bind_host: str, http_port: int, public_host: str,
                     )
                     extra = [(
                         "Set-Cookie",
-                        f"{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400",
+                        f"{SESSION_COOKIE_NAME}={sid}; {self._cookie_flags()}; Max-Age=86400",
                     )] if sid else None
                     return self._send_json(st_code, data, extra_headers=extra)
                 sess = web_editor.get_session(self.headers.get("Cookie"))
@@ -246,7 +263,7 @@ def make_vps_http(bind_host: str, http_port: int, public_host: str,
                 if low == "/api/editor/logout":
                     web_editor.logout(sess["sid"])
                     return self._send_json(200, {"ok": True}, extra_headers=[
-                        ("Set-Cookie", f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+                        ("Set-Cookie", f"{SESSION_COOKIE_NAME}=; {self._cookie_flags()}; Max-Age=0")
                     ])
                 body = self._read_json_body(65536)
                 if body is None:

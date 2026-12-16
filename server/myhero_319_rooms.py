@@ -1027,7 +1027,7 @@ class Rooms319:
                 # Broadcast real-time co-building feed to OTHER teammates in the same room
                 if room_notice is None and (
                     bc or sub_tok in ("savecollab", "提交", "共享保存", "提交共享", "peace", "和平", "和平模式", "publish", "发布")
-                ) and "失败" not in reply and "权限不足" not in reply and "无效" not in reply and "越界" not in reply and "参数" not in reply and "拒绝" not in reply:
+                ) and not any(tok in reply for tok in ("失败", "权限不足", "无效", "越界", "参数", "拒绝", "被拒", "冲突")):
                     room_notice = reply.replace("[地图编辑器] ", "", 1)
                 if room_notice and len(room.players) > 1:
                     role = getattr(session.postauth_machine, "character", None)
@@ -1063,8 +1063,15 @@ class Rooms319:
                     })
             return out
 
-    def sync_collab_to_account_room(self, account: str, map_id: int, validated_entities: list[dict[str, Any]]) -> int:
-        """Push a validated layout from the Web Editor straight into any active battle room on `map_id` where `account` is present."""
+    def sync_collab_to_account_room(
+        self,
+        account: str,
+        map_id: int,
+        validated_entities: list[dict[str, Any]],
+        *,
+        collab_revision: int = 0,
+    ) -> int:
+        """Push a validated layout from the Web Editor strictly into active battle rooms on `map_id` where `account` is a member."""
         acct_cf = str(account or "").casefold()
         synced_rooms = 0
         with self.lock:
@@ -1078,12 +1085,14 @@ class Rooms319:
                     getattr(self.members.get(p.char_id), "authenticated_account", "").casefold() == acct_cf
                     for p in room.players
                 )
-                if not has_member and not self.map_editor.can_publish_public(account):
+                if not has_member:
                     continue
                 world = st.current.world
                 if getattr(world, "finished", False):
                     continue
                 frames = world.editor_restore_snapshot(validated_entities)
+                world.collab_revision = int(collab_revision)
+                world._editor_mutation_seq = int(getattr(world, "_editor_mutation_seq", 0)) + 1
                 self.map_editor._clear_room_undo(world, keep_account=None)
                 notice = encode_system_message(f"[共建] {account} 从网页编辑器同步了最新建筑布局（当前实体={len(world.npcs)}）")
                 self._broadcast_battle(room, [*frames, notice], {})
