@@ -468,13 +468,14 @@ class P3Service319:
         self._teams: dict[int, MatchTeam319] = {}
         self._char_team: dict[int, int] = {}
 
-        # Load 3.19 KeyCharacter.tbl32 sensitive words ([原版已验证])
+        # Load 3.19 KeyCharacter.tbl32 sensitive words & FriendRecommend.tbl32 ([原版已验证])
         cat = default_catalog319()
         self._bad_words: tuple[str, ...] = tuple(
             str(r.get("key") or r.get("word") or r.get("Name") or r.get("name") or "").strip()
             for r in cat.tables.get("KeyCharacter", {}).get("rows", [])
             if str(r.get("key") or r.get("word") or r.get("Name") or r.get("name") or "").strip()
         )
+        self._friend_recommend: dict[int, dict[str, Any]] = cat.by_id("FriendRecommend")
 
     def filter_chat(self, text: str) -> str:
         out = text
@@ -928,13 +929,31 @@ class P3Service319:
             if self.b3 is not None:
                 out.append(self.b3.encode_rank_match_data(target_id))
             return out
-        if sub == 0x27:  # C2S_RequestRecommandUserListCommand -> 0d/28
+        if sub == 0x27:  # C2S_RequestRecommandUserListCommand -> 0d/28 (FriendRecommend.tbl32)
             existing = {fid for fid, _ in self.store.list_friends(char_id)} | {char_id}
-            rec_ids = [
-                s.selected_character_id for s in self.sessions_provider()
-                if getattr(s, "selected_character_id", None) is not None
-                and s.selected_character_id not in existing
-            ][:10]
+            my_lv = getattr(getattr(session.postauth_machine, "character", None), "level", 1) or 1
+            rec_rule = self._friend_recommend.get(my_lv)
+            if rec_rule is None and self._friend_recommend:
+                keys = sorted(self._friend_recommend.keys())
+                rec_rule = self._friend_recommend[keys[0] if my_lv < keys[0] else keys[-1]]
+            min_lv = int(rec_rule["minLevel"]) if rec_rule else 1
+            max_lv = int(rec_rule["maxLevel"]) if rec_rule else 200
+            max_num = max(1, int(rec_rule["maxNum"])) if rec_rule else 10
+            in_bracket: list[tuple[int, int]] = []
+            out_bracket: list[tuple[int, int]] = []
+            for s in self.sessions_provider():
+                scid = getattr(s, "selected_character_id", None)
+                if scid is None or scid in existing:
+                    continue
+                slv = getattr(getattr(s.postauth_machine, "character", None), "level", 1) or 1
+                dist = abs(slv - my_lv)
+                if min_lv <= slv <= max_lv:
+                    in_bracket.append((dist, scid))
+                else:
+                    out_bracket.append((dist, scid))
+            in_bracket.sort()
+            out_bracket.sort()
+            rec_ids = [cid for _, cid in (in_bracket + out_bracket)[:max_num]]
             body = b"".join(self.encode_common_list_data(cid) for cid in rec_ids)
             return [struct.pack("<BBB", 0x0D, 0x28, len(rec_ids)) + body]
         return []

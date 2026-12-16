@@ -207,6 +207,9 @@ class P2Catalog319:
         self.vip_types: dict[int, dict[str, Any]] = {
             int(r["ID"]): r for r in cat.tables["VipType"]["rows"]
         }
+        self.vip_open_by_days: dict[int, dict[str, Any]] = {
+            int(r["VipTimeInDay"]): r for r in cat.tables["VipOpen"]["rows"]
+        }
 
     def active_suites(self, equipped_base_ids: Iterable[int]) -> list[SuiteActivation319]:
         """Return every 3.19 fashion suite whose full required piece set is currently equipped."""
@@ -1298,21 +1301,27 @@ class P2Service319:
             return []
         if sub in (0x30, 0x31):  # Open/CloseWindowCommand (stateful UI ping, no mandatory reply)
             return []
-        if sub == 0x48 and len(payload) == 4:  # C2S_RequestOpenVipCommand [重构版自定: 虚拟币开通]
+        if sub == 0x48 and len(payload) == 4:  # C2S_RequestOpenVipCommand (VipOpen.tbl32 tiers + 虚拟币开通)
             days, = struct.unpack_from("<H", payload, 2)
-            if days not in (30, 90, 180, 360):
+            tier = self.catalog.vip_open_by_days.get(days)
+            if tier is not None:
+                vip_type = int(tier.get("vipType", 1))
+                discount = float(tier.get("discountRate", 1.0) or 1.0)
+            else:
                 days = max(1, min(days, 365))
-            # [重构版自定] Free/virtual-currency nostalgia server policy: 10 diamonds/day (zero real money).
-            cost = days * 10
+                vip_type = 3 if days >= 180 else (2 if days >= 90 else 1)
+                discount = 1.0
+            # [重构版自定] Zero real-money nostalgia policy: 10 virtual diamonds/day × native VipOpen discountRate.
+            cost = max(1, int(round(days * 10 * discount)))
             try:
                 self.wallet_store.apply_for_account(
                     account, {"unbind": -cost},
                     operation_id=f"vip319_{char_id}_{time.time_ns()}",
-                    reason=f"open virtual VIP {days}d",
+                    reason=f"open virtual VIP {days}d (vipType={vip_type})",
                 )
             except InsufficientBalanceError:
                 return [encode_system_message("钻石不足，无法开通 VIP")]
-            vip = self.store.activate_vip(char_id, days, self.catalog, vip_type=1)
+            vip = self.store.activate_vip(char_id, days, self.catalog, vip_type=vip_type)
             return [
                 self._wallet_frame(account),
                 self.encode_vip_data(vip),

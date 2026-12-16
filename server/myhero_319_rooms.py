@@ -52,6 +52,14 @@ class Catalog319:
         self.levels = self.full.by_id('CharacterLevel')
         self.blocked = {r['KeyWord'].casefold() for r in self.full.by_id('KeyCharacter').values()
                         if r['KeyWord']}
+        self.random_room_names = tuple(
+            str(r['strName']).strip()
+            for r in self.full.tables.get('RoomRandomName', {}).get('rows', [])
+            if str(r.get('strName', '')).strip()
+        ) or ('战吧，少年!',)
+
+    def pick_random_room_name(self) -> str:
+        return secrets.choice(self.random_room_names)
 
     def validate_name(self, name):
         if any(word in name.casefold() for word in self.blocked):
@@ -745,7 +753,8 @@ class Rooms319:
                 cand_cap = int(str(cand_row.get('userNumMaxLimitList') or '5').split(';')[0] or 5)
                 cand_diff = int(cand_row.get('difficulty') or 0)
                 opts = MAP.pack(cand_mid, cand_secs, cand_cap, cand_mode, 0, 0, cand_diff)
-                return self.handle(session, struct.pack('<BBB32s32s', 14, 0, 2, '副本协作房'.encode('utf-8'), b'') + opts)
+                rand_name = self.catalog.pick_random_room_name().encode('utf-8')[:31]
+                return self.handle(session, struct.pack('<BBB32s32s', 14, 0, 2, rand_name, b'') + opts)
             if key == b'\x04\x72' and len(payload) == 6:
                 return self.rest_room.construct_cake(cid)
             if key == b'\x04\x74':
@@ -1017,7 +1026,9 @@ class Rooms319:
                     _, _, channel, name, password, raw = CREATE.unpack(payload)
                     if channel != CHANNEL or b'\0' not in name or b'\0' not in password:
                         raise ValueError('invalid header')
-                    name = name.split(b'\0', 1)[0].decode('utf8')
+                    name = name.split(b'\0', 1)[0].decode('utf8').strip()
+                    if not name:
+                        name = self.catalog.pick_random_room_name()
                     self.catalog.validate_name(name)
                     options = self.catalog.validate_map(raw, role.level, allow_extended=self.full_p5_world)
                     room = self.registry.create_room(player, name, **options)

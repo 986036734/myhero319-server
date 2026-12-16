@@ -448,6 +448,12 @@ class B2ProgressionService319:
         self.blue_vip_rewards: list[dict[str, Any]] = list(self.catalog.tables["BlueVipReward"]["rows"])
         self.warrior_targets: list[dict[str, Any]] = list(self.catalog.tables["WarriorTarget"]["rows"])
         self.square_npcs: dict[int, dict[str, Any]] = self.catalog.by_id("SquareNpcInfo")
+        # Batch D native tables ([原版已验证])
+        self.function_limits: dict[int, dict[str, Any]] = self.catalog.by_id("FunctionLimit")
+        self.share_bases: dict[int, list[dict[str, Any]]] = {}
+        for r in self.catalog.tables["ShareBase"]["rows"]:
+            self.share_bases.setdefault(int(r["Type"]), []).append(r)
+        self.version_broadcasts: list[dict[str, Any]] = list(self.catalog.tables["VersionBoardcast"]["rows"])
 
     # ---- Cross-Module Helpers (used by P2Service319 & Rooms319) ----
 
@@ -594,14 +600,42 @@ class B2ProgressionService319:
 
     # ---- Login Bootstrap ----
 
+    def is_function_unlocked(self, func_id: int, role_lv: int) -> tuple[bool, str, int]:
+        """Check 3.19 FunctionLimit.tbl32 unlock level for a window/feature ID."""
+        row = self.function_limits.get(int(func_id))
+        if row is None:
+            return True, "", 1
+        need_lv = int(row.get("LimitLevel", 1))
+        name = str(row.get("FuncName", ""))
+        return role_lv >= need_lv, name, need_lv
+
+    def encode_share_rewards(self, char_id: int) -> bytes:
+        """[原版已验证] 07/5a S2C_SendGameShareRewardCommand: <BBB + uint8[num] typeList."""
+        claimed = [t & 0xFF for t in self.store.get_misc_list(char_id, "game_shares") if 0 <= t <= 255]
+        return struct.pack("<BBB", 7, 0x5A, len(claimed)) + bytes(claimed)
+
+    def encode_version_broadcast(self) -> bytes | None:
+        """[原版已验证] VersionBoardcast.tbl32 login announcement via 05/09."""
+        if not self.version_broadcasts:
+            return None
+        text = str(self.version_broadcasts[0].get("BoardcastText", "")).strip()
+        if not text:
+            return None
+        return encode_system_message(text, channel=1)
+
     def login_bootstrap_frames(self, char_id: int, *, char_level: int = 30) -> list[bytes]:
         with self._lock:
-            return [
+            frames = [
                 self.encode_labels(char_id),
                 self.encode_blue_reward_state(char_id),
                 self.encode_passive_skills(char_id, char_level=char_level),
                 *self.encode_lottery_frames(char_id, fresh_type=0),
+                self.encode_share_rewards(char_id),
             ]
+            vb = self.encode_version_broadcast()
+            if vb is not None:
+                frames.append(vb)
+            return frames
 
     # ---- C2S Dispatcher ----
 
@@ -680,10 +714,25 @@ class B2ProgressionService319:
                     body = b"".join(struct.pack("<HB", d & 0xFFFF, 2) for d in days)
                     frames.append(struct.pack("<BBHI", 7, 0xA3, len(days), int(time.time()) - 86400 * 7) + body)
                     return frames
-                if sub == 0x9E and len(payload) == 3:  # C2S_CheckOpenWindowCommand
-                    return [struct.pack("<BBB", 7, 0x9F, payload[2])]
-                if sub == 0x5C and len(payload) == 5:  # C2S_GameShareSuccessCommand
-                    share_type = payload[2]
+                if sub == 0x9E and len(payload) == 3:  # C2S_CheckOpenWindowCommand (FunctionLimit.tbl32)
+                    win_type = payload[2]
+                    unlocked, fname, need_lv = self.is_function_unlocked(win_type, role_lv)
+                    if not unlocked:
+                        return [encode_system_message(f"需要达到 {need_lv} 级才可开启【{fname}】")]
+                    return [struct.pack("<BBB", 7, 0x9F, win_type)]
+                if sub == 0x5C and len(payload) == 5:  # C2S_GameShareSuccessCommand (ShareBase.tbl32)
+                    share_type, sub_type = struct.unpack_from("<BH", payload, 2)
+                    rows = self.share_bases.get(share_type)
+                    if not rows:
+                        return [encode_system_message("分享类型无效")]
+                    if sub_type != 0:
+                        valid_subs: set[int] = set()
+                        for r in rows:
+                            for seg in str(r.get("SubType", "0")).split(";"):
+                                if seg.strip().isdigit():
+                                    valid_subs.add(int(seg.strip()))
+                        if valid_subs and 0 not in valid_subs and sub_type not in valid_subs:
+                            return [encode_system_message("分享子类型无效")]
                     added, _ = self.store.add_misc_int(cid, "game_shares", share_type)
                     frames = [struct.pack("<BBB", 7, 0x5D, share_type)]
                     if added:
