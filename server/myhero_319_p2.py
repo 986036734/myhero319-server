@@ -1361,7 +1361,12 @@ class P2Service319:
             return [struct.pack("<BBB", 7, 0x4E, 0)]
         if sub == 0x8E and len(payload) == 8:  # C2S_SendOutGuideStepCommand (GuideManager.cpp:3442-3456)
             seg, step = struct.unpack_from("<Hi", payload, 2)
+            from server.myhero_319_map_geometry import default_map_geometry319
+            geom = default_map_geometry319()
             self.store.add_func_used(char_id, 98, ((seg & 0xFFFF) << 16) | (step & 0xFFFF))
+            gseg = geom.guide_segments.get(seg)
+            if gseg is not None and gseg.key_step_id > 0 and step >= gseg.key_step_id:
+                self.store.add_func_used(char_id, 97, seg & 0xFFFF)
             return []
         if sub == 0x64:  # C2S_RequestLoginSignRewardCommand (strictly 3.19 LoginSignReward.tbl32, ID 0 = 9401)
             return self._handle_daily_signin(account, char_id)

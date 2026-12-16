@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass, field
 import math
+from pathlib import Path
 import random
 import struct
 import time
@@ -30,6 +31,7 @@ from server import myhero_postauth_codec as post
 from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
 from server.myhero_319_map_editor import MapLayoutStore319
+from server.myhero_319_map_geometry import MapGeometry319, default_map_geometry319
 from server.myhero_319_p4_combat import (
     BOMB_SKILLS,
     BattleCombat319,
@@ -166,6 +168,7 @@ class BattleWorld319:
         combat: BattleCombat319,
         *,
         layout_store: MapLayoutStore319 | None = None,
+        map_geometry: MapGeometry319 | None = None,
         pickup_delay_sec: float = WEAPON_PICKUP_ANIM_SECONDS,
         tower_capture_sec: float = TOWER_CAPTURE_SECONDS,
     ):
@@ -174,6 +177,7 @@ class BattleWorld319:
         self.osm_file = osm_file
         self.mode_type = mode_type
         self.combat = combat
+        self.geometry = map_geometry or default_map_geometry319()
         self.pickup_delay_sec = pickup_delay_sec
         self.tower_capture_sec = tower_capture_sec
         self._next_npc_id = 9500
@@ -221,11 +225,17 @@ class BattleWorld319:
             self.camp_anchors = dict(data["camp_anchors"])
         for ent in data.get("entities", []):
             nid = int(ent["id"])
+            base_id = int(ent["base_id"])
+            # [原版已验证] GameProcedure.cpp:1386-1394 & CharacterService.cpp:1021-1058:
+            # Skip server 04/05 duplicate spawn for client-locally pooled NPCs (mode 7/map 206 -> 16008;
+            # mode 17/maps 207,208 -> 40144,40145; square map 0 -> 11011..11019).
+            if self.geometry is not None and self.geometry.is_client_local_npc(self.mode_type, self.map_id, base_id):
+                continue
             self._next_npc_id = max(self._next_npc_id, nid + 1)
             npc = WorldNpc319(
                 npc_id=nid,
                 kind=str(ent["kind"]),
-                base_id=int(ent["base_id"]),
+                base_id=base_id,
                 camp=int(ent.get("camp", 0)),
                 x=float(ent["x"]),
                 y=float(ent.get("y", 10.0)),
@@ -1122,10 +1132,16 @@ class BattleWorld319:
             return []
 
         # Player (objType=1) trigger fallback
+        map_stem = Path(self.osm_file).stem
         if npc.kind == "passage":
+            traj = self.geometry.find_nearest_passage(map_stem, npc.x, npc.z) if self.geometry else None
+            pline = traj.name if traj is not None else f"passage_{npc_id}"
+            dur = max(1, int(round(traj.run_time_sec))) if (traj is not None and traj.run_time_sec > 0.5) else 2
             frames = self.handle_into_tower(char_id, npc_id, positions)
+            if not frames and traj is not None:
+                positions[char_id] = (float(traj.end[0]), float(traj.end[1]), float(traj.end[2]))
             return [
-                self.encode_into_secret_passage(f"passage_{npc_id}", 2, 1),
+                self.encode_into_secret_passage(pline, dur, 1),
                 *frames,
                 self.encode_leave_secret_passage(1, char_id, 0),
             ]
@@ -1133,15 +1149,25 @@ class BattleWorld319:
             return self.handle_into_tower(char_id, npc_id, positions)
         if npc.kind == "spring":
             pos = positions.get(char_id, (npc.x, npc.y, npc.z))
-            line_name = getattr(npc, "spring_line", "") or f"Tanhuang_{npc_id}"
-            dest_x = getattr(npc, "spring_dest_x", pos[0])
-            dest_z = getattr(npc, "spring_dest_z", pos[2])
-            fly_ms = getattr(npc, "spring_fly_ms", 1200)
+            traj = self.geometry.find_nearest_spring(map_stem, npc.x, npc.z) if self.geometry else None
+            if traj is not None:
+                line_name = traj.name
+                dest_x, dest_y, dest_z = float(traj.end[0]), float(traj.end[1]), float(traj.end[2])
+                fly_ms = self.geometry.spring_flight_ms(traj)
+                base_h = max(self.geometry.small_spring_jump_height(self.mode_type), abs(traj.apex_y - traj.start[1]))
+                jump_h = round(base_h * self.geometry.big_spring_curve_factor(0.5) * 1.45, 3)
+                positions[char_id] = (dest_x, dest_y, dest_z)
+            else:
+                line_name = getattr(npc, "spring_line", "") or f"Tanhuang_{npc_id}"
+                dest_x = getattr(npc, "spring_dest_x", pos[0])
+                dest_z = getattr(npc, "spring_dest_z", pos[2])
+                fly_ms = getattr(npc, "spring_fly_ms", 1200)
+                jump_h = self.geometry.small_spring_jump_height(self.mode_type) if self.geometry else 10.0
             # [原版已验证] family_04_scene.cpp:882,885,911 (04/3a compress + 04/3c shoot + 04/28 jump + 04/45 end)
             return [
                 self.encode_big_spring_compress(npc_id),
                 self.encode_big_spring_start_shoot(npc_id, char_id, 1, fly_ms, dest_x, dest_z, line_name),
-                struct.pack("<BBIfff", 4, 0x28, char_id, 12.0, dest_x, dest_z),
+                struct.pack("<BBIfff", 4, 0x28, char_id, float(jump_h), float(dest_x), float(dest_z)),
                 self.encode_big_spring_end_shoot(1, char_id, line_name),
                 *self._apply_portal_suite_3040(char_id),
             ]
@@ -1149,6 +1175,14 @@ class BattleWorld319:
             frames, _ = self.handle_npc_hit(char_id, npc_id, 999)
             return frames
         return []
+
+    def can_pass_building_camp_barrier(self, char_id: int, npc_id: int) -> bool:
+        """[原版已验证] Building OSM `CollionForCamp` one-way camp collision check."""
+        npc = self.npcs.get(npc_id)
+        comb = self.combat.combatants.get(char_id)
+        if npc is None or comb is None or npc.cur_hp <= 0 or self.geometry is None:
+            return True
+        return self.geometry.can_pass_camp_barrier(npc.kind, comb.camp, npc.camp)
 
     def spawn_fly_obj(
         self,
@@ -1206,6 +1240,10 @@ class BattleWorld319:
         skill_row = self.combat.catalog.skills.get(fly.skill_id)
         radius = float(skill_row.get("attackRadius", 0.0) or 0.0) if skill_row else 0.0
         is_aoe_impact = (fly.skill_id in BOMB_SKILLS) or (radius >= 5.0)
+        # [原版已验证] OSM NoBombProject=1 zones suppress bomb projectile impact damage
+        if fly.skill_id in BOMB_SKILLS and self.geometry is not None:
+            if self.geometry.is_no_bomb_zone(Path(self.osm_file).stem, cx, cz):
+                return [], {}
         if collide_type != 0 and collide_id != 0:
             synth = struct.pack("<BBHBfffB", 8, 1, fly.skill_id & 0xFFFF, fly.skill_level, cx, cz, cy, 1) + struct.pack("<IB?", collide_id, collide_type & 0xFF, False)
             return self.combat.handle_skill_cast(char_id, synth, positions)

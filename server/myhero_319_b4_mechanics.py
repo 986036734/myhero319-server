@@ -17,7 +17,7 @@ Wires previously unused 3.19 `.tbl32` tables and native `04/*`, `07/3f..40,6f..7
 
 Authority annotations:
 - All wire formats, opcodes, and `.tbl32` rows are [原版已验证] from 3.19 client assets.
-- Daily profession challenge attempt cap (5/day) and spring launch height (12.0) are [重构版自定].
+- Small spring launch height (`bigjump=10.0`/`bigjumpEx=10.0`) & telescopic bridge offset (`revPosZ=-14.965662`) are [原版已验证] from `myhero.ini`; daily profession challenge attempt cap (5/day) is [重构版自定].
 """
 from __future__ import annotations
 
@@ -309,22 +309,45 @@ class B4MechanicsService319:
             return self._broadcast_peers(session, cid, [struct.pack("<BBIH", 4, 0xAD, cid, action_id)])
 
         if sub in (0x25, 0x81) and len(payload) == 6:  # Small spring / Occupation spring -> 04/28
+            from server.myhero_319_map_geometry import default_map_geometry319
+            geom = default_map_geometry319()
             pos = self._current_pos(cid)
-            jump_frame = struct.pack("<BBIfff", 4, 0x28, cid, 12.0, pos[0], pos[2])
+            mode_type = self._current_mode_type(cid)
+            jump_h = geom.small_spring_jump_height(mode_type)
+            jump_frame = struct.pack("<BBIfff", 4, 0x28, cid, jump_h, pos[0], pos[2])
             return self._broadcast_peers(session, cid, [jump_frame])
 
-        if sub == 0x26 and len(payload) == 6:  # Big spring compress -> 04/45
+        if sub == 0x26 and len(payload) == 6:  # Big spring compress -> real 3.19 .shapes Tanhuang + 04/3a, 04/3c, 04/45
+            from server.myhero_319_map_geometry import default_map_geometry319
             npc_id, = struct.unpack_from("<I", payload, 2)
+            geom = default_map_geometry319()
+            pos = self._current_pos(cid)
+            map_stem = self._current_map_stem(cid)
+            traj = geom.find_nearest_spring(map_stem, pos[0], pos[2]) if map_stem else None
+            if traj is not None:
+                line_bytes = traj.name.encode("ascii", errors="ignore")
+                fly_ms = geom.spring_flight_ms(traj)
+                frames = [
+                    struct.pack("<BBI", 4, 0x3A, npc_id),
+                    struct.pack(
+                        "<BBIIIIffH", 4, 0x3C, npc_id, cid, 1, fly_ms,
+                        float(traj.end[0]), float(traj.end[2]), len(line_bytes),
+                    ) + line_bytes,
+                    struct.pack("<BBBIH", 4, 0x45, 1, cid, len(line_bytes)) + line_bytes,
+                ]
+                return self._broadcast_peers(session, cid, frames)
             line_name = f"spring_{npc_id}".encode("ascii")
             frame = struct.pack("<BBBIH", 4, 0x45, 1, cid, len(line_name)) + line_name
             return self._broadcast_peers(session, cid, [frame])
 
-        if sub == 0x5F and len(payload) == 6:  # Telescopic bridge toggle -> 04/8b direct sign
+        if sub == 0x5F and len(payload) == 6:  # Telescopic bridge toggle -> 04/8b direct sign + myhero.ini offset
+            from server.myhero_319_map_geometry import default_map_geometry319
             npc_id, = struct.unpack_from("<I", payload, 2)
             extended = not self._bridge_extended.get(npc_id, False)
             self._bridge_extended[npc_id] = extended
             pos = self._current_pos(cid)
-            sign = struct.pack("<BBffBB", 4, 0x8B, pos[0], pos[2], 0, 1 if extended else 0)
+            rx, _ry, rz = default_map_geometry319().telescopic_bridge_offset()
+            sign = struct.pack("<BBffBB", 4, 0x8B, pos[0] + rx, pos[2] + rz, 0, 1 if extended else 0)
             return self._broadcast_peers(session, cid, [sign])
 
         if sub == 0x42 and len(payload) == 6:  # Start help-carry -> 04/89
@@ -398,6 +421,26 @@ class B4MechanicsService319:
                     if st and st.current and cid in st.current.positions:
                         return tuple(st.current.positions[cid])
         return (0.0, 1.5, 0.0)
+
+    def _current_map_stem(self, cid: int) -> str:
+        with self.rooms319.lock:
+            if cid in self.rooms319.members:
+                room = self.rooms319.registry.room_for_character(cid)
+                if room is not None:
+                    st = self.rooms319.settings.get(room.room_id)
+                    if st and st.current and st.current.world is not None:
+                        return Path(st.current.world.osm_file).stem
+                    if st and st.current and st.current.combat is not None:
+                        return Path(st.current.combat.map_filename).stem
+        return ""
+
+    def _current_mode_type(self, cid: int) -> int:
+        with self.rooms319.lock:
+            if cid in self.rooms319.members:
+                room = self.rooms319.registry.room_for_character(cid)
+                if room is not None:
+                    return int(getattr(room, "game_mode", 1) or 1)
+        return 1
 
     def _watch_candidates(self, cid: int, *, camp_filter: int | None = None) -> list[int]:
         with self.rooms319.lock:

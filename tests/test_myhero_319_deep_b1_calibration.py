@@ -226,7 +226,8 @@ class DeepBatch1Calibration319Test(unittest.IsolatedAsyncioTestCase):
         await a.send(struct.pack("<BBIBI", 4, 0x64, cid_a, 1, 9702))
         rspr = await self._collect_until_ping(a)
         p0428 = next(f for f in rspr if f[:2] == b"\x04\x28")
-        self.assertEqual(struct.unpack_from("<Ifff", p0428, 2), (cid_a, 12.0, 2.0, 3.0))
+        # 04/28 field order calibration: (charID, height, posX, posZ); height calibrated to myhero.ini [player] bigjump=10.0
+        self.assertEqual(struct.unpack_from("<Ifff", p0428, 2), (cid_a, 10.0, 2.0, 3.0))
 
         # 3. 04/aa -> 04/ab: untracked 04/ab does NOT deal damage; tracked non-AoE zero-collide does NOT invent damage;
         #    tracked AoE bomb resolves ONCE and rejects replay

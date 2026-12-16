@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+from pathlib import Path
 import random
 import struct
 import time
@@ -23,6 +24,7 @@ from typing import Any
 from server import myhero_postauth_codec as post
 from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
+from server.myhero_319_map_geometry import MapGeometry319, default_map_geometry319
 from server.myhero_319_world_index import WorldIndex319
 
 PHASE = post.PostAuthPhase
@@ -168,6 +170,7 @@ class Combatant319:
     lock_target_id: int = 0
     lock_target_type: int = 0
     skill_cooldowns: dict[int, float] = field(default_factory=dict)
+    last_prof_switch_ts: float = 0.0
 
     def apply_profession(self, prof_id: int, prof_level: int, *, keep_ratio: bool = True) -> None:
         old_max = max(1, self.max_hp)
@@ -196,6 +199,7 @@ class BattleCombat319:
         mode_type: int = 1,
         catalog: CombatCatalog319 | None = None,
         world_index: WorldIndex319 | None = None,
+        map_geometry: MapGeometry319 | None = None,
         water_immune_chars: set[int] | None = None,
         suite_buffs_by_char: dict[int, set[int]] | None = None,
         camp_lives: dict[int, int] | None = None,
@@ -206,6 +210,10 @@ class BattleCombat319:
         self.mode_type = mode_type
         self.catalog = catalog or CombatCatalog319()
         self.world = world_index
+        self.geometry = map_geometry or default_map_geometry319()
+        self.match_started_at: float = time.monotonic()
+        self.sit_heal_interval_sec: float = self.geometry.sit_heal_interval_sec()
+        self.prof_switch_cd_sec: float = self.geometry.prof_switch_cd_sec()
         self.rng = rng or random.Random()
         self.spawns = dict(spawns)
         self.combatants: dict[int, Combatant319] = {}
@@ -582,13 +590,25 @@ class BattleCombat319:
         c.statuses.pop(STATUS_TREE_FORM, None)
         return [self.encode_remove_status(char_id, STATUS_TREE_FORM)]
 
-    def handle_change_profession_level(self, char_id: int, prof_id: int | None = None, prof_level: int | None = None) -> tuple[list[bytes], list[bytes]]:
+    def handle_change_profession_level(
+        self,
+        char_id: int,
+        prof_id: int | None = None,
+        prof_level: int | None = None,
+        *,
+        enforce_cd: bool = False,
+        now: float | None = None,
+    ) -> tuple[list[bytes], list[bytes]]:
         """Handle C2S 08/1c (toggle prof level 1<->2) or explicit profession pickup switch.
 
+        Honors `myhero.ini` `[interval] Keytime = 1000ms` when `enforce_cd=True`.
         Returns `(broadcast_frames, self_private_frames)`.
         """
         c = self.combatants.get(char_id)
         if c is None or not c.alive:
+            return [], []
+        t = time.monotonic() if now is None else now
+        if enforce_cd and c.last_prof_switch_ts > 0.0 and (t - c.last_prof_switch_ts) < self.prof_switch_cd_sec:
             return [], []
         new_prof = prof_id if prof_id is not None else c.prof_id
         if prof_level is not None:
@@ -598,6 +618,7 @@ class BattleCombat319:
         else:
             new_lv = 1
         c.apply_profession(new_prof, new_lv, keep_ratio=True)
+        c.last_prof_switch_ts = t
         skills = self.catalog.skills_for_profession(new_prof, new_lv)
         return [self.encode_hp(c)], [self.encode_skills(skills)]
 
@@ -616,6 +637,10 @@ class BattleCombat319:
         private: dict[int, list[bytes]] = {}
         if skill_id in BOMB_SKILLS and len(tail) >= 12:
             dx, dy, dz = struct.unpack_from("<fff", tail, 0)
+            map_stem = Path(self.map_filename).stem
+            # [原版已验证] OSM NoBombProject=1 zones suppress bomb projection/explosion over invalid water/void
+            if self.geometry is not None and self.geometry.is_no_bomb_zone(map_stem, dx, dz):
+                return broadcast, private
             synth_0801 = struct.pack("<BBHBfffB", 8, 1, skill_id, skill_lv, dx, dz, dy, 0)
             dmg_bc, dmg_priv = self.handle_skill_cast(attacker_id, synth_0801, positions)
             broadcast.extend(dmg_bc)
@@ -623,14 +648,19 @@ class BattleCombat319:
                 private.setdefault(k, []).extend(v)
         return broadcast, private
 
-    def check_water_hazard(self, char_id: int, x: float, y: float, z: float) -> list[bytes]:
-        """Check 3.19 OSM collision/water zone; extinguish fire & apply Status 3 unless Suite 3060 equipped."""
+    def check_water_hazard(
+        self, char_id: int, x: float, y: float, z: float, *, now: float | None = None
+    ) -> list[bytes]:
+        """Check 3.19 OSM tidal/static water zones; extinguish fire & apply Status 3 unless Suite 3060 equipped."""
         c = self.combatants.get(char_id)
         if c is None or not c.alive:
             return []
         map_stem = Path(self.map_filename).stem
         in_water = False
-        if self.world is not None and map_stem in self.world.maps:
+        elapsed = max(0.0, (time.monotonic() if now is None else now) - self.match_started_at)
+        if self.geometry is not None:
+            in_water, _ = self.geometry.check_water_submersion(map_stem, x, y, z, elapsed)
+        if not in_water and self.world is not None and map_stem in self.world.maps:
             m = self.world.maps[map_stem]
             for wp in getattr(m, "water_planes", ()):
                 wy = getattr(wp, "mean_y", getattr(wp, "y", 0.0))
