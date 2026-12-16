@@ -208,6 +208,7 @@ def make_vps_http(bind_host: str, http_port: int, public_host: str,
                         "account": sess["account"],
                         "csrf": sess["csrf"],
                         "can_publish": sess["can_publish"],
+                        "my_room": web_editor.my_room(sess["account"]),
                     })
                 if low == "/api/editor/maps":
                     return self._send_json(200, {"maps": web_editor.list_maps()})

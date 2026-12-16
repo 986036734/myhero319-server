@@ -30,6 +30,7 @@ from server.myhero_319_map_editor import (
     MapEntitySpec,
     MapLayoutConflictError,
     MapLayoutStore319,
+    full_npc_palette_319,
     validate_entity_specs,
 )
 from server.myhero_319_map_geometry import default_map_geometry319
@@ -80,6 +81,39 @@ WEB_PALETTE: list[dict[str, Any]] = [
     {"key": "portal",   "label": "传送门", "group": "资源/点位", "kind": "portal",          "base_id": 17014, "color": "#a855f7"},
     {"key": "spring",   "label": "大弹簧", "group": "资源/点位", "kind": "spring",          "base_id": 17005, "color": "#06b6d4"},
 ]
+
+
+def get_web_palette() -> list[dict[str, Any]]:
+    pal = full_npc_palette_319()
+    return pal if pal else WEB_PALETTE
+
+
+def _resolve_web_place_item(body: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve placement item by canonical `preset` key (`worker`, `npc_17007`, ...) or numeric `base_id`."""
+    pal = get_web_palette()
+    raw_bid = body.get("base_id")
+    if isinstance(raw_bid, int) and not isinstance(raw_bid, bool):
+        hit = next((p for p in pal if int(p["base_id"]) == raw_bid), None)
+        if hit is not None:
+            return hit
+    preset_key = str(body.get("preset", "")).strip().lower()
+    if preset_key:
+        hit = next((p for p in pal if str(p["key"]).lower() == preset_key), None)
+        if hit is not None:
+            return hit
+        if preset_key.startswith("npc_") and preset_key[4:].isdigit():
+            bid = int(preset_key[4:])
+            hit = next((p for p in pal if int(p["base_id"]) == bid), None)
+            if hit is not None:
+                return hit
+        ep = ENTITY_PRESETS.get(preset_key)
+        if ep is not None:
+            return {
+                "key": preset_key, "label": preset_key, "group": "其他",
+                "kind": ep["kind"], "base_id": ep["base_id"], "hp": ep["hp"],
+                "weapon_item_id": ep.get("weapon_item_id", 0), "color": "#f59e0b",
+            }
+    return None
 
 
 def _load_scene_starts() -> dict[str, Any]:
@@ -424,6 +458,11 @@ class WebMapEditorService319:
                 for v in pmap.values()
             ]
 
+    def my_room(self, account: str) -> dict[str, Any] | None:
+        if self.rooms319 is None or not hasattr(self.rooms319, "active_room_for_account"):
+            return None
+        return self.rooms319.active_room_for_account(account)
+
     def get_map_state(self, sess: dict[str, Any], map_id: int) -> tuple[int, dict[str, Any]]:
         info = self._resolve_registered_map(map_id)
         if info is None:
@@ -434,6 +473,7 @@ class WebMapEditorService319:
         presence = self._touch_presence(mkey, sess["account"])
         geom = self._build_geometry_overlay(info["osm_file"], anchors, entities)
         live_players = self.rooms319.live_players_on_map(info["map_id"]) if self.rooms319 is not None else []
+        room_info = self.my_room(sess["account"])
         with self._meta_lock:
             recent_log = list(self._activity.get(mkey, []))
             my_undo = len(self._web_undo.get((mkey, sess["account"].casefold()), []))
@@ -452,10 +492,11 @@ class WebMapEditorService319:
             "geometry": geom,
             "presence": presence,
             "live_players": live_players,
+            "my_room": room_info,
             "recent_log": recent_log[-20:],
             "my_undo_depth": my_undo,
             "can_publish": sess["can_publish"],
-            "palette": WEB_PALETTE,
+            "palette": get_web_palette(),
             "max_entities": MAX_EDITOR_NPCS,
         }
 
@@ -497,7 +538,8 @@ class WebMapEditorService319:
         anchors: dict[str, Any],
         *,
         expected_revision: int | None = None,
-    ) -> int:
+        auto_sync: bool = False,
+    ) -> tuple[int, int]:
         validated = validate_entity_specs(entities, valid_base_ids=self.map_editor._npc_base_ids())
         specs = [
             MapEntitySpec(
@@ -511,7 +553,15 @@ class WebMapEditorService319:
             account, info["map_id"], info["map_name"], info["osm_file"], info["mode_type"],
             specs, camp_anchors=anchors, create_backup=True, expected_revision=expected_revision,
         )
-        return new_rev
+        synced = 0
+        if auto_sync and self.rooms319 is not None:
+            try:
+                synced = self.rooms319.sync_collab_to_account_room(
+                    account, info["map_id"], validated, collab_revision=new_rev
+                )
+            except Exception:
+                synced = 0
+        return new_rev, synced
 
     def apply_op(self, sess: dict[str, Any], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if not isinstance(body, dict):
@@ -551,16 +601,16 @@ class WebMapEditorService319:
             pres = self._touch_presence(mkey, account, fx, fz)
             return 200, {"ok": True, "presence": pres}
 
+        auto_sync = body.get("auto_sync", False) is True
         with self._map_lock(mkey):
             entities, anchors, cur_rev, _author = self._active_layout(info)
             entities = [dict(e) for e in entities]
             undo_key = (mkey, acf)
 
             if op == "place":
-                preset_key = str(body.get("preset", "")).strip().lower()
-                preset = ENTITY_PRESETS.get(preset_key)
+                preset = _resolve_web_place_item(body)
                 if preset is None:
-                    return 400, {"error": f"不支持的建筑类型: {preset_key}"}
+                    return 400, {"error": f"不支持的建筑类型: {body.get('preset') or body.get('base_id')}"}
                 try:
                     raw_x, raw_z = body.get("x"), body.get("z")
                     if isinstance(raw_x, bool) or isinstance(raw_z, bool) or not isinstance(raw_x, (int, float)) or not isinstance(raw_z, (int, float)):
@@ -617,7 +667,9 @@ class WebMapEditorService319:
                     added_ids.append(id2)
                     added_ents.append(dict(e2))
                 try:
-                    new_rev = self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                    new_rev, synced = self._save_collab_entities(
+                        info, account, entities, anchors, expected_revision=cur_rev, auto_sync=auto_sync
+                    )
                 except MapLayoutConflictError as exc:
                     return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
@@ -626,11 +678,12 @@ class WebMapEditorService319:
                     st = self._web_undo.setdefault(undo_key, [])
                     st.append({"op": "delete_ids", "ids": added_ids, "expected": added_ents})
                     del st[:-30]
-                label = next((p["label"] for p in WEB_PALETTE if p["key"] == preset_key), preset_key)
+                label = str(preset.get("label") or preset.get("key") or preset["base_id"])
                 self._record_activity(mkey, account, f"{'镜像放置' if mirror else '放置'} {label}×{len(added_ids)} @ ({x:.1f},{z:.1f})")
                 _, state = self.get_map_state(sess, info["map_id"])
                 state["added_ids"] = added_ids
                 state["collab_revision"] = new_rev
+                state["synced_rooms"] = synced
                 return 200, state
 
             if op == "move":
@@ -654,7 +707,9 @@ class WebMapEditorService319:
                 entities[idx]["x"], entities[idx]["y"], entities[idx]["z"] = nx, ny, nz
                 after_ent = dict(entities[idx])
                 try:
-                    self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                    _new_rev, synced = self._save_collab_entities(
+                        info, account, entities, anchors, expected_revision=cur_rev, auto_sync=auto_sync
+                    )
                 except MapLayoutConflictError as exc:
                     return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
@@ -671,7 +726,9 @@ class WebMapEditorService319:
                     })
                     del st[:-30]
                 self._record_activity(mkey, account, f"移动 #{eid} -> ({nx:.1f},{nz:.1f})")
-                return self.get_map_state(sess, info["map_id"])
+                _, state = self.get_map_state(sess, info["map_id"])
+                state["synced_rooms"] = synced
+                return 200, state
 
             if op == "set_camp":
                 eid = body.get("id")
@@ -685,7 +742,9 @@ class WebMapEditorService319:
                 entities[idx]["camp"] = int(camp)
                 after_ent = dict(entities[idx])
                 try:
-                    self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                    _new_rev, synced = self._save_collab_entities(
+                        info, account, entities, anchors, expected_revision=cur_rev, auto_sync=auto_sync
+                    )
                 except MapLayoutConflictError as exc:
                     return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
@@ -695,7 +754,9 @@ class WebMapEditorService319:
                     st.append({"op": "restore_camp", "id": eid, "camp": old_camp, "expected": after_ent})
                     del st[:-30]
                 self._record_activity(mkey, account, f"修改 #{eid} 阵营 -> {camp}")
-                return self.get_map_state(sess, info["map_id"])
+                _, state = self.get_map_state(sess, info["map_id"])
+                state["synced_rooms"] = synced
+                return 200, state
 
             if op == "delete":
                 eid = body.get("id")
@@ -706,7 +767,9 @@ class WebMapEditorService319:
                     return 404, {"error": f"未找到实体 #{eid}"}
                 removed = dict(entities.pop(idx))
                 try:
-                    self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                    _new_rev, synced = self._save_collab_entities(
+                        info, account, entities, anchors, expected_revision=cur_rev, auto_sync=auto_sync
+                    )
                 except MapLayoutConflictError as exc:
                     return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
@@ -716,7 +779,9 @@ class WebMapEditorService319:
                     st.append({"op": "restore_entity", "entity": removed})
                     del st[:-30]
                 self._record_activity(mkey, account, f"删除 #{eid} ({removed.get('kind')})")
-                return self.get_map_state(sess, info["map_id"])
+                _, state = self.get_map_state(sess, info["map_id"])
+                state["synced_rooms"] = synced
+                return 200, state
 
             if op == "clear_buildings":
                 removed_blds = [dict(e) for e in entities if str(e.get("kind", "")) in BUILDING_KINDS]
@@ -724,7 +789,9 @@ class WebMapEditorService319:
                 if not removed_blds:
                     return self.get_map_state(sess, info["map_id"])
                 try:
-                    new_rev = self._save_collab_entities(info, account, kept, anchors, expected_revision=cur_rev)
+                    new_rev, synced = self._save_collab_entities(
+                        info, account, kept, anchors, expected_revision=cur_rev, auto_sync=auto_sync
+                    )
                 except MapLayoutConflictError as exc:
                     return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
@@ -736,12 +803,16 @@ class WebMapEditorService319:
                     st.append({"op": "restore_buildings", "entities": removed_blds, "expected_rev": new_rev})
                     del st[:-30]
                 self._record_activity(mkey, account, f"清空了 {len(removed_blds)} 座建筑")
-                return self.get_map_state(sess, info["map_id"])
+                _, state = self.get_map_state(sess, info["map_id"])
+                state["synced_rooms"] = synced
+                return 200, state
 
             if op == "restore_public":
                 pub_ents = [dict(e) for e in info["public_data"].get("entities", [])]
                 try:
-                    self._save_collab_entities(info, account, pub_ents, anchors, expected_revision=cur_rev)
+                    _new_rev, synced = self._save_collab_entities(
+                        info, account, pub_ents, anchors, expected_revision=cur_rev, auto_sync=auto_sync
+                    )
                 except MapLayoutConflictError as exc:
                     return 409, {"error": f"共享布局刚被队友更新，请重试：{exc}"}
                 except (ValueError, OSError) as exc:
@@ -750,7 +821,9 @@ class WebMapEditorService319:
                     for k in [k for k in self._web_undo if k[0] == mkey]:
                         self._web_undo.pop(k, None)
                 self._record_activity(mkey, account, "重置为当前全服公共布局")
-                return self.get_map_state(sess, info["map_id"])
+                _, state = self.get_map_state(sess, info["map_id"])
+                state["synced_rooms"] = synced
+                return 200, state
 
             if op == "undo":
                 with self._meta_lock:
@@ -802,7 +875,9 @@ class WebMapEditorService319:
                             return 409, {"error": f"撤销冲突：实体 ID #{b['id']} 已被占用，已取消恢复"}
                     entities.extend(blds)
                 try:
-                    self._save_collab_entities(info, account, entities, anchors, expected_revision=cur_rev)
+                    _new_rev, synced = self._save_collab_entities(
+                        info, account, entities, anchors, expected_revision=cur_rev, auto_sync=auto_sync
+                    )
                 except MapLayoutConflictError as exc:
                     return 409, {"error": f"撤销冲突：共享布局刚被队友更新：{exc}"}
                 except (ValueError, OSError) as exc:
@@ -812,7 +887,9 @@ class WebMapEditorService319:
                     if st:
                         st.pop()
                 self._record_activity(mkey, account, f"撤销了上一步 ({uop})")
-                return self.get_map_state(sess, info["map_id"])
+                _, state = self.get_map_state(sess, info["map_id"])
+                state["synced_rooms"] = synced
+                return 200, state
 
             return 400, {"error": f"未知操作: {op}"}
 
@@ -890,13 +967,24 @@ class WebMapEditorService319:
                 sync_res = self.store.sync_buildings_same_osm(
                     info["map_id"], info["osm_file"], b_specs, author=sess["account"], create_backup=True,
                 )
+        live_synced = 0
+        if self.rooms319 is not None:
+            try:
+                live_synced = self.rooms319.sync_collab_to_account_room(
+                    sess["account"], info["map_id"], validated, collab_revision=collab_rev
+                )
+            except Exception:
+                live_synced = 0
         self._record_activity(mkey, sess["account"], f"管理员发布了全服公共地图 {saved.name}" + (f" (+同步 {len(sync_res['updated'])} 张同地形图)" if sync_same else ""))
         return 200, {
             "ok": True,
             "file": saved.name,
             "collab_revision": collab_rev,
+            "synced_rooms": live_synced,
             "sync": sync_res,
-            "message": f"已发布 {saved.name}" + (f"；同地形同步成功 {len(sync_res['updated'])} 张，跳过 {len(sync_res['skipped'])} 张，失败 {len(sync_res['failed'])} 张" if sync_same else ""),
+            "message": f"已发布 {saved.name}"
+            + (f"（已实时刷入 {live_synced} 个运行中房间）" if live_synced else "")
+            + (f"；同地形同步成功 {len(sync_res['updated'])} 张，跳过 {len(sync_res['skipped'])} 张，失败 {len(sync_res['failed'])} 张" if sync_same else ""),
         }
 
 
@@ -921,12 +1009,13 @@ button.active{background:#523c1b;border-color:var(--gold);color:var(--gold)}
 .badge{padding:3px 8px;border-radius:999px;background:#2f261e;border:1px solid var(--border);font-size:12px;color:var(--muted)}
 .badge.online{border-color:#166534;color:#86efac}
 .spacer{flex:1}
-.workspace{flex:1;display:grid;grid-template-columns:236px 1fr 270px;min-height:0}
+.workspace{flex:1;display:grid;grid-template-columns:278px 1fr 270px;min-height:0}
 aside{background:var(--panel);border-right:1px solid var(--border);padding:10px;overflow-y:auto;display:flex;flex-direction:column;gap:10px}
 aside.right{border-right:0;border-left:1px solid var(--border)}
 .sec-title{font-size:12px;font-weight:600;color:var(--gold);letter-spacing:.04em;margin-bottom:4px;text-transform:uppercase}
 .palette{display:grid;grid-template-columns:1fr 1fr;gap:5px}
-.pal-btn{display:flex;align-items:center;gap:6px;padding:6px 7px;text-align:left;font-size:13px}
+.pal-btn{display:flex;align-items:center;gap:5px;padding:5px 6px;text-align:left;font-size:12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.pal-btn span:last-child{overflow:hidden;text-overflow:ellipsis}
 .dot{width:10px;height:10px;border-radius:50%;flex-shrink:0}
 .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .row > button{flex:1}
@@ -950,14 +1039,21 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
 <body>
 <header>
   <h1>疯狂勇士 3.19 · 多人地图共建</h1>
-  <select id="mapSel" style="min-width:250px"></select>
+  <select id="mapSel" style="min-width:230px"></select>
+  <label style="display:inline-flex;font-size:12px;align-items:center;gap:4px;cursor:pointer" title="游戏内切图或换房间时自动切换网页地图">
+    <input type="checkbox" id="followRoomChk" checked> 跟随房间
+  </label>
+  <label style="display:inline-flex;font-size:12px;align-items:center;gap:4px;cursor:pointer" title="网页每次放置/移动/删除自动实时刷入你正在游玩的房间">
+    <input type="checkbox" id="autoSyncChk" checked> 实时同步游戏
+  </label>
+  <span id="roomBadge" class="badge">未进房间</span>
   <span id="revBadge" class="badge">r0</span>
   <span id="cntBadge" class="badge">0/128</span>
   <span id="onlineBadge" class="badge online">同图在线: 1</span>
   <div class="spacer"></div>
   <button id="undoBtn" title="仅撤销你自己的上一步 (Ctrl+Z)">撤销</button>
   <button id="clearBldBtn" class="danger">仅清建筑</button>
-  <button id="syncRoomBtn">同步到我的游戏房间</button>
+  <button id="syncRoomBtn">立即同步房间</button>
   <label id="syncOsmWrap" style="display:none;font-size:12px;align-items:center;gap:4px">
     <input type="checkbox" id="syncOsmChk" checked> 同步同地形图
   </label>
@@ -988,7 +1084,12 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
         <span>双边镜像模式（-X 自动对称）</span>
       </label>
     </div>
-    <div id="paletteBox"></div>
+    <div style="display:flex;flex-direction:column;gap:5px">
+      <div class="sec-title" id="palHeader">3.19 全建筑与NPC库</div>
+      <input id="palSearch" type="search" placeholder="搜索名称或ID (如: 塔/大门/弹簧/树/箱)...">
+      <select id="palCatSel"><option value="all">全部分类</option></select>
+    </div>
+    <div id="paletteBox" style="display:flex;flex-direction:column;gap:8px"></div>
     <div class="hint">
       左键：放置 / 选中拖拽<br>
       滚轮：缩放视角；右键拖动：平移<br>
@@ -1189,7 +1290,8 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
     } else {
       ctx.beginPath(); ctx.arc(sx, sy, 6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     }
-    const lbl = KIND_LABELS[e.base_id] || (e.kind === "monster" ? "怪" : "•");
+    const palItem = state && (state.palette || []).find(p => p.base_id === e.base_id);
+    const lbl = KIND_LABELS[e.base_id] || (palItem ? palItem.label.slice(0, 1) : (e.kind === "monster" ? "怪" : "•"));
     ctx.fillStyle = "#fff";
     ctx.font = "bold 11px system-ui";
     ctx.textAlign = "center"; ctx.textBaseline = "middle";
@@ -1291,24 +1393,48 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
     }
   }
 
+  let palCatInited = false;
   function renderPalette() {
     if (!state || !state.palette) return;
+    const pal = state.palette;
+    const hdr = $("palHeader");
+    if (hdr) hdr.textContent = `3.19 全建筑与NPC库 (${pal.length}种)`;
+    const catSel = $("palCatSel");
+    if (catSel && !palCatInited && pal.length) {
+      palCatInited = true;
+      const counts = {};
+      for (const it of pal) counts[it.group] = (counts[it.group] || 0) + 1;
+      catSel.textContent = "";
+      const optAll = document.createElement("option");
+      optAll.value = "all"; optAll.textContent = `全部分类 (${pal.length})`;
+      catSel.appendChild(optAll);
+      for (const [g, cnt] of Object.entries(counts)) {
+        const opt = document.createElement("option");
+        opt.value = g; opt.textContent = `${g} (${cnt})`;
+        catSel.appendChild(opt);
+      }
+    }
+    const q = ($("palSearch") && $("palSearch").value ? $("palSearch").value.trim().toLowerCase() : "");
+    const chosenCat = (catSel && catSel.value) ? catSel.value : "all";
     const box = $("paletteBox");
     box.textContent = "";
     const groups = {};
-    for (const item of state.palette) {
+    for (const item of pal) {
+      if (chosenCat !== "all" && item.group !== chosenCat) continue;
+      if (q && !item.label.toLowerCase().includes(q) && !String(item.base_id).includes(q) && !item.key.toLowerCase().includes(q)) continue;
       (groups[item.group] = groups[item.group] || []).push(item);
     }
     for (const [gname, items] of Object.entries(groups)) {
       const sec = document.createElement("div");
       const title = document.createElement("div");
-      title.className = "sec-title"; title.textContent = gname;
+      title.className = "sec-title"; title.textContent = `${gname} (${items.length})`;
       sec.appendChild(title);
       const grid = document.createElement("div");
       grid.className = "palette";
       for (const it of items) {
         const btn = document.createElement("button");
         btn.className = "pal-btn" + (it.key === activePreset ? " active" : "");
+        btn.title = `${it.label} (NpcBase ID: ${it.base_id})`;
         const dot = document.createElement("span");
         dot.className = "dot"; dot.style.background = it.color;
         const txt = document.createElement("span");
@@ -1331,9 +1457,52 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
     $("selEmpty").style.display = ent ? "none" : "block";
     $("selBox").style.display = ent ? "flex" : "none";
     if (!ent) return;
-    $("selTitle").textContent = `#${ent.id} ${KIND_LABELS[ent.base_id] || ent.kind} (base=${ent.base_id})`;
+    const palItem = (state.palette || []).find(p => p.base_id === ent.base_id);
+    const titleName = palItem ? palItem.label : (KIND_LABELS[ent.base_id] || ent.kind);
+    $("selTitle").textContent = `#${ent.id} ${titleName} (ID=${ent.base_id})`;
     $("selX").value = ent.x;
     $("selZ").value = ent.z;
+  }
+
+  function updateRoomBadge(rm) {
+    const rb = $("roomBadge");
+    if (!rb) return;
+    if (!rm) {
+      rb.textContent = "未进房间";
+      rb.className = "badge";
+      return;
+    }
+    const phaseTxt = rm.in_battle ? "战局中" : "准备房";
+    rb.textContent = `房间#${rm.room_id} 图${rm.map_id} (${phaseTxt})`;
+    rb.className = "badge online";
+  }
+
+  let lastBattleSyncKey = "";
+  function maybeFollowRoom(rm) {
+    updateRoomBadge(rm);
+    if (!rm) { lastBattleSyncKey = ""; return; }
+    const chk = $("followRoomChk");
+    if (chk && chk.checked && typeof rm.map_id === "number" && !mapLoading && draggingId == null && opInFlight === 0) {
+      if (rm.map_id !== curMapId && (!maps.length || maps.some(m => m.map_id === rm.map_id))) {
+        $("mapSel").value = String(rm.map_id);
+        toast(`已跟随你的游戏房间切换至地图 #${rm.map_id}`);
+        loadMap(rm.map_id, true);
+        return;
+      }
+    }
+    const autoChk = $("autoSyncChk");
+    if (
+      autoChk && autoChk.checked && rm.in_battle && isMapReady() &&
+      rm.map_id === state.map_id && state.collab_revision > 0
+    ) {
+      const bkey = `${rm.room_id}:${rm.map_id}`;
+      if (bkey !== lastBattleSyncKey) {
+        lastBattleSyncKey = bkey;
+        api("/api/editor/sync_room", { method: "POST", body: JSON.stringify({ map_id: state.map_id }) })
+          .then(r => { if (r && r.synced_rooms > 0) toast("已自动将当前共享建筑同步进刚进入的战局房间！"); })
+          .catch(() => {});
+      }
+    }
   }
 
   function renderSidebars() {
@@ -1343,6 +1512,7 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
     $("onlineBadge").textContent = `同图在线: ${state.presence.length}人` + (state.live_players.length ? ` · 局内${state.live_players.length}人` : "");
     $("undoBtn").textContent = `撤销 (${state.my_undo_depth || 0})`;
     $("presList").textContent = state.presence.map(p => p.account).join("、") || "仅你在线";
+    if ("my_room" in state) updateRoomBadge(state.my_room);
     const logEl = $("logList");
     logEl.textContent = "";
     for (const item of [...(state.recent_log || [])].reverse()) {
@@ -1380,11 +1550,12 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
     if (!isMapReady()) return;
     const targetMid = state.map_id;
     const tok = mapLoadToken;
+    const autoSync = Boolean($("autoSyncChk") && $("autoSyncChk").checked);
     opInFlight++;
     try {
       const fresh = await api("/api/editor/op", {
         method: "POST",
-        body: JSON.stringify(Object.assign({ map_id: targetMid }, payload)),
+        body: JSON.stringify(Object.assign({ map_id: targetMid, auto_sync: autoSync }, payload)),
       });
       applyFreshState(fresh, tok, targetMid);
     } catch (e) {
@@ -1433,7 +1604,10 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
       sel.appendChild(opt);
     }
     if (prev && maps.some(m => String(m.map_id) === prev)) sel.value = prev;
-    else if (maps.length) {
+    else if (sess && sess.my_room && maps.some(m => m.map_id === sess.my_room.map_id)) {
+      sel.value = String(sess.my_room.map_id);
+      updateRoomBadge(sess.my_room);
+    } else if (maps.length) {
       const def = maps.find(m => m.map_id === 3) || maps[0];
       sel.value = String(def.map_id);
     }
@@ -1526,6 +1700,8 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
 
   // UI bindings
   $("mapSel").onchange = e => loadMap(e.target.value, true);
+  if ($("palSearch")) $("palSearch").oninput = () => renderPalette();
+  if ($("palCatSel")) $("palCatSel").onchange = () => renderPalette();
   $("modePlace").onclick = () => setMode("place");
   $("modeSelect").onclick = () => setMode("select");
   $("campRow").querySelectorAll("button").forEach(b => {
@@ -1588,7 +1764,7 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
   $("loginBtn").onclick = submitLogin;
   $("inPwd").onkeydown = e => { if (e.key === "Enter") submitLogin(); };
 
-  // Poll shared state every 1.8s so multiple players see each other's changes in real time
+  // Poll shared state every 1.8s so multiple players see each other's changes in real time (+ auto-follow active game room)
   setInterval(async () => {
     if (!isMapReady() || draggingId != null || opInFlight > 0) return;
     const targetMid = state.map_id;
@@ -1597,6 +1773,7 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
       const fresh = await api("/api/editor/state?map_id=" + targetMid);
       if (draggingId != null || opInFlight > 0) return;
       applyFreshState(fresh, tok, targetMid);
+      if (fresh && "my_room" in fresh) maybeFollowRoom(fresh.my_room);
     } catch {}
   }, 1800);
 

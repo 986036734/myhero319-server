@@ -164,6 +164,98 @@ BASE_ID_TO_PRESET: dict[int, dict[str, Any]] = {
 }
 VALID_ENTITY_KINDS = frozenset({str(v["kind"]) for v in ENTITY_PRESETS.values()} | {"custom", "passage", "jingkou"})
 
+_FULL_NPC_PALETTE_CACHE: list[dict[str, Any]] | None = None
+
+_PROF_COLORS: dict[int, str] = {
+    11000: "#d97706", 11001: "#dc2626", 11002: "#ea580c", 11003: "#0284c7", 11004: "#facc15",
+    11005: "#9333ea", 11006: "#16a34a", 11007: "#65a30d", 11008: "#2563eb", 11009: "#4f46e5",
+}
+_PRESET_KEY_BY_BASE_ID: dict[int, str] = {int(v["base_id"]): k for k, v in ENTITY_PRESETS.items()}
+
+
+def classify_npc_base_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Classify any real 3.19 `NpcBase.tbl32` row into a canonical editor palette/spec entry."""
+    raw_id = row.get("ID")
+    if isinstance(raw_id, bool) or not isinstance(raw_id, int) or not (1 <= raw_id <= 65535):
+        return None
+    obj = str(row.get("objfile") or "").strip()
+    if not obj and raw_id not in BASE_ID_TO_PRESET:
+        return None
+    name = str(row.get("name") or f"NPC_{raw_id}").strip()
+    npc_type = int(row.get("Type") or 1)
+    sub_type = int(row.get("SubType") or 0)
+    canon = BASE_ID_TO_PRESET.get(raw_id)
+    key = _PRESET_KEY_BY_BASE_ID.get(raw_id, f"npc_{raw_id}")
+
+    if 11000 <= raw_id <= 11009:
+        return {
+            "key": key, "label": name, "group": "职业建筑", "kind": "weapon_building",
+            "base_id": raw_id, "hp": int((canon or {}).get("hp", 1000)),
+            "weapon_item_id": int((canon or {}).get("weapon_item_id", 2000 + (raw_id - 11000))),
+            "color": _PROF_COLORS.get(raw_id, "#2563eb"),
+        }
+    if raw_id in (12000, 12002):
+        return {"key": key, "label": name, "group": "防御与地牢", "kind": "tower", "base_id": raw_id, "hp": 1000, "weapon_item_id": 0, "color": "#f59e0b"}
+    if raw_id == 12001:
+        return {"key": key, "label": name, "group": "防御与地牢", "kind": "bunker", "base_id": raw_id, "hp": 1200, "weapon_item_id": 0, "color": "#78716c"}
+    if 14000 <= raw_id <= 14006:
+        return {"key": key, "label": name, "group": "防御与地牢", "kind": "custom", "base_id": raw_id, "hp": 1200, "weapon_item_id": 0, "color": "#b45309"}
+    if 11011 <= raw_id <= 11025:
+        return {"key": key, "label": name, "group": "广场功能建筑", "kind": "custom", "base_id": raw_id, "hp": 1000, "weapon_item_id": 0, "color": "#0d9488"}
+    if raw_id == 17014:
+        return {"key": key, "label": name, "group": "机关与大门弹簧", "kind": "portal", "base_id": raw_id, "hp": 500, "weapon_item_id": 0, "color": "#a855f7"}
+    if sub_type in (8, 9, 37) or raw_id in (17000, 17001, 17004, 17005, 17006, 17018, 17020, 17021, 17022, 18004, 18009, 18012):
+        return {"key": key, "label": name, "group": "机关与大门弹簧", "kind": "spring", "base_id": raw_id, "hp": 500, "weapon_item_id": 0, "color": "#06b6d4"}
+    if (17000 <= raw_id <= 19999) or (12003 <= raw_id <= 12006):
+        return {"key": key, "label": name, "group": "机关与大门弹簧", "kind": "custom", "base_id": raw_id, "hp": 800, "weapon_item_id": 0, "color": "#8b5cf6"}
+    if 20000 <= raw_id <= 20018:
+        if sub_type == 6 or 20002 <= raw_id <= 20005:
+            return {"key": key, "label": name, "group": "树木矿石资源", "kind": "ore", "base_id": raw_id, "hp": 500, "weapon_item_id": 0, "color": "#94a3b8"}
+        if sub_type == 5:
+            return {"key": key, "label": name, "group": "树木矿石资源", "kind": "tree", "base_id": raw_id, "hp": 500, "weapon_item_id": 0, "color": "#22c55e"}
+        return {"key": key, "label": name, "group": "树木矿石资源", "kind": "custom", "base_id": raw_id, "hp": 300, "weapon_item_id": 0, "color": "#15803d"}
+    if 13000 <= raw_id <= 13003:
+        return {"key": key, "label": name, "group": "公主宝箱与BUFF", "kind": "princess", "base_id": raw_id, "hp": 500, "weapon_item_id": 0, "color": "#ec4899"}
+    if npc_type == 2:
+        hp = int((canon or {}).get("hp", 1200 if sub_type in (3, 5, 10) else (600 if sub_type in (4, 6, 7, 8, 9) else 200)))
+        return {"key": key, "label": name, "group": "怪物与首领", "kind": "monster", "base_id": raw_id, "hp": hp, "weapon_item_id": 0, "color": "#f97316"}
+    # Remaining Type=1 scene items / chests / buffs / coins / bombs / animals
+    if raw_id == 16008:
+        kind = "gold"
+    elif raw_id in (16005, 16006, 16007, 16016, 16020, 16021, 16022) or (21001 <= raw_id <= 21017):
+        kind = "box"
+    else:
+        kind = "custom"
+    return {"key": key, "label": name, "group": "公主宝箱与BUFF", "kind": kind, "base_id": raw_id, "hp": 200, "weapon_item_id": 0, "color": "#eab308"}
+
+
+def full_npc_palette_319() -> list[dict[str, Any]]:
+    """Return all ~220 renderable 3.19 `NpcBase.tbl32` entries sorted by builder group & ID."""
+    global _FULL_NPC_PALETTE_CACHE
+    if _FULL_NPC_PALETTE_CACHE is not None:
+        return _FULL_NPC_PALETTE_CACHE
+    group_order = {
+        "职业建筑": 0,
+        "防御与地牢": 1,
+        "机关与大门弹簧": 2,
+        "树木矿石资源": 3,
+        "广场功能建筑": 4,
+        "公主宝箱与BUFF": 5,
+        "怪物与首领": 6,
+    }
+    items: list[dict[str, Any]] = []
+    try:
+        rows = default_catalog319().tables.get("NpcBase", {}).get("rows", [])
+        for r in rows:
+            entry = classify_npc_base_row(r)
+            if entry is not None:
+                items.append(entry)
+    except Exception:
+        items = []
+    items.sort(key=lambda it: (group_order.get(it["group"], 99), it["base_id"]))
+    _FULL_NPC_PALETTE_CACHE = items
+    return _FULL_NPC_PALETTE_CACHE
+
 
 def _strict_int(val: Any) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
@@ -1031,7 +1123,8 @@ class AdminMapEditor319:
         if world is None:
             return "[地图编辑器] 请先进入战局地图后再使用 /ed 命令。", []
         assert account is not None
-        parts = text.strip().split()
+        text = str(text or "").replace("\x00", "").strip()
+        parts = text.split()
         sub = "help" if len(parts) < 2 else SUBCMD_ALIASES.get(parts[1].lower(), parts[1].lower())
 
         if sub == "help":
@@ -1149,10 +1242,18 @@ class AdminMapEditor319:
                     bid = int(kind_key)
                     if not (1 <= bid <= 65535) or bid not in self._npc_base_ids():
                         return f"[地图编辑器] 无效的 NpcBase ID：{bid}（不在 3.19 NpcBase.tbl32 中）", []
-                    # Canonical classification for known NpcBase IDs (e.g. 12001 -> bunker, 12000 -> tower)
-                    preset = BASE_ID_TO_PRESET.get(bid, {"kind": "custom", "base_id": bid, "hp": 500})
+                    # Canonical classification for all 3.19 NpcBase IDs
+                    pal_hit = next((it for it in full_npc_palette_319() if it["base_id"] == bid), None)
+                    preset = pal_hit or BASE_ID_TO_PRESET.get(bid, {"kind": "custom", "base_id": bid, "hp": 500})
                 else:
-                    return f"[地图编辑器] 未知类型 {parts[2]}，支持: 工/炸/火/冰/牧/暗/弓/枪/战/骑/塔/堡/公/门/簧/树/矿", []
+                    # Match any 3.19 NpcBase Chinese name (exact first, then substring)
+                    pal = full_npc_palette_319()
+                    exact = next((it for it in pal if it["label"] == parts[2]), None)
+                    partial = exact or next((it for it in pal if parts[2] in it["label"]), None)
+                    if partial is not None:
+                        preset = partial
+                    else:
+                        return f"[地图编辑器] 未知类型 {parts[2]}，支持简称(工/炸/火/冰/牧/暗/弓/枪/战/骑/塔/堡/公/门/簧/树/矿)或任意3.19建筑名称/NpcBase ID", []
             x, z = px, pz
             if len(parts) >= 5:
                 x, err = self._parse_coord(parts[4], "X")

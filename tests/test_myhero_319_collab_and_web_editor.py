@@ -219,9 +219,21 @@ class CollabAndWebEditor319Test(unittest.IsolatedAsyncioTestCase):
         base_cnt = len(world.npcs)
 
         # 1. Per-player isolated mirror & undo inside the SAME room!
-        self.gw.rooms319.handle_editor_chat(sess_a, "/ed 镜像 开")
+        # Also verify real 3.19 NUL-terminated 05/03 chat bytes (e.g. "/ed 镜像 开\x00", "/ed 放 城堡左大门\x00")!
+        raw_chat_nul = b"/ed \xe9\x95\x9c\xe5\x83\x8f \xe5\xbc\x80\x00"
+        chat_pkt = struct.pack("<BBBH", 5, 3, 1, len(raw_chat_nul)) + raw_chat_nul
+        resp_chat = self.gw.p3.handle(sess_a, chat_pkt)
+        self.assertTrue(resp_chat and "镜像模式已开启".encode("utf-8") in resp_chat[0])
         self.assertTrue(self.gw.rooms319.map_editor._mirror_enabled(world, "vet_a"))
         self.assertFalse(self.gw.rooms319.map_editor._mirror_enabled(world, "vet_b"))
+        # Verify active_room_for_account + full 220-item NpcBase palette & Chinese name placement
+        rm_a = self.gw.rooms319.active_room_for_account("vet_a")
+        self.assertIsNotNone(rm_a)
+        self.assertEqual(rm_a["map_id"], 3)
+        self.assertTrue(rm_a["in_battle"])
+        rep_gate = self.gw.rooms319.handle_editor_chat(sess_b, "/ed 放 城堡左大门\x00")
+        self.assertIn("17007", rep_gate)
+        self.gw.rooms319.handle_editor_chat(sess_b, "/ed 撤销\x00")
         sess_b.pending_frames.clear()
         self.gw.rooms319.handle_editor_chat(sess_a, "/ed 放 战")
         self.assertEqual(len(world.npcs), base_cnt + 2)
@@ -361,24 +373,40 @@ class CollabAndWebEditor319Test(unittest.IsolatedAsyncioTestCase):
         s3 = _HttpSession(base)
         sc3, _ = s3.request("POST", "/api/editor/login", {"account": "vet_w3", "password": "Pass319!"})
         self.assertEqual(sc3, 200)
-        # Web state reports live in-game player overlay!
+        # Web state reports live in-game player overlay + my_room + full 220-item 3.19 NpcBase palette!
         _, st_with_live = s3.request("GET", "/api/editor/state?map_id=3")
         self.assertTrue(any(lp["name"] == "局内同步手" for lp in st_with_live["live_players"]))
-        # Sync pushes the 7 web-placed buildings straight into the running battle world!
+        self.assertIsNotNone(st_with_live["my_room"])
+        self.assertEqual(st_with_live["my_room"]["map_id"], 3)
+        self.assertGreaterEqual(len(st_with_live["palette"]), 200)
+        # Auto-sync on Web place (e.g. 18000 伸缩桥 via npc_18000) IMMEDIATELY spawns inside running battle world!
+        sc_as, d_as = s3.request("POST", "/api/editor/op", {
+            "map_id": 3, "op": "place", "preset": "npc_18000", "camp": 0, "x": 5.0, "z": 5.0, "mirror": False, "auto_sync": True,
+        })
+        self.assertEqual(sc_as, 200)
+        self.assertEqual(d_as["synced_rooms"], 1)
+        live_world = self.gw.rooms319.settings[rid_live].current.world
+        self.assertTrue(any(n.base_id == 18000 for n in live_world.npcs.values()))
+        # Undo with auto_sync=True removes it from the running battle room immediately too!
+        sc_asu, d_asu = s3.request("POST", "/api/editor/op", {"map_id": 3, "op": "undo", "auto_sync": True})
+        self.assertEqual(sc_asu, 200)
+        self.assertEqual(d_asu["synced_rooms"], 1)
+        self.assertFalse(any(n.base_id == 18000 for n in live_world.npcs.values()))
+        # Explicit sync pushes the 7 web-placed buildings straight into the running battle world!
         sc_sr, sr_res = s3.request("POST", "/api/editor/sync_room", {"map_id": 3})
         self.assertEqual(sc_sr, 200)
         self.assertEqual(sr_res["synced_rooms"], 1)
-        live_world = self.gw.rooms319.settings[rid_live].current.world
         self.assertEqual(len([n for n in live_world.npcs.values() if n.kind in BUILDING_KINDS]), 7)
 
         # 7. Regular player CANNOT publish (403); Admin CANNOT publish with missing/stale rev (400/409); CAN with exact rev!
-        st_deny, _ = s1.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True, "expected_collab_revision": st_after["collab_revision"]})
+        latest_rev = d_asu["collab_revision"]
+        st_deny, _ = s1.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True, "expected_collab_revision": latest_rev})
         self.assertEqual(st_deny, 403)
         st_norev, _ = s_adm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True})
         self.assertEqual(st_norev, 400)
-        st_stale, _ = s_adm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True, "expected_collab_revision": st_after["collab_revision"] - 1})
+        st_stale, _ = s_adm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True, "expected_collab_revision": latest_rev - 1})
         self.assertEqual(st_stale, 409)
-        st_pub, pub_res = s_adm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True, "expected_collab_revision": st_after["collab_revision"]})
+        st_pub, pub_res = s_adm.request("POST", "/api/editor/publish", {"map_id": 3, "sync_same_osm": True, "expected_collab_revision": latest_rev})
         self.assertEqual(st_pub, 200)
         self.assertIn("huangjincheng_id503.json", pub_res["sync"]["updated"])
         d503 = json.loads((self.maps_dir / "huangjincheng_id503.json").read_text(encoding="utf-8"))

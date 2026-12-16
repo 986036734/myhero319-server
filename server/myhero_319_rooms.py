@@ -961,6 +961,7 @@ class Rooms319:
 
     def handle_editor_chat(self, session, text: str) -> str:
         """Execute admin `/ed` live map editor command and broadcast live NPC updates to battle room."""
+        text = str(text or "").replace("\x00", "").strip()
         with self.lock:
             cid = session.selected_character_id
             account = getattr(session, 'authenticated_account', None)
@@ -1037,6 +1038,36 @@ class Rooms319:
                     if priv_peers:
                         self._broadcast_battle(room, [], priv_peers)
             return reply
+
+    def active_room_for_account(self, account: str) -> dict[str, Any] | None:
+        """Return the room/map snapshot that `account` is currently inside (PREPARE_ROOM or BATTLE), for Web Editor auto-follow."""
+        acct_cf = str(account or "").casefold()
+        if not acct_cf:
+            return None
+        with self.lock:
+            for room in self.registry.list_rooms():
+                has_member = any(
+                    getattr(self.members.get(p.char_id), "authenticated_account", "").casefold() == acct_cf
+                    for p in room.players
+                )
+                if not has_member:
+                    continue
+                st = self.settings.get(room.room_id)
+                in_battle = bool(
+                    st is not None
+                    and st.current is not None
+                    and st.current.world is not None
+                    and not getattr(st.current.world, "finished", False)
+                )
+                return {
+                    "room_id": room.room_id,
+                    "room_name": room.room_name,
+                    "map_id": room.map_id,
+                    "in_battle": in_battle,
+                    "phase": "BATTLE" if in_battle else "PREPARE_ROOM",
+                    "players": len(room.players),
+                }
+            return None
 
     def live_players_on_map(self, map_id: int) -> list[dict[str, Any]]:
         """Read-only snapshot of live character positions in active battle rooms running `map_id` (for Web Editor overlay)."""

@@ -726,7 +726,7 @@ class P3Service319:
 
         if sub == 0x03 and len(payload) >= 5:  # RequestBroadcastChatUserCommand
             channel, msg_len = struct.unpack_from("<BH", payload, 2)
-            raw_text = payload[5:5 + msg_len].decode("utf-8", "replace")
+            raw_text = payload[5:5 + msg_len].split(b"\0", 1)[0].decode("utf-8", "replace")
             if raw_text.strip().lower().startswith("/ed"):
                 reply = self.rooms319.handle_editor_chat(session, raw_text)
                 return [encode_system_message(reply)]
@@ -746,7 +746,7 @@ class P3Service319:
         if sub == 0x04 and len(payload) >= 36:  # RequestUserChatUserCommand (whisper)
             dest_name = payload[2:34].split(b"\0", 1)[0].decode("utf-8", "replace").strip()
             msg_len, = struct.unpack_from("<H", payload, 34)
-            raw_text = payload[36:36 + msg_len].decode("utf-8", "replace")
+            raw_text = payload[36:36 + msg_len].split(b"\0", 1)[0].decode("utf-8", "replace")
             dest_id = self.store.find_char_by_name(dest_name)
             if dest_id is None:
                 return [encode_system_message("对方不在线或不存在")]
