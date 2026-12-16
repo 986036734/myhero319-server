@@ -356,17 +356,21 @@ class Rooms319:
         map_row = self.catalog.maps[eff_map_id]
         filename = map_row['strFileName']
         positions = scene319.start_positions(self.starts, filename, room, settings.camps)
-        water_immune = set()
+        suite_buffs_by_char: dict[int, set[int]] = {}
         if self.p2 is not None:
             for p in room.players:
                 suites = self.p2.active_suite_buffs(p.char_id)
-                if any(s.buff_ids for s in suites):
-                    water_immune.add(p.char_id)
+                bset = {bid for s in suites for bid in s.buff_ids}
+                if bset:
+                    suite_buffs_by_char[p.char_id] = bset
+        _mid_opt, _sec_opt, _cap_opt, _mode_opt, _bouts_opt, opt_lives, _diff_opt = MAP.unpack(settings.raw)
+        init_lives = opt_lives if opt_lives > 0 else 50
         combat = BattleCombat319(
             eff_map_id, filename, settings.camps, positions,
             mode_type=room.game_mode,
             world_index=default_water_world_index319() if self.full_p5_world else None,
-            water_immune_chars=water_immune,
+            suite_buffs_by_char=suite_buffs_by_char,
+            camp_lives={1: init_lives, 2: init_lives},
         )
         world = None
         if self.full_p5_world:
@@ -422,6 +426,7 @@ class Rooms319:
                 if self_comb is not None:
                     skills = current.combat.catalog.skills_for_profession(self_comb.prof_id, self_comb.prof_level)
                     peer.pending_frames.append(current.combat.encode_skills(skills))
+                peer.pending_frames.extend(current.combat.initial_suite_status_frames())
             peer.pending_frames.extend(clocks)
             peer.pending_frames.append(post.SceneSyncFinishCommand(1).encode())
         self.refresh()
@@ -494,6 +499,7 @@ class Rooms319:
                 if settings.current.combat is not None:
                     bc, priv = settings.current.combat.tick(now, positions=settings.current.positions)
                     self._broadcast_battle(room, bc, priv)
+                    self._process_recent_deaths(room, settings)
                 if settings.current.world is not None:
                     w = settings.current.world
                     if w.finished and w.return_prepare_at and now >= w.return_prepare_at:
@@ -534,6 +540,22 @@ class Rooms319:
                 peer.pending_frames.extend(pkts)
         return sender_out
 
+    def _process_recent_deaths(self, room, settings, *, exclude: int | None = None) -> list[bytes]:
+        if settings.current is None or settings.current.combat is None or settings.current.world is None:
+            return []
+        deaths = settings.current.combat.pop_recent_deaths()
+        if not deaths:
+            return []
+        out: list[bytes] = []
+        world = settings.current.world
+        for victim_id, killer_id in deaths:
+            d_bc, d_priv, won = world.on_player_death(victim_id, killer_id, settings.current.positions)
+            out.extend(self._broadcast_battle(room, d_bc, d_priv, exclude=exclude))
+            if won:
+                out.extend(self._trigger_settlement(room, settings, world.win_camp, exclude=exclude))
+                break
+        return out
+
     def handle_combat(self, session, payload: bytes) -> list[bytes]:
         """Dispatch 3.19 P4 battle combat opcodes (08/*, 0e/77)."""
         with self.lock:
@@ -549,19 +571,39 @@ class Rooms319:
             if key == b'\x08\x01':
                 yaw = settings.current.yaw_bytes.get(cid, 0)
                 bc, priv = combat.handle_skill_cast(cid, payload, settings.current.positions, yaw_byte=yaw)
-                # Also process NPC hits (trees 20000 -> wood, multi-stage ores 20002..20005 -> ore)
+                npc_won = False
+                # Process NPC hits (trees, multi-stage ores, friendly repair, enemy buildings, PVE monsters/boss, gold/boxes)
                 if settings.current.world is not None and len(payload) >= 18:
                     attacker = combat.combatants.get(cid)
+                    skill_id = struct.unpack_from('<H', payload, 2)[0]
                     def_num = payload[17]
                     off = 18
+                    hit_npcs: set[int] = set()
                     for _ in range(def_num):
                         if off + 6 > len(payload):
                             break
                         did, dtype, _ = struct.unpack_from('<IB?', payload, off)
                         off += 6
                         if dtype == ENTITY_NPC and attacker is not None:
-                            bc.extend(settings.current.world.handle_npc_hit(cid, did, attacker.attack))
-                return self._broadcast_battle(room, bc, priv, exclude=cid)
+                            hit_npcs.add(did)
+                            n_frames, won = settings.current.world.handle_npc_hit(cid, did, attacker.attack, skill_id=skill_id)
+                            bc.extend(n_frames)
+                            npc_won = npc_won or won
+                    # Proximity fallback for melee swings near trees/ores/monsters/gold/boxes if client sent def_num==0
+                    if not hit_npcs and attacker is not None and attacker.alive:
+                        dx, dz = struct.unpack_from('<ff', payload, 5)
+                        for nid, npc in list(settings.current.world.npcs.items()):
+                            if npc.cur_hp > 0 and npc.kind in ('tree', 'ore', 'monster', 'gold', 'box'):
+                                if ((npc.x - dx) ** 2 + (npc.z - dz) ** 2) <= 16.0:
+                                    n_frames, won = settings.current.world.handle_npc_hit(cid, nid, attacker.attack, skill_id=skill_id)
+                                    bc.extend(n_frames)
+                                    npc_won = npc_won or won
+                                    break
+                out = self._broadcast_battle(room, bc, priv, exclude=cid)
+                out.extend(self._process_recent_deaths(room, settings, exclude=cid))
+                if npc_won and settings.current.world is not None:
+                    out.extend(self._trigger_settlement(room, settings, settings.current.world.win_camp, exclude=cid))
+                return out
             if key == b'\x08\x05':
                 frames, pos = combat.handle_relive(cid)
                 priv_relive = {}
@@ -584,7 +626,9 @@ class Rooms319:
                 return self._broadcast_battle(room, bc, {}, exclude=cid)
             if key == b'\x08\x18':
                 bc, priv = combat.handle_fly_effect(cid, payload, settings.current.positions)
-                return self._broadcast_battle(room, bc, priv, exclude=cid)
+                out = self._broadcast_battle(room, bc, priv, exclude=cid)
+                out.extend(self._process_recent_deaths(room, settings, exclude=cid))
+                return out
             if key == b'\x08\x1b':  # C2S_EndLockSkillCommand -> unlock notify 04/0f
                 return self._broadcast_battle(room, [struct.pack('<BBI', 4, 0x0F, cid)], {}, exclude=cid)
             if key == b'\x08\x1c':
@@ -592,7 +636,9 @@ class Rooms319:
                 return self._broadcast_battle(room, bc, {cid: priv_self}, exclude=cid)
             if key in (b'\x08\x24', b'\x0e\x77'):
                 bc, priv = combat.handle_suicide(cid, allow_during_invincible=(key == b'\x0e\x77'))
-                return self._broadcast_battle(room, bc, priv, exclude=cid)
+                out = self._broadcast_battle(room, bc, priv, exclude=cid)
+                out.extend(self._process_recent_deaths(room, settings, exclude=cid))
+                return out
             if key == b'\x08\x26':
                 bc = combat.handle_tree_form(cid, True)
                 return self._broadcast_battle(room, bc, {}, exclude=cid)

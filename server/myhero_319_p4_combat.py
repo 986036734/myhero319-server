@@ -41,7 +41,12 @@ STATUS_FARMER_STUN = 346
 STATUS_SHIELD_WALL_1 = 378
 STATUS_DRAIN_B = 505
 STATUS_SHIELD_UP = 538
-STATUS_TREE_FORM = 540  # [重构版自定] tracked server-side tree status ID
+STATUS_ZOMBIE_RAGE = 540          # [原版已验证] StatusBase 540: 暴怒僵尸（无视伤害+加速）
+STATUS_SUITE_REVIVE_BOOST = 3030  # [原版已验证] 美国队长/SWAT/铁头套装: 复活额外无敌+加速
+STATUS_SUITE_PORTAL_BUFF = 3040   # [原版已验证] 橄榄球员/洛克人套装: 传送机关随机增益
+STATUS_SUITE_FAST_RESPAWN = 3050  # [原版已验证] 佣兵邪眼套装: 减少复活时间
+STATUS_SUITE_WATER_IMMUNE = 3060  # [原版已验证] 喵里奥/艾斯套装: 忽略水域/熔岩影响
+STATUS_TREE_FORM = 3080           # [原版已验证] 阿呆套装/StatusBase 3080: 站立变成大树
 
 # [重构版自定] Base profession stat table (max_hp, base_atk, base_def, move_speed)
 PROFESSION_STATS: dict[tuple[int, int], tuple[int, int, int, float]] = {
@@ -56,6 +61,12 @@ PROFESSION_STATS: dict[tuple[int, int], tuple[int, int, int, float]] = {
     (5, 2): (105, 22, 6, 1.00),   # 寒霜法师
     (6, 1): (125, 16, 8, 1.00),   # 光明祭司 (治疗)
     (6, 2): (120, 22, 7, 1.00),   # 黑暗祭司 (吸血 345+505)
+    (51, 1): (260, 28, 10, 1.18),  # [原版ID=51] 僵尸1级
+    (51, 2): (320, 32, 12, 1.20),  # [原版ID=51] 僵尸2级
+    (51, 3): (380, 36, 14, 1.22),  # [原版ID=51] 僵尸3级
+    (51, 4): (440, 40, 16, 1.24),  # [原版ID=51] 僵尸4级
+    (51, 5): (520, 46, 18, 1.26),  # [原版ID=51] 僵尸5级 (暴怒)
+    (101, 1): (160, 24, 10, 1.12), # [原版ID=101] 变身药水
 }
 
 SHIELD_DAMAGE_REDUCTION = 0.60  # [重构版自定] 60% damage reduction while shielding
@@ -65,8 +76,9 @@ WATER_DOT_DAMAGE = 4            # [重构版自定] deep water damage per 1s tic
 
 FIRE_SKILLS = frozenset({5, 6, 7})
 BOMB_SKILLS = frozenset({28, 29, 30, 31})
-HEAL_SKILLS = frozenset({8, 10, 38})
-DRAIN_SKILLS = frozenset({23, 25, 39})
+HEAL_SKILLS = frozenset({8, 9, 10, 38})
+REPAIR_SKILLS = frozenset({15})
+DRAIN_SKILLS = frozenset({23, 24, 25, 39})
 
 
 def _parse_status_list(raw: str) -> list[tuple[int, int]]:
@@ -83,7 +95,7 @@ def _parse_status_list(raw: str) -> list[tuple[int, int]]:
 
 
 class CombatCatalog319:
-    """Read-only 3.19 SkillBase / StatusBase / ProfessionLevel index."""
+    """Read-only 3.19 SkillBase / SkillTarget / StatusBase / ProfessionLevel index."""
 
     def __init__(self, catalog: TableCatalog319 | None = None):
         cat = catalog or default_catalog319()
@@ -92,6 +104,9 @@ class CombatCatalog319:
             sid = int(r["ID"])
             if sid not in self.skills:
                 self.skills[sid] = r
+        self.skill_targets: dict[int, dict[str, Any]] = {
+            int(r["baseID"]): r for r in cat.tables["SkillTarget"]["rows"]
+        }
         self.statuses: dict[int, dict[str, Any]] = {
             int(r["ID"]): r for r in cat.tables["StatusBase"]["rows"]
         }
@@ -104,11 +119,21 @@ class CombatCatalog319:
         if not row:
             return [2]
         ids = []
-        for col in ("skillCommonNoLock", "skillLockUser", "skillChargeNoLock", "skillRepairBuilding"):
+        for col in (
+            "skillCommonNoLock", "skillLockUser", "skillChargeNoLock",
+            "skillChargeLockBuilding", "skillRepairBuilding", "SpecialSkillID",
+        ):
             val = int(row.get(col, 0) or 0)
             if val > 0 and val not in ids:
                 ids.append(val)
         return ids or [2]
+
+    def target_rule_for_skill(self, skill_id: int) -> dict[str, Any] | None:
+        sk = self.skills.get(skill_id)
+        if not sk:
+            return None
+        tid = int(sk.get("targetID") or sk.get("skillTargetID") or 0)
+        return self.skill_targets.get(tid)
 
 
 @dataclass
@@ -128,6 +153,7 @@ class Combatant319:
     resting: bool = False
     in_water: bool = False
     water_immune: bool = False
+    suite_buffs: set[int] = field(default_factory=set)
     dead_until: float = 0.0
     offline_until: float = 0.0
     kills: int = 0
@@ -164,6 +190,8 @@ class BattleCombat319:
         catalog: CombatCatalog319 | None = None,
         world_index: WorldIndex319 | None = None,
         water_immune_chars: set[int] | None = None,
+        suite_buffs_by_char: dict[int, set[int]] | None = None,
+        camp_lives: dict[int, int] | None = None,
         rng: random.Random | None = None,
     ):
         self.map_id = map_id
@@ -174,13 +202,29 @@ class BattleCombat319:
         self.rng = rng or random.Random()
         self.spawns = dict(spawns)
         self.combatants: dict[int, Combatant319] = {}
-        immune = water_immune_chars or set()
+        self.recent_deaths: list[tuple[int, int]] = []
+        immune = set(water_immune_chars or ())
+        sb_map = suite_buffs_by_char or {}
         for cid, camp in camps.items():
-            c = Combatant319(char_id=cid, camp=camp, water_immune=(cid in immune))
+            sb = set(sb_map.get(cid, ()))
+            is_water_imm = (cid in immune) or (STATUS_SUITE_WATER_IMMUNE in sb)
+            c = Combatant319(char_id=cid, camp=camp, water_immune=is_water_imm, suite_buffs=sb)
             c.apply_profession(1, 1, keep_ratio=False)
             self.combatants[cid] = c
-        self.camp_lives: dict[int, int] = {1: 50, 2: 50}
+        self.camp_lives: dict[int, int] = dict(camp_lives) if camp_lives else {1: 50, 2: 50}
         self.camp_scores: dict[int, int] = {1: 0, 2: 0}
+
+    def initial_suite_status_frames(self) -> list[bytes]:
+        """Emit 08/12 AddStatus for all equipped 3.19 Suite buffs (3030/3040/3050/3060/3080) on battle start."""
+        frames: list[bytes] = []
+        for cid, c in self.combatants.items():
+            for buff_id in sorted(c.suite_buffs):
+                frames.append(self.encode_add_status(cid, buff_id, cid, 999))
+        return frames
+
+    def pop_recent_deaths(self) -> list[tuple[int, int]]:
+        deaths, self.recent_deaths = self.recent_deaths, []
+        return deaths
 
     # ---- Wire encoders ([原版已验证] 3.19 spec) ----
 
@@ -361,25 +405,28 @@ class BattleCombat319:
     def _kill_combatant(
         self, victim: Combatant319, killer_id: int, skill_id: int, now: float
     ) -> tuple[list[bytes], dict[int, list[bytes]]]:
+        # Suite 3050 (佣兵邪眼套装): reduces death respawn time from 5s -> 3s!
+        wait_sec = 3 if STATUS_SUITE_FAST_RESPAWN in victim.suite_buffs else 5
         victim.alive = False
         victim.cur_hp = 0
         victim.shielding = False
         victim.tree_form = False
         victim.resting = False
-        victim.dead_until = now + 5.0
+        victim.dead_until = now + float(wait_sec)
         victim.deaths += 1
         victim.statuses.clear()
+        self.recent_deaths.append((victim.char_id, killer_id))
         if killer_id != victim.char_id and killer_id in self.combatants:
             self.combatants[killer_id].kills += 1
             self.combatants[killer_id].score += 10
         if victim.camp in self.camp_lives and self.camp_lives[victim.camp] > 0:
             self.camp_lives[victim.camp] -= 1
         broadcast = [
-            self.encode_add_status(victim.char_id, STATUS_DEAD, killer_id, 5),
-            self.encode_die(victim.char_id, 5),
+            self.encode_add_status(victim.char_id, STATUS_DEAD, killer_id, wait_sec),
+            self.encode_die(victim.char_id, wait_sec),
             self.encode_kill_notice(killer_id, victim.char_id, skill_id),
         ]
-        private = {victim.char_id: [self.encode_relive_options(5)]}
+        private = {victim.char_id: [self.encode_relive_options(wait_sec)]}
         return broadcast, private
 
     def handle_suicide(
@@ -407,15 +454,20 @@ class BattleCombat319:
         c.cur_hp = c.max_hp
         c.resting = False
         c.statuses.clear()
-        c.statuses[STATUS_REVIVE_INVINCIBLE] = (char_id, t + 3.0, t + 999.0)
+        # Suite 3030 (美国队长/SWAT/铁头套装): extra revive invincibility (6s vs 3s) + haste!
+        inv_sec = 6 if STATUS_SUITE_REVIVE_BOOST in c.suite_buffs else 3
+        c.statuses[STATUS_REVIVE_INVINCIBLE] = (char_id, t + float(inv_sec), t + 999.0)
         pos = self.spawns.get(char_id, (0.0, 10.0, 0.0))
         frames = [
             scene319.actor(char_id, pos),
             self.encode_remove_status(char_id, STATUS_DEAD),
             self.encode_relive(char_id),
             self.encode_hp(c),
-            self.encode_add_status(char_id, STATUS_REVIVE_INVINCIBLE, char_id, 3),
+            self.encode_add_status(char_id, STATUS_REVIVE_INVINCIBLE, char_id, inv_sec),
         ]
+        if STATUS_SUITE_REVIVE_BOOST in c.suite_buffs:
+            c.move_speed = round(c.move_speed * 1.25, 3)
+            frames.append(self.encode_add_status(char_id, STATUS_SUITE_REVIVE_BOOST, char_id, inv_sec))
         return frames, pos
 
     def handle_rest(self, char_id: int, active: bool) -> list[bytes]:
@@ -513,9 +565,9 @@ class BattleCombat319:
         return broadcast, private
 
     def check_water_hazard(self, char_id: int, x: float, y: float, z: float) -> list[bytes]:
-        """Check 3.19 OSM collision/water zone; apply Status 3 unless water-immune fashion suite is equipped."""
+        """Check 3.19 OSM collision/water zone; extinguish fire & apply Status 3 unless Suite 3060 equipped."""
         c = self.combatants.get(char_id)
-        if c is None or not c.alive or c.water_immune:
+        if c is None or not c.alive:
             return []
         map_stem = Path(self.map_filename).stem
         in_water = False
@@ -526,11 +578,18 @@ class BattleCombat319:
                 if wp.min_x <= x <= wp.max_x and wp.min_z <= z <= wp.max_z and y <= wy + 0.8:
                     in_water = True
                     break
-        if in_water and not c.in_water:
-            c.in_water = True
-            now = time.monotonic()
-            c.statuses[STATUS_WATER] = (0, now + 60.0, now + 1.0)
-            return [self.encode_add_status(char_id, STATUS_WATER, 0, 60)]
+        if in_water:
+            out: list[bytes] = []
+            # [原版已验证] StatusBase 301..314 / 546: "水可以将火熄灭"
+            for burn_id in [sid for sid in list(c.statuses) if 301 <= sid <= 314 or sid == 546]:
+                c.statuses.pop(burn_id, None)
+                out.append(self.encode_remove_status(char_id, burn_id))
+            if not c.water_immune and not c.in_water:
+                c.in_water = True
+                now = time.monotonic()
+                c.statuses[STATUS_WATER] = (0, now + 60.0, now + 1.0)
+                out.append(self.encode_add_status(char_id, STATUS_WATER, 0, 60))
+            return out
         if not in_water and c.in_water:
             c.in_water = False
             c.statuses.pop(STATUS_WATER, None)

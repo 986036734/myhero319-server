@@ -28,7 +28,14 @@ from typing import Any
 from server import myhero_postauth_codec as post
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
 from server.myhero_319_map_editor import MapLayoutStore319
-from server.myhero_319_p4_combat import BattleCombat319, ENTITY_NPC, ENTITY_USER
+from server.myhero_319_p4_combat import (
+    BattleCombat319,
+    ENTITY_NPC,
+    ENTITY_USER,
+    REPAIR_SKILLS,
+    STATUS_REVIVE_INVINCIBLE,
+    STATUS_SUITE_PORTAL_BUFF,
+)
 from server.myhero_319_p2 import encode_money_snapshot
 
 # [原版已验证] ItemBase.tbl32 weapon itemID -> (professionID, professionLevel)
@@ -164,11 +171,15 @@ class BattleWorld319:
         self.box_openers: set[int] = set()
         self.war_end_box_npcs: set[int] = set()
         self.return_prepare_at: float = 0.0
-        # Zombie mode (Mode 6) state
+        # Zombie mode (Mode 6) & Extended Mode state
         self.zombie_chars: set[int] = set()
         self.zombie_bout: int = 1
         self.human_wins: int = 0
         self.zombie_wins: int = 0
+        self.mother_zombie_at: float = (time.monotonic() + 15.0) if mode_type == 6 else 0.0
+        self.freepk_leader_id: int = 0
+        self.pve_wave: int = 1
+        self.pve_killed_bosses: int = 0
 
         if layout_store is not None:
             self._load_layout(layout_store)
@@ -308,18 +319,45 @@ class BattleWorld319:
             0, 0, 1200,
         )
 
+    def _count_alive_pve_monsters(self) -> int:
+        return sum(1 for n in self.npcs.values() if n.kind == "monster" and n.cur_hp > 0)
+
+    def encode_haizei_scene_data(self, now_sec: int) -> bytes:
+        """Exact 22B 04/a0 S2C_SendHaiZeiSceneDataCommand for Pirate (15) & Elemental (16) PVE."""
+        m_cnt = self._count_alive_pve_monsters()
+        return struct.pack(
+            "<BBBBBBBBIIIH",
+            4, 0xA0, 0, 1, self.pve_killed_bosses, 1, self.pve_wave, 3,
+            now_sec + 8, now_sec + 1208, now_sec + 60, m_cnt & 0xFFFF,
+        )
+
+    def encode_haizei_fresh(self, now_sec: int) -> bytes:
+        """Exact 11B 04/a2 S2C_FreshHaiZeiSceneDataCommand."""
+        m_cnt = self._count_alive_pve_monsters()
+        return struct.pack("<BBBBBIH", 4, 0xA2, 0, self.pve_killed_bosses, self.pve_wave, now_sec + 60, m_cnt & 0xFFFF)
+
     def initial_scene_frames(self, char_id: int, camp: int, now_sec: int) -> list[bytes]:
-        """Frames sent on 04/1a acknowledge_scene for full P5 interactive world."""
+        """Frames sent on 04/1a acknowledge_scene for full P5/Batch-C interactive world (all 10 GameModes)."""
         frames: list[bytes] = []
         if self.mode_type == 1:
             frames.append(self.encode_camp_data(camp or 1))
             frames.append(self.encode_princess_data())
         elif self.mode_type == 6:
-            # Zombie mode bout start + mother zombie countdown + counts
             frames.append(struct.pack("<BBIIB", 4, 0x57, now_sec + 5, now_sec + 185, self.zombie_bout))
             frames.append(struct.pack("<BBI", 4, 0x6F, now_sec + 15))
             h_cnt = max(0, len(self.combat.combatants) - len(self.zombie_chars))
             frames.append(struct.pack("<BBBB", 4, 0xA3, h_cnt, len(self.zombie_chars)))
+        elif self.mode_type in (7, 17):
+            frames.append(struct.pack("<BBII", 4, 0x68, now_sec + 308, now_sec + 8))
+        elif self.mode_type in (15, 16):
+            frames.append(self.encode_haizei_scene_data(now_sec))
+        elif self.mode_type in (5, 9, 10, 11, 12, 13):
+            comb = self.combat.combatants.get(char_id)
+            frames.append(struct.pack(
+                "<BBBBIIIIBBI", 4, 0x86,
+                comb.prof_id if comb else 1, comb.prof_level if comb else 1,
+                now_sec + 8, now_sec + 608, 0, 0, 1, 3, 5,
+            ))
         for npc in self.npcs.values():
             frames.append(self.encode_add_npc(npc))
             if npc.kind == "weapon_building":
@@ -331,20 +369,23 @@ class BattleWorld319:
                 frames.append(self.encode_add_item(it))
         return frames
 
-    # ---- Resource Harvesting (Trees & Multi-Stage Ore Piles) ----
+    # ---- Resource Harvesting, Building Repair, PVE Monsters & GrabGold ----
 
-    def handle_npc_hit(self, attacker_id: int, npc_id: int, damage: int) -> list[bytes]:
-        """Apply melee/skill damage to neutral trees/ores or enemy buildings."""
+    def handle_npc_hit(self, attacker_id: int, npc_id: int, damage: int, skill_id: int = 0) -> tuple[list[bytes], bool]:
+        """Apply melee/skill hit to trees, ores, buildings (repair/damage), PVE monsters, gold & boxes.
+
+        Returns `(broadcast_frames, triggered_victory)`.
+        """
         npc = self.npcs.get(npc_id)
         if npc is None or npc.cur_hp <= 0:
-            return []
+            return [], False
         now = time.monotonic()
+        attacker = self.combat.combatants.get(attacker_id)
         frames: list[bytes] = []
         if npc.kind == "tree":
             if npc.base_id == NPC_STUMP:
-                return []
+                return [], False
             npc.cur_hp = max(0, npc.cur_hp - max(20, damage))
-            # Drop wood log (neutral, pickable by any team!)
             drop = self._spawn_resource_drop(ITEM_WOOD, npc.x + 1.5, npc.y, npc.z)
             frames.append(self.encode_add_item(drop))
             if npc.cur_hp == 0:
@@ -352,15 +393,14 @@ class BattleWorld319:
                 npc.respawn_at = now + RESOURCE_RESPAWN_SECONDS
                 frames.append(self.encode_remove_npc(npc.npc_id, 0))
                 frames.append(self.encode_add_npc(npc, 0))
-            return frames
+            return frames, False
 
         if npc.kind == "ore":
             if npc.ore_stage >= len(ORE_STAGES) - 1:
-                return []
+                return [], False
             npc.cur_hp = max(0, npc.cur_hp - max(20, damage))
             npc.ore_stage = min(len(ORE_STAGES) - 1, npc.ore_stage + 1)
             npc.base_id = ORE_STAGES[npc.ore_stage]
-            # Progressive ore visual swap (20002 -> 20003 -> 20004 -> 20005), never vanishes on hit 1!
             drop = self._spawn_resource_drop(ITEM_ORE, npc.x - 1.5, npc.y, npc.z)
             frames.append(self.encode_add_item(drop))
             frames.append(self.encode_remove_npc(npc.npc_id, 0))
@@ -368,9 +408,63 @@ class BattleWorld319:
             if npc.ore_stage >= len(ORE_STAGES) - 1:
                 npc.cur_hp = 0
                 npc.respawn_at = now + RESOURCE_RESPAWN_SECONDS
-            return frames
+            return frames, False
 
-        return []
+        # Friendly building repair (Worker Skill 15: skillRepairBuilding)
+        if npc.kind in ("weapon_building", "tower") and skill_id in REPAIR_SKILLS and attacker is not None and npc.camp == attacker.camp:
+            if npc.cur_hp < npc.max_hp:
+                npc.cur_hp = min(npc.max_hp, npc.cur_hp + max(40, damage * 2))
+                frames.append(self.encode_add_npc(npc, 0))
+                frames.append(struct.pack("<BBI", 4, 0x40, npc.npc_id))
+            return frames, False
+
+        # Enemy building / watchtower damage
+        if npc.kind in ("weapon_building", "tower") and attacker is not None and npc.camp in (1, 2) and npc.camp != attacker.camp:
+            npc.cur_hp = max(0, npc.cur_hp - max(15, damage))
+            if npc.cur_hp == 0:
+                npc.respawn_at = now + 20.0
+                frames.append(self.encode_remove_npc(npc.npc_id, 0))
+            else:
+                frames.append(self.encode_add_npc(npc, 0))
+            return frames, False
+
+        # PVE Monsters & Bosses (Pirate Invasion 40106..40135 & Elemental Tyrant 40141)
+        if npc.kind == "monster":
+            npc.cur_hp = max(0, npc.cur_hp - max(20, damage))
+            if npc.cur_hp == 0:
+                frames.append(self.encode_remove_npc(npc.npc_id, 0))
+                if attacker is not None:
+                    attacker.kills += 1
+                    attacker.score += 50 if npc.base_id == 40141 else 15
+                if npc.base_id == 40141:
+                    self.pve_killed_bosses += 1
+                if self.mode_type in (15, 16):
+                    frames.append(self.encode_haizei_fresh(int(time.time())))
+                    if self._count_alive_pve_monsters() == 0 and not self.finished:
+                        self.win_camp = attacker.camp if (attacker and attacker.camp in (1, 2)) else 1
+                        self.finished = True
+                        return frames, True
+            else:
+                frames.append(self.encode_add_npc(npc, 0))
+            return frames, False
+
+        # GrabGold / Treasure Box collection (16008 Gold NPC, 16007 Box)
+        if npc.kind in ("gold", "box"):
+            npc.cur_hp = 0
+            npc.respawn_at = now + 15.0
+            frames.append(self.encode_remove_npc(npc.npc_id, 0))
+            if attacker is not None:
+                pts = 20 if npc.kind == "gold" else 10
+                attacker.score += pts
+                if attacker.camp in (1, 2):
+                    self.camp_scores[attacker.camp] = self.camp_scores.get(attacker.camp, 0) + pts
+                if self.mode_type in (7, 17) and attacker.score >= 100 and not self.finished:
+                    self.win_camp = attacker.camp or 1
+                    self.finished = True
+                    return frames, True
+            return frames, False
+
+        return [], False
 
     def _spawn_resource_drop(self, base_item_id: int, x: float, y: float, z: float) -> SceneItem319:
         iid = self._next_item_id
@@ -538,6 +632,20 @@ class BattleWorld319:
             return self.handle_portal_trigger(char_id, npc_id, positions)
         return frames
 
+    def _apply_portal_suite_3040(self, char_id: int) -> list[bytes]:
+        """Suite 3040 (橄榄球员/洛克人套装): using any portal/spring grants a random beneficial buff."""
+        c = self.combat.combatants.get(char_id)
+        if c is None or STATUS_SUITE_PORTAL_BUFF not in c.suite_buffs:
+            return []
+        out: list[bytes] = []
+        if c.cur_hp < c.max_hp:
+            c.cur_hp = min(c.max_hp, c.cur_hp + 25)
+            out.append(self.combat.encode_hp(c))
+        now = time.monotonic()
+        c.statuses[STATUS_REVIVE_INVINCIBLE] = (char_id, now + 2.0, now + 999.0)
+        out.append(self.combat.encode_add_status(char_id, STATUS_REVIVE_INVINCIBLE, char_id, 2))
+        return out
+
     def handle_portal_trigger(
         self, char_id: int, npc_id: int, positions: dict[int, tuple[float, float, float]]
     ) -> list[bytes]:
@@ -551,7 +659,71 @@ class BattleWorld319:
         if dst is None:
             return []
         positions[char_id] = (dst.x, dst.y, dst.z)
-        return [self.encode_fresh_user_pos(char_id, dst.x, dst.z)]
+        return [self.encode_fresh_user_pos(char_id, dst.x, dst.z), *self._apply_portal_suite_3040(char_id)]
+
+    def on_player_death(
+        self, victim_id: int, killer_id: int, positions: dict[int, tuple[float, float, float]]
+    ) -> tuple[list[bytes], dict[int, list[bytes]], bool]:
+        """Drop any carried princess/ore/wood on death and update Mode 2/6/8 win state machines."""
+        bc: list[bytes] = []
+        priv: dict[int, list[bytes]] = {}
+        won = False
+        # 1. Auto-drop carried object on death so Princess/Ore/Wood never gets stuck!
+        if victim_id in self.carrying:
+            vpos = positions.get(victim_id, (0.0, 10.0, 0.0))
+            drop_bc, _ = self.handle_putdown_end(victim_id, vpos[0], vpos[2], 0)
+            bc.extend(drop_bc)
+        # 2. Mode 8 (TeamPK): broadcast remaining team lives 04/5b; 0 lives -> opponent wins!
+        if self.mode_type == 8:
+            b_lives = max(0, self.combat.camp_lives.get(1, 0))
+            r_lives = max(0, self.combat.camp_lives.get(2, 0))
+            bc.append(struct.pack("<BBHHH", 4, 0x5B, 50, b_lives, r_lives))
+            if not self.finished and (b_lives == 0 or r_lives == 0):
+                self.win_camp = 2 if b_lives == 0 else 1
+                self.finished = True
+                won = True
+        # 3. Mode 2 (FreePK): notify first-rank leader 04/94; 15 kills wins!
+        elif self.mode_type == 2 and killer_id in self.combat.combatants and killer_id != victim_id:
+            top = max(self.combat.combatants.values(), key=lambda x: x.kills)
+            if top.kills > 0 and top.char_id != self.freepk_leader_id:
+                self.freepk_leader_id = top.char_id
+                bc.append(struct.pack("<BBI", 4, 0x94, top.char_id))
+            if top.kills >= 15 and not self.finished:
+                self.win_camp = top.camp or 1
+                self.finished = True
+                won = True
+        # 4. Mode 6 (Zombie): zombie killing human infects them into zombie!
+        elif self.mode_type == 6 and killer_id in self.zombie_chars and victim_id not in self.zombie_chars:
+            z_bc, z_priv, z_won = self._infect_zombie(victim_id)
+            bc.extend(z_bc)
+            for k, v in z_priv.items():
+                priv.setdefault(k, []).extend(v)
+            won = won or z_won
+        return bc, priv, won
+
+    def _infect_zombie(self, char_id: int) -> tuple[list[bytes], dict[int, list[bytes]], bool]:
+        if char_id in self.zombie_chars:
+            return [], {}, False
+        self.zombie_chars.add(char_id)
+        comb = self.combat.combatants.get(char_id)
+        bc: list[bytes] = []
+        priv: dict[int, list[bytes]] = {}
+        if comb is not None:
+            comb.camp = 2
+            comb.apply_profession(51, 1, keep_ratio=False)
+            bc.append(struct.pack("<BBIBB", 4, 0x55, char_id, 1, 0))
+            bc.append(self.encode_profession(char_id, 51, 1))
+            bc.append(self.combat.encode_hp(comb))
+            priv[char_id] = [self.combat.encode_skills(self.combat.catalog.skills_for_profession(51, 1))]
+        h_cnt = max(0, len(self.combat.combatants) - len(self.zombie_chars))
+        bc.append(struct.pack("<BBBB", 4, 0xA3, h_cnt, len(self.zombie_chars)))
+        won = False
+        if h_cnt == 0 and len(self.combat.combatants) >= 2 and not self.finished:
+            self.zombie_wins += 1
+            self.win_camp = 2
+            self.finished = True
+            won = True
+        return bc, priv, won
 
     def tick(
         self, dt: float, positions: dict[int, tuple[float, float, float]], now: float | None = None
@@ -613,14 +785,27 @@ class BattleWorld319:
                     npc.capturing_camp = 0
                     broadcast.append(self.encode_tower_occupy(npc, speed=0.0))
 
-            # 3. Depleted tree/ore respawn
-            elif npc.kind in ("tree", "ore") and npc.respawn_at and t >= npc.respawn_at:
+            # 3. Depleted tree/ore/gold/box/building respawn
+            elif npc.kind in ("tree", "ore", "gold", "box", "weapon_building") and npc.respawn_at and t >= npc.respawn_at:
                 npc.respawn_at = 0.0
                 npc.cur_hp = npc.max_hp
                 npc.ore_stage = 0
-                npc.base_id = NPC_TREE if npc.kind == "tree" else ORE_STAGES[0]
+                if npc.kind == "tree":
+                    npc.base_id = NPC_TREE
+                elif npc.kind == "ore":
+                    npc.base_id = ORE_STAGES[0]
                 broadcast.append(self.encode_remove_npc(npc.npc_id, 0))
                 broadcast.append(self.encode_add_npc(npc, 0))
+
+        # 4. Mode 6 (Zombie): auto-infect initial Mother Zombie after countdown
+        if self.mode_type == 6 and not self.zombie_chars and self.mother_zombie_at and t >= self.mother_zombie_at:
+            self.mother_zombie_at = 0.0
+            cids = sorted(self.combat.combatants)
+            if cids:
+                z_bc, z_priv, _ = self._infect_zombie(cids[-1])
+                broadcast.extend(z_bc)
+                for k, v in z_priv.items():
+                    private.setdefault(k, []).extend(v)
 
         return broadcast, private
 
@@ -712,7 +897,13 @@ class BattleWorld319:
             return self.handle_into_tower(char_id, npc_id, positions)
         if npc.kind == "spring":
             pos = positions.get(char_id, (npc.x, npc.y, npc.z))
-            return [struct.pack("<BBIfff", 4, 0x28, char_id, pos[0], pos[1] + 12.0, pos[2])]
+            return [
+                struct.pack("<BBIfff", 4, 0x28, char_id, pos[0], pos[1] + 12.0, pos[2]),
+                *self._apply_portal_suite_3040(char_id),
+            ]
+        if npc.kind in ("gold", "box"):
+            frames, _ = self.handle_npc_hit(char_id, npc_id, 999)
+            return frames
         return []
 
     def handle_end_fly_obj(

@@ -69,8 +69,12 @@ def clock_frames(mode, seconds, bouts, lives, bout_seconds, now):
         frames.append(encode_game_time_sync_s2c(now, ready, end, subcmd=0x36))
     elif mode == 6:
         frames.append(struct.pack('<BBIIBBBB',4,0x88,end,ready,1,bouts,0,0))
+    elif mode in (7, 17):
+        frames.append(struct.pack('<BBII',4,0x68,end,ready))
     elif mode == 14:
         frames.append(struct.pack('<BBIIBB',4,0x99,end,ready,1,bouts))
+    elif mode in (15, 16):
+        frames.append(struct.pack('<BBBBBBBBIIIH',4,0xa0,0,1,0,1,1,3,ready,end,ready+60,6))
     else:
         frames.append(struct.pack('<BBII',4,0x35,end,ready))
     if mode == 8:
