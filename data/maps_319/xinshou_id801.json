@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "map_id": 801,
+  "map_name": "新手测试",
+  "osm_file": "xinshou.osm",
+  "mode_type": 5,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 xinshou.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -24.242,
+      46.716,
+      2.743
+    ],
+    "red_throne": [
+      20.545,
+      29.909,
+      3.077
+    ],
+    "blue_prison": [
+      -20.242,
+      46.716,
+      2.743
+    ],
+    "red_prison": [
+      16.545,
+      29.909,
+      3.077
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "weapon_building",
+      "base_id": 11000,
+      "camp": 1,
+      "x": -11.848,
+      "y": 56.0,
+      "z": -3.09,
+      "hp": 500,
+      "weapon_item_id": 10
+    },
+    {
+      "id": 5002,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 1,
+      "x": -6.848,
+      "y": 56.0,
+      "z": -3.09,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5003,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 1,
+      "x": -1.848,
+      "y": 56.0,
+      "z": -3.09,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5004,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 1,
+      "x": 3.152,
+      "y": 56.0,
+      "z": -3.09,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5005,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 1,
+      "x": 8.152,
+      "y": 56.0,
+      "z": -3.09,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5006,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": -9.848,
+      "y": 56.0,
+      "z": 8.91,
+      "hp": 60
+    },
+    {
+      "id": 5007,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": 4.624,
+      "y": 29.954,
+      "z": 9.92,
+      "hp": 80
+    },
+    {
+      "id": 5008,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 0,
+      "x": 1.2,
+      "y": 29.954,
+      "z": 13.344,
+      "hp": 800
+    }
+  ]
+}

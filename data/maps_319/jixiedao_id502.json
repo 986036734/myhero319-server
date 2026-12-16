@@ -1,0 +1,449 @@
+{
+  "schema_version": 1,
+  "map_id": 502,
+  "map_name": "悬空飞艇",
+  "osm_file": "jixiedao.osm",
+  "mode_type": 8,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 jixiedao.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -17,
+      33.802,
+      -17
+    ],
+    "red_throne": [
+      17,
+      33.844,
+      -17
+    ],
+    "blue_prison": [
+      -13.0,
+      33.802,
+      -17
+    ],
+    "red_prison": [
+      13.0,
+      33.844,
+      -17
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 33.76,
+      "y": 7.098,
+      "z": -6.799,
+      "hp": 9999,
+      "pair_id": 5002
+    },
+    {
+      "id": 5002,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 11.948,
+      "y": 33.422,
+      "z": -26.879,
+      "hp": 9999,
+      "pair_id": 5001
+    },
+    {
+      "id": 5003,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -32.87,
+      "y": 7.022,
+      "z": -6.408,
+      "hp": 9999,
+      "pair_id": 5004
+    },
+    {
+      "id": 5004,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -11.983,
+      "y": 33.422,
+      "z": -26.299,
+      "hp": 9999,
+      "pair_id": 5003
+    },
+    {
+      "id": 5005,
+      "kind": "spring",
+      "base_id": 17005,
+      "camp": 0,
+      "x": -80.043,
+      "y": 3.851,
+      "z": 11.511,
+      "hp": 9999
+    },
+    {
+      "id": 5006,
+      "kind": "spring",
+      "base_id": 17005,
+      "camp": 0,
+      "x": -78.152,
+      "y": 3.867,
+      "z": 18.23,
+      "hp": 9999
+    },
+    {
+      "id": 5007,
+      "kind": "spring",
+      "base_id": 17005,
+      "camp": 0,
+      "x": 79.245,
+      "y": 3.859,
+      "z": 13.285,
+      "hp": 9999
+    },
+    {
+      "id": 5008,
+      "kind": "spring",
+      "base_id": 17005,
+      "camp": 0,
+      "x": 77.631,
+      "y": 3.867,
+      "z": 18.729,
+      "hp": 9999
+    },
+    {
+      "id": 5009,
+      "kind": "weapon_building",
+      "base_id": 11000,
+      "camp": 1,
+      "x": -8.0,
+      "y": 33.332,
+      "z": -28.0,
+      "hp": 500,
+      "weapon_item_id": 10
+    },
+    {
+      "id": 5010,
+      "kind": "weapon_building",
+      "base_id": 11000,
+      "camp": 2,
+      "x": 8.0,
+      "y": 33.332,
+      "z": -28.0,
+      "hp": 500,
+      "weapon_item_id": 10
+    },
+    {
+      "id": 5011,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 1,
+      "x": -8.0,
+      "y": 33.422,
+      "z": -22.5,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5012,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 2,
+      "x": 8.0,
+      "y": 33.422,
+      "z": -22.5,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5013,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 1,
+      "x": -10.392,
+      "y": 33.422,
+      "z": -18.391,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5014,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 2,
+      "x": 9.398,
+      "y": 33.422,
+      "z": -18.085,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5015,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 1,
+      "x": -9.723,
+      "y": 33.332,
+      "z": -13.131,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5016,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 2,
+      "x": 10.26,
+      "y": 34.813,
+      "z": -11.733,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5017,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 1,
+      "x": -9.999,
+      "y": 21.718,
+      "z": -5.221,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5018,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 2,
+      "x": 9.999,
+      "y": 21.718,
+      "z": -5.221,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5019,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 1,
+      "x": 0.074,
+      "y": 80.071,
+      "z": -28.07,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5020,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 2,
+      "x": 0.074,
+      "y": 80.071,
+      "z": -28.07,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5021,
+      "kind": "weapon_building",
+      "base_id": 11009,
+      "camp": 1,
+      "x": 0.074,
+      "y": 80.071,
+      "z": -28.07,
+      "hp": 500,
+      "weapon_item_id": 16
+    },
+    {
+      "id": 5022,
+      "kind": "weapon_building",
+      "base_id": 11009,
+      "camp": 2,
+      "x": 5.872,
+      "y": 35.097,
+      "z": -23.833,
+      "hp": 500,
+      "weapon_item_id": 16
+    },
+    {
+      "id": 5023,
+      "kind": "weapon_building",
+      "base_id": 11007,
+      "camp": 1,
+      "x": -0.098,
+      "y": 80.071,
+      "z": -14.4,
+      "hp": 500,
+      "weapon_item_id": 17
+    },
+    {
+      "id": 5024,
+      "kind": "weapon_building",
+      "base_id": 11007,
+      "camp": 2,
+      "x": -0.098,
+      "y": 80.071,
+      "z": -14.4,
+      "hp": 500,
+      "weapon_item_id": 17
+    },
+    {
+      "id": 5025,
+      "kind": "weapon_building",
+      "base_id": 11003,
+      "camp": 1,
+      "x": -0.098,
+      "y": 80.071,
+      "z": -14.4,
+      "hp": 500,
+      "weapon_item_id": 18
+    },
+    {
+      "id": 5026,
+      "kind": "weapon_building",
+      "base_id": 11003,
+      "camp": 2,
+      "x": -0.098,
+      "y": 80.071,
+      "z": -14.4,
+      "hp": 500,
+      "weapon_item_id": 18
+    },
+    {
+      "id": 5027,
+      "kind": "weapon_building",
+      "base_id": 11005,
+      "camp": 1,
+      "x": -9.778,
+      "y": 21.718,
+      "z": -3.499,
+      "hp": 500,
+      "weapon_item_id": 19
+    },
+    {
+      "id": 5028,
+      "kind": "weapon_building",
+      "base_id": 11005,
+      "camp": 2,
+      "x": 9.778,
+      "y": 21.718,
+      "z": -3.499,
+      "hp": 500,
+      "weapon_item_id": 19
+    },
+    {
+      "id": 5029,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 0,
+      "x": -0.098,
+      "y": 80.071,
+      "z": -14.4,
+      "hp": 800
+    },
+    {
+      "id": 5030,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 0,
+      "x": -9.752,
+      "y": 33.422,
+      "z": -23.004,
+      "hp": 800
+    },
+    {
+      "id": 5031,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 0,
+      "x": 9.999,
+      "y": 21.718,
+      "z": -5.221,
+      "hp": 800
+    },
+    {
+      "id": 5032,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": -15.496,
+      "y": 33.802,
+      "z": -26.835,
+      "hp": 60
+    },
+    {
+      "id": 5033,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": -13.664,
+      "y": 21.07,
+      "z": -2.724,
+      "hp": 60
+    },
+    {
+      "id": 5034,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": 13.732,
+      "y": 33.422,
+      "z": -28.023,
+      "hp": 60
+    },
+    {
+      "id": 5035,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": 13.664,
+      "y": 21.07,
+      "z": -2.724,
+      "hp": 60
+    },
+    {
+      "id": 5036,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": -10.048,
+      "y": 33.332,
+      "z": -29.228,
+      "hp": 80
+    },
+    {
+      "id": 5037,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": -8.473,
+      "y": 22.897,
+      "z": 0.078,
+      "hp": 80
+    },
+    {
+      "id": 5038,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": 10.048,
+      "y": 33.332,
+      "z": -29.228,
+      "hp": 80
+    },
+    {
+      "id": 5039,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": 8.473,
+      "y": 22.897,
+      "z": 0.078,
+      "hp": 80
+    }
+  ]
+}

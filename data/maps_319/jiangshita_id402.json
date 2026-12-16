@@ -1,0 +1,317 @@
+{
+  "schema_version": 1,
+  "map_id": 402,
+  "map_name": "僵尸金字塔",
+  "osm_file": "jiangshita.osm",
+  "mode_type": 6,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 jiangshita.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -67.872,
+      0.947,
+      13.101
+    ],
+    "red_throne": [
+      72.576,
+      0.947,
+      17.82
+    ],
+    "blue_prison": [
+      -63.872,
+      0.947,
+      13.101
+    ],
+    "red_prison": [
+      68.576,
+      0.947,
+      17.82
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -74.971,
+      "y": -10.069,
+      "z": 91.477,
+      "hp": 9999,
+      "pair_id": 5002
+    },
+    {
+      "id": 5002,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -84.205,
+      "y": -4.547,
+      "z": 84.446,
+      "hp": 9999,
+      "pair_id": 5001
+    },
+    {
+      "id": 5003,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -77.599,
+      "y": -4.547,
+      "z": 19.385,
+      "hp": 9999,
+      "pair_id": 5004
+    },
+    {
+      "id": 5004,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -69.933,
+      "y": 0.947,
+      "z": 27.322,
+      "hp": 9999,
+      "pair_id": 5003
+    },
+    {
+      "id": 5005,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 91.336,
+      "y": -10.069,
+      "z": 67.133,
+      "hp": 9999,
+      "pair_id": 5006
+    },
+    {
+      "id": 5006,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 83.841,
+      "y": -4.547,
+      "z": 61.563,
+      "hp": 9999,
+      "pair_id": 5005
+    },
+    {
+      "id": 5007,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 31.023,
+      "y": -4.547,
+      "z": 77.711,
+      "hp": 9999,
+      "pair_id": 5008
+    },
+    {
+      "id": 5008,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 23.61,
+      "y": 0.947,
+      "z": 70.729,
+      "hp": 9999,
+      "pair_id": 5007
+    },
+    {
+      "id": 5009,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 5.691,
+      "y": 0.947,
+      "z": 63.507,
+      "hp": 9999,
+      "pair_id": 5010
+    },
+    {
+      "id": 5010,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 13.897,
+      "y": 6.522,
+      "z": 56.271,
+      "hp": 9999,
+      "pair_id": 5009
+    },
+    {
+      "id": 5011,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -39.513,
+      "y": 6.522,
+      "z": 49.469,
+      "hp": 9999,
+      "pair_id": 5012
+    },
+    {
+      "id": 5012,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -42.241,
+      "y": 12.029,
+      "z": 36.44,
+      "hp": 9999,
+      "pair_id": 5011
+    },
+    {
+      "id": 5013,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 24.196,
+      "y": 12.029,
+      "z": 35.497,
+      "hp": 9999,
+      "pair_id": 5014
+    },
+    {
+      "id": 5014,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 14.814,
+      "y": 17.385,
+      "z": 28.86,
+      "hp": 9999,
+      "pair_id": 5013
+    },
+    {
+      "id": 5015,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -17.253,
+      "y": 17.385,
+      "z": 21.465,
+      "hp": 9999,
+      "pair_id": 5016
+    },
+    {
+      "id": 5016,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -7.335,
+      "y": 22.998,
+      "z": 14.261,
+      "hp": 9999,
+      "pair_id": 5015
+    },
+    {
+      "id": 5017,
+      "kind": "weapon_building",
+      "base_id": 11007,
+      "camp": 1,
+      "x": 14.352,
+      "y": 22.998,
+      "z": 15.46,
+      "hp": 500,
+      "weapon_item_id": 17
+    },
+    {
+      "id": 5018,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 1,
+      "x": 8.352,
+      "y": 17.385,
+      "z": 25.852,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5019,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 1,
+      "x": -3.648,
+      "y": 17.385,
+      "z": 25.852,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5020,
+      "kind": "weapon_building",
+      "base_id": 11003,
+      "camp": 1,
+      "x": -9.648,
+      "y": 22.998,
+      "z": 15.46,
+      "hp": 500,
+      "weapon_item_id": 18
+    },
+    {
+      "id": 5021,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 1,
+      "x": -3.648,
+      "y": 22.998,
+      "z": 5.068,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5022,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 1,
+      "x": 8.352,
+      "y": 22.998,
+      "z": 5.068,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5023,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": -15.648,
+      "y": 22.998,
+      "z": 15.46,
+      "hp": 100
+    },
+    {
+      "id": 5024,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": 20.352,
+      "y": 22.998,
+      "z": 15.46,
+      "hp": 100
+    },
+    {
+      "id": 5025,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": 2.352,
+      "y": 22.998,
+      "z": 1.46,
+      "hp": 100
+    },
+    {
+      "id": 5026,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": 2.352,
+      "y": 17.385,
+      "z": 29.46,
+      "hp": 100
+    }
+  ]
+}

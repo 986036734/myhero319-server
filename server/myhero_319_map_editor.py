@@ -30,8 +30,13 @@ ENTITY_PRESETS: dict[str, dict[str, Any]] = {
     "bunker":   {"kind": "tower",           "base_id": 12001, "hp": 900},
     "princess": {"kind": "princess",        "base_id": 13000, "hp": 1000},
     "portal":   {"kind": "portal",          "base_id": 17014, "hp": 9999},
+    "spring":   {"kind": "spring",          "base_id": 17005, "hp": 9999},
     "tree":     {"kind": "tree",            "base_id": 20000, "hp": 60},
     "ore":      {"kind": "ore",             "base_id": 20002, "hp": 80},
+    "gold":     {"kind": "gold",            "base_id": 16008, "hp": 100},
+    "box":      {"kind": "box",             "base_id": 16007, "hp": 100},
+    "monster":  {"kind": "monster",         "base_id": 40106, "hp": 200},
+    "boss":     {"kind": "monster",         "base_id": 40141, "hp": 1200},
 }
 
 DEFAULT_ADMIN_ACCOUNTS = frozenset({"admin", "986036734"})

@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "map_id": 802,
+  "map_name": "小鸡快跑",
+  "osm_file": "xiaoji.osm",
+  "mode_type": 9,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 xiaoji.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -36.562,
+      20.178,
+      -2.137
+    ],
+    "red_throne": [
+      26.257,
+      3.001,
+      -4.003
+    ],
+    "blue_prison": [
+      -32.562,
+      20.178,
+      -2.137
+    ],
+    "red_prison": [
+      22.257,
+      3.001,
+      -4.003
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 22.295,
+      "y": 3.001,
+      "z": 3.979,
+      "hp": 9999,
+      "pair_id": 5002
+    },
+    {
+      "id": 5002,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": -25.839,
+      "y": 3.001,
+      "z": 3.239,
+      "hp": 9999,
+      "pair_id": 5001
+    },
+    {
+      "id": 5003,
+      "kind": "weapon_building",
+      "base_id": 11000,
+      "camp": 1,
+      "x": -15.152,
+      "y": 3.001,
+      "z": -9.07,
+      "hp": 500,
+      "weapon_item_id": 10
+    },
+    {
+      "id": 5004,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 1,
+      "x": -10.152,
+      "y": 3.001,
+      "z": -9.07,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5005,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 1,
+      "x": -5.152,
+      "y": 3.001,
+      "z": -9.07,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5006,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 1,
+      "x": -0.152,
+      "y": 3.001,
+      "z": -9.07,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5007,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 1,
+      "x": 4.848,
+      "y": 3.001,
+      "z": -9.07,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5008,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": -13.152,
+      "y": 3.001,
+      "z": 2.93,
+      "hp": 60
+    },
+    {
+      "id": 5009,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": 2.848,
+      "y": 3.001,
+      "z": 2.93,
+      "hp": 80
+    },
+    {
+      "id": 5010,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 0,
+      "x": -5.152,
+      "y": 3.001,
+      "z": 4.93,
+      "hp": 800
+    }
+  ]
+}

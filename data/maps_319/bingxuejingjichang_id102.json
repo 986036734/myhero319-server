@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "map_id": 102,
+  "map_name": "冰雪竞技场",
+  "osm_file": "bingxuejingjichang.osm",
+  "mode_type": 2,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 bingxuejingjichang.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -10,
+      3.559,
+      0
+    ],
+    "red_throne": [
+      10,
+      3.78,
+      0
+    ],
+    "blue_prison": [
+      -6.0,
+      3.559,
+      0
+    ],
+    "red_prison": [
+      6.0,
+      3.78,
+      0
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 0,
+      "x": 14.0,
+      "y": 1.996,
+      "z": 0.0,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5002,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 0,
+      "x": 7.0,
+      "y": 1.996,
+      "z": 12.124,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5003,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 0,
+      "x": -7.0,
+      "y": 1.996,
+      "z": 12.124,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5004,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 0,
+      "x": -14.0,
+      "y": 1.996,
+      "z": 0.0,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5005,
+      "kind": "weapon_building",
+      "base_id": 11009,
+      "camp": 0,
+      "x": -7.0,
+      "y": 1.996,
+      "z": -12.124,
+      "hp": 500,
+      "weapon_item_id": 16
+    },
+    {
+      "id": 5006,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 0,
+      "x": 7.0,
+      "y": 1.996,
+      "z": -12.124,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5007,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 0,
+      "x": 0.0,
+      "y": 3.779,
+      "z": 0.0,
+      "hp": 800
+    },
+    {
+      "id": 5008,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": 6.0,
+      "y": 3.779,
+      "z": 0.0,
+      "hp": 100
+    },
+    {
+      "id": 5009,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": -6.0,
+      "y": 3.779,
+      "z": 0.0,
+      "hp": 100
+    }
+  ]
+}

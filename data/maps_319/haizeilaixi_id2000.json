@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "map_id": 2000,
+  "map_name": "海贼来袭",
+  "osm_file": "haizeilaixi.osm",
+  "mode_type": 15,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 haizeilaixi.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -84.808,
+      33.885,
+      -17.383
+    ],
+    "red_throne": [
+      95.362,
+      29.241,
+      -16.89
+    ],
+    "blue_prison": [
+      -80.808,
+      33.885,
+      -17.383
+    ],
+    "red_prison": [
+      91.362,
+      29.241,
+      -16.89
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 1,
+      "x": -78.808,
+      "y": 33.885,
+      "z": -28.633,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5002,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 1,
+      "x": -78.808,
+      "y": 33.885,
+      "z": -24.133,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5003,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 1,
+      "x": -78.808,
+      "y": 33.885,
+      "z": -19.633,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5004,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 1,
+      "x": -78.808,
+      "y": 33.885,
+      "z": -15.133,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5005,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 1,
+      "x": -78.808,
+      "y": 33.885,
+      "z": -10.633,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5006,
+      "kind": "weapon_building",
+      "base_id": 11007,
+      "camp": 1,
+      "x": -78.808,
+      "y": 33.885,
+      "z": -6.133,
+      "hp": 500,
+      "weapon_item_id": 17
+    },
+    {
+      "id": 5007,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 1,
+      "x": -72.808,
+      "y": 33.885,
+      "z": -17.383,
+      "hp": 800
+    },
+    {
+      "id": 5008,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 91.362,
+      "y": 29.241,
+      "z": -26.89,
+      "hp": 200
+    },
+    {
+      "id": 5009,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 91.362,
+      "y": 29.241,
+      "z": -21.89,
+      "hp": 200
+    },
+    {
+      "id": 5010,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 91.362,
+      "y": 29.241,
+      "z": -16.89,
+      "hp": 200
+    },
+    {
+      "id": 5011,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 91.362,
+      "y": 29.241,
+      "z": -11.89,
+      "hp": 200
+    },
+    {
+      "id": 5012,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 91.362,
+      "y": 29.241,
+      "z": -6.89,
+      "hp": 200
+    },
+    {
+      "id": 5013,
+      "kind": "monster",
+      "base_id": 40141,
+      "camp": 2,
+      "x": 95.362,
+      "y": 29.241,
+      "z": -16.89,
+      "hp": 1200
+    }
+  ]
+}

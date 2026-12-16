@@ -9,7 +9,8 @@ Evidence basis:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import struct
 from typing import Any
@@ -22,6 +23,7 @@ from tools.preview_myhero_square_scene import rotation as _osm_rotation, vector 
 
 ROOT = Path(__file__).resolve().parents[1]
 MAPS_319_DIR = ROOT / "artifacts/myhero_319_baseline/resource/Map"
+WATER_CACHE_319 = ROOT / "artifacts/runtime_319/water_planes_319.json"
 EXPECTED_OSM_COUNT = 34
 
 
@@ -166,6 +168,7 @@ class MapWorldInfo319:
     water_entity_count: int
     water_planes: tuple[WaterPlane319, ...]
     static_anchors: dict[str, tuple[float, float, float]]
+    shapes: dict[str, tuple[tuple[float, float, float], ...]] = field(default_factory=dict)
 
 
 def _extract_entity_triangles(osm_path: Path, ent: ET.Element) -> list[list[list[float]]]:
@@ -191,12 +194,40 @@ def _extract_entity_triangles(osm_path: Path, ent: ET.Element) -> list[list[list
 def _is_water_entity(ent: ET.Element) -> bool:
     name = (ent.get("name") or "").lower()
     fname = (ent.get("filename") or "").lower()
-    if "water" in name or "water" in fname:
+    if "effect_" in name or "pubu" in name or "shuibo" in name or "shuilongtou" in name or "yaoshui" in name:
+        return False
+    if any(k in name or k in fname for k in ("water", "shuimian", "shuichi", "he_shui")):
         return True
     for prop in ent.findall("./properties/property"):
         if "water" in (prop.get("Type") or "").lower():
             return True
     return False
+
+
+def _parse_shapes_file(osm_path: Path) -> dict[str, tuple[tuple[float, float, float], ...]]:
+    shapes_path = osm_path.with_suffix(".shapes")
+    if not shapes_path.is_file():
+        return {}
+    try:
+        root = ET.fromstring(shapes_path.read_text(encoding="utf-8", errors="replace"))
+    except ET.ParseError:
+        return {}
+    out: dict[str, tuple[tuple[float, float, float], ...]] = {}
+    for sh in root.findall("./shape"):
+        sname = (sh.get("name") or "").strip()
+        if not sname:
+            continue
+        base_pos = _osm_vector(sh.find("position"), (0.0, 0.0, 0.0))
+        pts: list[tuple[float, float, float]] = []
+        for pt in sh.findall(".//point"):
+            px = float(pt.get("x", 0.0)) + base_pos[0]
+            py = float(pt.get("y", 0.0)) + base_pos[1]
+            pz = float(pt.get("z", 0.0)) + base_pos[2]
+            pts.append((px, py, pz))
+        if not pts:
+            pts.append((float(base_pos[0]), float(base_pos[1]), float(base_pos[2])))
+        out[sname] = tuple(pts)
+    return out
 
 
 class WorldIndex319:
@@ -209,12 +240,42 @@ class WorldIndex319:
         self._grounds: dict[str, BattleGround] = {}
         self._triangles_cache: dict[str, list[list[list[float]]]] = {}
 
-        for osm_path in sorted(self.maps_dir.rglob("*.osm")):
-            stem = osm_path.stem
-            if stem in self.osm_paths:
-                raise ValueError(f"Duplicate 3.19 OSM stem: {stem}")
-            self.osm_paths[stem] = osm_path
-            self.maps[stem] = self._parse_osm_summary(osm_path)
+        if self.maps_dir.is_dir():
+            for osm_path in sorted(self.maps_dir.rglob("*.osm")):
+                stem = osm_path.stem
+                if stem in self.osm_paths:
+                    raise ValueError(f"Duplicate 3.19 OSM stem: {stem}")
+                self.osm_paths[stem] = osm_path
+                self.maps[stem] = self._parse_osm_summary(osm_path)
+        elif WATER_CACHE_319.is_file():
+            self._load_water_cache(WATER_CACHE_319)
+
+    def _load_water_cache(self, cache_path: Path) -> None:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        for stem, planes in raw.items():
+            wps = tuple(
+                WaterPlane319(
+                    entity_name=str(p["entity_name"]),
+                    mesh_file=str(p.get("mesh_file", "")),
+                    min_x=float(p["min_x"]),
+                    max_x=float(p["max_x"]),
+                    min_z=float(p["min_z"]),
+                    max_z=float(p["max_z"]),
+                    mean_y=float(p["mean_y"]),
+                )
+                for p in planes
+            )
+            self.maps[stem] = MapWorldInfo319(
+                stem=stem,
+                osm_rel_path=f"resource/Map/{stem}/{stem}.osm",
+                entity_count=0,
+                collision_entity_count=0,
+                collision_triangle_count=0,
+                water_entity_count=len(wps),
+                water_planes=wps,
+                static_anchors={},
+                shapes={},
+            )
 
     def _parse_osm_summary(self, osm_path: Path) -> MapWorldInfo319:
         tree = ET.parse(osm_path)
@@ -264,6 +325,7 @@ class WorldIndex319:
             water_entity_count=len(water_planes),
             water_planes=tuple(water_planes),
             static_anchors=anchors,
+            shapes=_parse_shapes_file(osm_path),
         )
 
     @property
@@ -286,3 +348,24 @@ class WorldIndex319:
         vertical_window: float = 10.0,
     ) -> float | None:
         return self.ground_for(map_stem).height_at(x, z, y_hint, vertical_window=vertical_window)
+
+
+_CACHED_WATER_INDEX: WorldIndex319 | None = None
+
+
+def default_water_world_index319() -> WorldIndex319:
+    """Fast runtime water-plane index: prefers compact JSON cache (fast on VPS & tests), falls back to full OSM parse."""
+    global _CACHED_WATER_INDEX
+    if _CACHED_WATER_INDEX is None:
+        if WATER_CACHE_319.is_file():
+            idx = WorldIndex319.__new__(WorldIndex319)
+            idx.maps_dir = MAPS_319_DIR
+            idx.osm_paths = {}
+            idx.maps = {}
+            idx._grounds = {}
+            idx._triangles_cache = {}
+            idx._load_water_cache(WATER_CACHE_319)
+            _CACHED_WATER_INDEX = idx
+        else:
+            _CACHED_WATER_INDEX = WorldIndex319()
+    return _CACHED_WATER_INDEX

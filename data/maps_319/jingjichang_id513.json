@@ -1,0 +1,365 @@
+{
+  "schema_version": 1,
+  "map_id": 513,
+  "map_name": "岩浆竞技场",
+  "osm_file": "jingjichang.osm",
+  "mode_type": 8,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 jingjichang.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -10,
+      3.38,
+      0
+    ],
+    "red_throne": [
+      10,
+      3.38,
+      0
+    ],
+    "blue_prison": [
+      -6.0,
+      3.38,
+      0
+    ],
+    "red_prison": [
+      6.0,
+      3.38,
+      0
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "weapon_building",
+      "base_id": 11000,
+      "camp": 1,
+      "x": -1.0,
+      "y": 3.38,
+      "z": -11.0,
+      "hp": 500,
+      "weapon_item_id": 10
+    },
+    {
+      "id": 5002,
+      "kind": "weapon_building",
+      "base_id": 11000,
+      "camp": 2,
+      "x": 1.0,
+      "y": 3.38,
+      "z": -11.0,
+      "hp": 500,
+      "weapon_item_id": 10
+    },
+    {
+      "id": 5003,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 1,
+      "x": -1.0,
+      "y": 3.38,
+      "z": -5.5,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5004,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 2,
+      "x": 1.0,
+      "y": 3.38,
+      "z": -5.5,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5005,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 1,
+      "x": -1.0,
+      "y": 3.38,
+      "z": 0.0,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5006,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 2,
+      "x": 1.0,
+      "y": 3.38,
+      "z": 0.0,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5007,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 1,
+      "x": -1.0,
+      "y": 3.38,
+      "z": 5.5,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5008,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 2,
+      "x": 1.0,
+      "y": 3.38,
+      "z": 5.5,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5009,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 1,
+      "x": -1.0,
+      "y": 3.38,
+      "z": 11.0,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5010,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 2,
+      "x": 1.0,
+      "y": 3.38,
+      "z": 11.0,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5011,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 1,
+      "x": 6.0,
+      "y": 3.048,
+      "z": -12.0,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5012,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 2,
+      "x": -6.0,
+      "y": 3.03,
+      "z": -12.0,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5013,
+      "kind": "weapon_building",
+      "base_id": 11009,
+      "camp": 1,
+      "x": 6.0,
+      "y": 3.38,
+      "z": -6.0,
+      "hp": 500,
+      "weapon_item_id": 16
+    },
+    {
+      "id": 5014,
+      "kind": "weapon_building",
+      "base_id": 11009,
+      "camp": 2,
+      "x": -6.0,
+      "y": 3.38,
+      "z": -6.0,
+      "hp": 500,
+      "weapon_item_id": 16
+    },
+    {
+      "id": 5015,
+      "kind": "weapon_building",
+      "base_id": 11007,
+      "camp": 1,
+      "x": 6.0,
+      "y": 3.38,
+      "z": 0.0,
+      "hp": 500,
+      "weapon_item_id": 17
+    },
+    {
+      "id": 5016,
+      "kind": "weapon_building",
+      "base_id": 11007,
+      "camp": 2,
+      "x": -6.0,
+      "y": 3.38,
+      "z": 0.0,
+      "hp": 500,
+      "weapon_item_id": 17
+    },
+    {
+      "id": 5017,
+      "kind": "weapon_building",
+      "base_id": 11003,
+      "camp": 1,
+      "x": 6.0,
+      "y": 3.38,
+      "z": 6.0,
+      "hp": 500,
+      "weapon_item_id": 18
+    },
+    {
+      "id": 5018,
+      "kind": "weapon_building",
+      "base_id": 11003,
+      "camp": 2,
+      "x": -6.0,
+      "y": 3.38,
+      "z": 6.0,
+      "hp": 500,
+      "weapon_item_id": 18
+    },
+    {
+      "id": 5019,
+      "kind": "weapon_building",
+      "base_id": 11005,
+      "camp": 1,
+      "x": 6.0,
+      "y": 2.946,
+      "z": 12.0,
+      "hp": 500,
+      "weapon_item_id": 19
+    },
+    {
+      "id": 5020,
+      "kind": "weapon_building",
+      "base_id": 11005,
+      "camp": 2,
+      "x": -6.0,
+      "y": 3.01,
+      "z": 12.0,
+      "hp": 500,
+      "weapon_item_id": 19
+    },
+    {
+      "id": 5021,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 0,
+      "x": 0.0,
+      "y": 3.38,
+      "z": 0.0,
+      "hp": 800
+    },
+    {
+      "id": 5022,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 0,
+      "x": -5.0,
+      "y": 3.38,
+      "z": -8.0,
+      "hp": 800
+    },
+    {
+      "id": 5023,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 0,
+      "x": 5.0,
+      "y": 3.38,
+      "z": 8.0,
+      "hp": 800
+    },
+    {
+      "id": 5024,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": -14.0,
+      "y": 2.02,
+      "z": -12.0,
+      "hp": 60
+    },
+    {
+      "id": 5025,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": -14.0,
+      "y": 2.02,
+      "z": 12.0,
+      "hp": 60
+    },
+    {
+      "id": 5026,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": 14.0,
+      "y": 2.02,
+      "z": -12.0,
+      "hp": 60
+    },
+    {
+      "id": 5027,
+      "kind": "tree",
+      "base_id": 20000,
+      "camp": 0,
+      "x": 14.0,
+      "y": 2.02,
+      "z": 12.0,
+      "hp": 60
+    },
+    {
+      "id": 5028,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": -8.0,
+      "y": 2.02,
+      "z": -16.0,
+      "hp": 80
+    },
+    {
+      "id": 5029,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": -8.0,
+      "y": 2.02,
+      "z": 16.0,
+      "hp": 80
+    },
+    {
+      "id": 5030,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": 8.0,
+      "y": 2.02,
+      "z": -16.0,
+      "hp": 80
+    },
+    {
+      "id": 5031,
+      "kind": "ore",
+      "base_id": 20002,
+      "camp": 0,
+      "x": 8.0,
+      "y": 2.02,
+      "z": 16.0,
+      "hp": 80
+    }
+  ]
+}

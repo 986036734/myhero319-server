@@ -522,7 +522,8 @@ class BattleCombat319:
         if self.world is not None and map_stem in self.world.maps:
             m = self.world.maps[map_stem]
             for wp in getattr(m, "water_planes", ()):
-                if wp.min_x <= x <= wp.max_x and wp.min_z <= z <= wp.max_z and y <= wp.y + 0.5:
+                wy = getattr(wp, "mean_y", getattr(wp, "y", 0.0))
+                if wp.min_x <= x <= wp.max_x and wp.min_z <= z <= wp.max_z and y <= wy + 0.8:
                     in_water = True
                     break
         if in_water and not c.in_water:

@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "map_id": 208,
+  "map_name": "GM送奶油",
+  "osm_file": "maliao.osm",
+  "mode_type": 17,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 maliao.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -53.131,
+      10.116,
+      0.601
+    ],
+    "red_throne": [
+      53.131,
+      10.116,
+      0.601
+    ],
+    "blue_prison": [
+      -49.131,
+      10.116,
+      0.601
+    ],
+    "red_prison": [
+      49.131,
+      10.116,
+      0.601
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 0,
+      "x": 16.698,
+      "y": 12.08,
+      "z": -0.313,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5002,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 0,
+      "x": 0.0,
+      "y": 12.08,
+      "z": 16.601,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5003,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 0,
+      "x": -16.0,
+      "y": 12.08,
+      "z": 0.601,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5004,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 0,
+      "x": -0.0,
+      "y": 11.253,
+      "z": -15.399,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5005,
+      "kind": "gold",
+      "base_id": 16008,
+      "camp": 0,
+      "x": 16.698,
+      "y": 12.08,
+      "z": -0.313,
+      "hp": 100
+    },
+    {
+      "id": 5006,
+      "kind": "gold",
+      "base_id": 16008,
+      "camp": 0,
+      "x": 4.5,
+      "y": 12.08,
+      "z": 8.395,
+      "hp": 100
+    },
+    {
+      "id": 5007,
+      "kind": "gold",
+      "base_id": 16008,
+      "camp": 0,
+      "x": -4.5,
+      "y": 12.08,
+      "z": 8.395,
+      "hp": 100
+    },
+    {
+      "id": 5008,
+      "kind": "gold",
+      "base_id": 16008,
+      "camp": 0,
+      "x": -16.253,
+      "y": 12.08,
+      "z": -0.794,
+      "hp": 100
+    },
+    {
+      "id": 5009,
+      "kind": "gold",
+      "base_id": 16008,
+      "camp": 0,
+      "x": -4.5,
+      "y": 12.044,
+      "z": -7.193,
+      "hp": 100
+    },
+    {
+      "id": 5010,
+      "kind": "gold",
+      "base_id": 16008,
+      "camp": 0,
+      "x": 4.5,
+      "y": 11.575,
+      "z": -7.193,
+      "hp": 100
+    },
+    {
+      "id": 5011,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": 0.0,
+      "y": 11.105,
+      "z": 0.601,
+      "hp": 100
+    }
+  ]
+}

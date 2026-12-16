@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "map_id": 401,
+  "map_name": "僵尸森林",
+  "osm_file": "jiangshisenlin.osm",
+  "mode_type": 6,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 jiangshisenlin.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -11,
+      9.516,
+      0
+    ],
+    "red_throne": [
+      10,
+      9.536,
+      1
+    ],
+    "blue_prison": [
+      -7.0,
+      9.516,
+      0
+    ],
+    "red_prison": [
+      6.0,
+      9.536,
+      1
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 94.572,
+      "y": 12.438,
+      "z": 19.061,
+      "hp": 9999,
+      "pair_id": 5002
+    },
+    {
+      "id": 5002,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 27.345,
+      "y": 12.297,
+      "z": 9.555,
+      "hp": 9999,
+      "pair_id": 5001
+    },
+    {
+      "id": 5003,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 104.154,
+      "y": 12.438,
+      "z": 23.039,
+      "hp": 9999,
+      "pair_id": 5004
+    },
+    {
+      "id": 5004,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 27.345,
+      "y": 12.297,
+      "z": 9.555,
+      "hp": 9999,
+      "pair_id": 5003
+    },
+    {
+      "id": 5005,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 110.36,
+      "y": 12.438,
+      "z": 16.562,
+      "hp": 9999,
+      "pair_id": 5006
+    },
+    {
+      "id": 5006,
+      "kind": "portal",
+      "base_id": 17014,
+      "camp": 0,
+      "x": 27.345,
+      "y": 12.297,
+      "z": 9.555,
+      "hp": 9999,
+      "pair_id": 5005
+    },
+    {
+      "id": 5007,
+      "kind": "spring",
+      "base_id": 17005,
+      "camp": 0,
+      "x": -68.962,
+      "y": 22.085,
+      "z": -27.59,
+      "hp": 9999
+    },
+    {
+      "id": 5008,
+      "kind": "spring",
+      "base_id": 17005,
+      "camp": 0,
+      "x": 69.001,
+      "y": 21.935,
+      "z": -27.524,
+      "hp": 9999
+    },
+    {
+      "id": 5009,
+      "kind": "weapon_building",
+      "base_id": 11007,
+      "camp": 1,
+      "x": -2.575,
+      "y": 11.89,
+      "z": -5.024,
+      "hp": 500,
+      "weapon_item_id": 17
+    },
+    {
+      "id": 5010,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 1,
+      "x": -18.989,
+      "y": 17.312,
+      "z": 8.524,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5011,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 1,
+      "x": -19.951,
+      "y": 17.439,
+      "z": 8.823,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5012,
+      "kind": "weapon_building",
+      "base_id": 11003,
+      "camp": 1,
+      "x": -26.575,
+      "y": 12.677,
+      "z": -5.024,
+      "hp": 500,
+      "weapon_item_id": 18
+    },
+    {
+      "id": 5013,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 1,
+      "x": -22.56,
+      "y": 12.837,
+      "z": -18.797,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5014,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 1,
+      "x": -8.575,
+      "y": 11.915,
+      "z": -15.416,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5015,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": -32.575,
+      "y": 12.083,
+      "z": -5.024,
+      "hp": 100
+    },
+    {
+      "id": 5016,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": 3.425,
+      "y": 11.854,
+      "z": -5.024,
+      "hp": 100
+    },
+    {
+      "id": 5017,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": -14.575,
+      "y": 11.846,
+      "z": -19.024,
+      "hp": 100
+    },
+    {
+      "id": 5018,
+      "kind": "box",
+      "base_id": 16007,
+      "camp": 0,
+      "x": -18.989,
+      "y": 17.312,
+      "z": 8.524,
+      "hp": 100
+    }
+  ]
+}

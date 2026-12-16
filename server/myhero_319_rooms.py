@@ -24,6 +24,7 @@ from server.myhero_319_p5_world import (
     TOWER_CAPTURE_SECONDS,
     WEAPON_PICKUP_ANIM_SECONDS,
 )
+from server.myhero_319_world_index import default_water_world_index319
 from server.myhero_battle_codec import BattleDirectLoadCommand, BattleMapLoadedAck
 from server.myhero_rooms import RoomParticipant, RoomRegistry, RoomStateError, RoomFullError
 from server.myhero_room_list_codec import RoomListEntry, RoomListResponse
@@ -363,7 +364,9 @@ class Rooms319:
                     water_immune.add(p.char_id)
         combat = BattleCombat319(
             eff_map_id, filename, settings.camps, positions,
-            mode_type=room.game_mode, water_immune_chars=water_immune,
+            mode_type=room.game_mode,
+            world_index=default_water_world_index319() if self.full_p5_world else None,
+            water_immune_chars=water_immune,
         )
         world = None
         if self.full_p5_world:

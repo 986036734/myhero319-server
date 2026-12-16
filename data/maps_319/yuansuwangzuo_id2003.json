@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "map_id": 2003,
+  "map_name": "元素王座",
+  "osm_file": "yuansuwangzuo.osm",
+  "mode_type": 16,
+  "provenance": {
+    "collision_and_water": "[原版已验证] 来自 3.19 yuansuwangzuo.osm SceneCollision 与水体/曲线 (.shapes)",
+    "dynamic_entities": "[重构版自定] 基于 3.19 碰撞地面与原生点位生成的默认布点（可用 /ed 实时修改）"
+  },
+  "camp_anchors": {
+    "blue_throne": [
+      -3.5,
+      91.638,
+      -0.93
+    ],
+    "red_throne": [
+      126.638,
+      92.187,
+      4.309
+    ],
+    "blue_prison": [
+      0.5,
+      91.638,
+      -0.93
+    ],
+    "red_prison": [
+      122.638,
+      92.187,
+      4.309
+    ]
+  },
+  "entities": [
+    {
+      "id": 5001,
+      "kind": "weapon_building",
+      "base_id": 11008,
+      "camp": 1,
+      "x": 2.5,
+      "y": 91.638,
+      "z": -12.18,
+      "hp": 500,
+      "weapon_item_id": 11
+    },
+    {
+      "id": 5002,
+      "kind": "weapon_building",
+      "base_id": 11006,
+      "camp": 1,
+      "x": 2.5,
+      "y": 91.638,
+      "z": -7.68,
+      "hp": 500,
+      "weapon_item_id": 12
+    },
+    {
+      "id": 5003,
+      "kind": "weapon_building",
+      "base_id": 11002,
+      "camp": 1,
+      "x": 2.5,
+      "y": 91.638,
+      "z": -3.18,
+      "hp": 500,
+      "weapon_item_id": 13
+    },
+    {
+      "id": 5004,
+      "kind": "weapon_building",
+      "base_id": 11004,
+      "camp": 1,
+      "x": 2.5,
+      "y": 91.638,
+      "z": 1.32,
+      "hp": 500,
+      "weapon_item_id": 14
+    },
+    {
+      "id": 5005,
+      "kind": "weapon_building",
+      "base_id": 11001,
+      "camp": 1,
+      "x": 2.5,
+      "y": 91.638,
+      "z": 5.82,
+      "hp": 500,
+      "weapon_item_id": 15
+    },
+    {
+      "id": 5006,
+      "kind": "weapon_building",
+      "base_id": 11007,
+      "camp": 1,
+      "x": 2.5,
+      "y": 91.638,
+      "z": 10.32,
+      "hp": 500,
+      "weapon_item_id": 17
+    },
+    {
+      "id": 5007,
+      "kind": "tower",
+      "base_id": 12000,
+      "camp": 1,
+      "x": 8.5,
+      "y": 91.638,
+      "z": -0.93,
+      "hp": 800
+    },
+    {
+      "id": 5008,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 122.638,
+      "y": 92.187,
+      "z": -5.691,
+      "hp": 200
+    },
+    {
+      "id": 5009,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 122.638,
+      "y": 92.187,
+      "z": -0.691,
+      "hp": 200
+    },
+    {
+      "id": 5010,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 122.638,
+      "y": 92.187,
+      "z": 4.309,
+      "hp": 200
+    },
+    {
+      "id": 5011,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 122.638,
+      "y": 92.187,
+      "z": 9.309,
+      "hp": 200
+    },
+    {
+      "id": 5012,
+      "kind": "monster",
+      "base_id": 40106,
+      "camp": 2,
+      "x": 122.638,
+      "y": 92.187,
+      "z": 14.309,
+      "hp": 200
+    },
+    {
+      "id": 5013,
+      "kind": "monster",
+      "base_id": 40141,
+      "camp": 2,
+      "x": 126.638,
+      "y": 92.187,
+      "z": 4.309,
+      "hp": 1200
+    }
+  ]
+}
