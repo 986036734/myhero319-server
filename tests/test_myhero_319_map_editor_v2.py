@@ -208,7 +208,8 @@ class MapEditorV2AndClearedMapsTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(f[:2] == b"\x04\x2e" for f in priv_c))
             self.assertIn(3, w3.pending_pickups)
 
-            # Edge 4: Carrying princess when encode_remove_npc raises in editor_clear_all() -> carry, speed & carrier_id ALL intact!
+            # Edge 4: Carrying princess when encode_remove_npc OR encode_clear_carry raises in editor_clear_all()
+            # -> carry, speed & carrier_id ALL remain 100% intact!
             c4 = BattleCombat319(3, "huangjincheng.osm", {4: 1}, {4: (0.0, 10.0, 0.0)}, mode_type=1)
             w4 = BattleWorld319(3, "maya", "huangjincheng.osm", 1, c4, layout_store=None)
             w4.editor_restore_snapshot([
@@ -228,6 +229,129 @@ class MapEditorV2AndClearedMapsTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(4, w4.carrying)
             self.assertEqual(w4.npcs[501].carrier_id, 4)
             self.assertAlmostEqual(c4.combatants[4].move_speed, speed_before, places=3)
+
+            orig_cc = w4.encode_clear_carry
+            try:
+                w4.encode_clear_carry = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("injected_cc_err"))  # type: ignore[method-assign]
+                with self.assertRaises(RuntimeError):
+                    w4.editor_clear_all()
+            finally:
+                w4.encode_clear_carry = orig_cc  # type: ignore[method-assign]
+            self.assertIn(4, w4.carrying)
+            self.assertEqual(w4.npcs[501].carrier_id, 4)
+            self.assertAlmostEqual(c4.combatants[4].move_speed, speed_before, places=3)
+
+    def test_5_round6_p1_p2_reload_clearb_camp_delete_many_mirror_arg_and_sync_err(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            maps_dir = Path(tmp) / "maps_319"
+            maps_dir.mkdir(parents=True, exist_ok=True)
+            store = MapLayoutStore319(maps_dir)
+            editor = AdminMapEditor319(store, admin_accounts={"986036734"}, allow_all_registered=True, auto_save=False)
+
+            # P1-1: 128-entity public map -> `/ed 放` + `/ed 删` + `/ed 重载` + `/ed 撤销` MUST NOT reach 129!
+            full_128 = [
+                {"id": i, "kind": "tower", "base_id": 12000, "camp": 1, "x": float(i % 25), "y": 10.0, "z": float(i // 25), "hp": 800}
+                for i in range(1, MAX_EDITOR_NPCS + 1)
+            ]
+            (maps_dir / "huangjincheng_id3.json").write_text(
+                json.dumps({"schema_version": 2, "revision": 1, "map_id": 3, "map_name": "maya", "osm_file": "huangjincheng.osm", "mode_type": 1, "entities": full_128}),
+                encoding="utf-8",
+            )
+            c1 = BattleCombat319(3, "huangjincheng.osm", {1: 1}, {1: (0.0, 10.0, 0.0)}, mode_type=1)
+            w1 = BattleWorld319(3, "maya", "huangjincheng.osm", 1, c1, layout_store=None)
+            editor.handle_command("986036734", 1, "/ed 放 塔 蓝 5 5", w1, (5.0, 10.0, 5.0))
+            editor.handle_command("986036734", 1, "/ed 删", w1, (5.0, 10.0, 5.0))
+            editor.handle_command("986036734", 1, "/ed 重载", w1, (0.0, 10.0, 0.0))
+            self.assertEqual(len(w1.npcs), MAX_EDITOR_NPCS)
+            rep_ru, _ = editor.handle_command("986036734", 1, "/ed 撤销", w1, (0.0, 10.0, 0.0))
+            self.assertIn("没有可撤销", rep_ru)
+            self.assertEqual(len(w1.npcs), MAX_EDITOR_NPCS)
+            with self.assertRaises(ValueError):
+                w1.editor_restore_one({"id": 9999, "kind": "tower", "base_id": 12000, "camp": 1, "x": 1.0, "y": 10.0, "z": 1.0, "hp": 800})
+            with self.assertRaises(ValueError):
+                w1.editor_restore_one({"id": 1, "kind": "tower", "base_id": 12000, "camp": 1, "x": 1.0, "y": 10.0, "z": 1.0, "hp": 800})
+
+            # P1-2: Carrying princess -> `/ed 清建筑` -> `/ed 撤销` MUST keep `world.carrying` intact!
+            c2 = BattleCombat319(3, "huangjincheng.osm", {1: 1}, {1: (0.0, 10.0, 0.0)}, mode_type=1)
+            w2 = BattleWorld319(3, "maya", "huangjincheng.osm", 1, c2, layout_store=None)
+            w2.editor_restore_snapshot([
+                {"id": 9001, "kind": "princess", "base_id": 13000, "camp": 2, "x": 0.0, "y": 10.0, "z": 0.0, "hp": 1000},
+                {"id": 9101, "kind": "tower", "base_id": 12000, "camp": 1, "x": 20.0, "y": 10.0, "z": 0.0, "hp": 800},
+            ])
+            w2.handle_carry_request(1, 9001, 2)
+            self.assertIn(1, w2.carrying)
+            editor.handle_command("986036734", 1, "/ed 清建筑", w2, (0.0, 10.0, 0.0))
+            self.assertIn(1, w2.carrying)
+            self.assertNotIn(9101, w2.npcs)
+            rep_cbu, f_cbu = editor.handle_command("986036734", 1, "/ed 撤销", w2, (0.0, 10.0, 0.0))
+            self.assertIn("restore_buildings", rep_cbu)
+            self.assertTrue(f_cbu)
+            self.assertIn(1, w2.carrying)
+            self.assertEqual(w2.npcs[9001].carrier_id, 1)
+            self.assertIn(9101, w2.npcs)
+
+            # P1-3: Captured Red tower (rt=1, bp=2) -> `/ed 阵营 中` (0, 0) -> `/ed 撤销` MUST restore (rt=1, bp=2)!
+            c3 = BattleCombat319(3, "huangjincheng.osm", {1: 1}, {1: (10.0, 10.0, 0.0)}, mode_type=1)
+            w3 = BattleWorld319(3, "maya", "huangjincheng.osm", 1, c3, layout_store=None, tower_capture_sec=1.0)
+            editor.handle_command("986036734", 1, "/ed 放 塔 红 10 0", w3, (10.0, 10.0, 0.0))
+            tw = max(w3.npcs.values(), key=lambda n: n.npc_id)
+            self.assertEqual((tw.camp, w3.editor_get_blueprint_spec(tw.npc_id)["camp"]), (2, 2))
+            w3.tick(1.5, {1: (10.0, 10.0, 0.0)}, now=time.monotonic())
+            self.assertEqual((tw.camp, w3.editor_get_blueprint_spec(tw.npc_id)["camp"]), (1, 2))
+            editor.handle_command("986036734", 1, "/ed 阵营 中", w3, (10.0, 10.0, 0.0))
+            self.assertEqual((tw.camp, w3.editor_get_blueprint_spec(tw.npc_id)["camp"]), (0, 0))
+            editor.handle_command("986036734", 1, "/ed 撤销", w3, (10.0, 10.0, 0.0))
+            self.assertEqual((tw.camp, w3.editor_get_blueprint_spec(tw.npc_id)["camp"]), (1, 2))
+
+            # P1-4: Mirrored pair undo (`delete_many`) with error injected on 2nd tower MUST leave BOTH towers intact!
+            c4 = BattleCombat319(3, "huangjincheng.osm", {1: 1}, {1: (-20.0, 10.0, 0.0)}, mode_type=1)
+            w4 = BattleWorld319(3, "maya", "huangjincheng.osm", 1, c4, layout_store=None)
+            # P2-2: Invalid mirror arg rejected without toggling
+            rep_badm, _ = editor.handle_command("986036734", 1, "/ed 镜像 xxx", w4, (-20.0, 10.0, 0.0))
+            self.assertIn("参数无效", rep_badm)
+            self.assertFalse(editor._mirror_enabled(w4))
+            editor.handle_command("986036734", 1, "/ed 镜像 开", w4, (-20.0, 10.0, 0.0))
+            editor.handle_command("986036734", 1, "/ed 放 塔", w4, (-20.0, 10.0, 0.0))
+            ids_before = sorted(w4.npcs.keys())
+            self.assertEqual(len(ids_before), 2)
+            orig_rm = w4.encode_remove_npc
+            calls = {"n": 0}
+            def _fail_second(nid: int, rtype: int = 0) -> bytes:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("injected_2nd_remove")
+                return orig_rm(nid, rtype)
+            try:
+                w4.encode_remove_npc = _fail_second  # type: ignore[method-assign]
+                rep_duf, f_duf = editor.handle_command("986036734", 1, "/ed 撤销", w4, (-20.0, 10.0, 0.0))
+                self.assertIn("撤销失败", rep_duf)
+                self.assertEqual(f_duf, [])
+                self.assertEqual(sorted(w4.npcs.keys()), ids_before)
+            finally:
+                w4.encode_remove_npc = orig_rm  # type: ignore[method-assign]
+            rep_duok, f_duok = editor.handle_command("986036734", 1, "/ed 撤销", w4, (-20.0, 10.0, 0.0))
+            self.assertIn("delete_many", rep_duok)
+            self.assertEqual(len(f_duok), 2)
+            self.assertEqual(len(w4.npcs), 0)
+
+            # P2-3: Sibling OSError during `/ed 发布 同图` MUST NOT abort after primary publish & reports failed file!
+            (maps_dir / "huangjincheng_id503.json").write_text(
+                json.dumps({"schema_version": 2, "revision": 1, "map_id": 503, "map_name": "maya503", "osm_file": "huangjincheng.osm", "mode_type": 8, "entities": []}),
+                encoding="utf-8",
+            )
+            orig_write = store._atomic_write_json
+            def _fail_sibling(target: Path, payload: dict) -> None:
+                if target.name == "huangjincheng_id503.json":
+                    raise OSError("disk_full_sim")
+                orig_write(target, payload)
+            try:
+                store._atomic_write_json = _fail_sibling  # type: ignore[method-assign]
+                rep_ps, _ = editor.handle_command("986036734", 1, "/ed 发布 force 同图", w4, (0.0, 10.0, 0.0))
+            finally:
+                store._atomic_write_json = orig_write  # type: ignore[method-assign]
+            self.assertIn("已发布", rep_ps)
+            self.assertIn("失败 1 张", rep_ps)
+            self.assertIn("huangjincheng_id503.json", rep_ps)
 
     async def test_4_solo_room_extend_timer_via_ed_chat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -290,9 +414,13 @@ class MapEditorV2AndClearedMapsTest(unittest.IsolatedAsyncioTestCase):
                     pass
                 sess = gw.rooms319.members[cid]
                 st = gw.rooms319.settings[rid]
-                reply = gw.rooms319.handle_editor_chat(sess, "/ed 延时")
-                self.assertIn("延长 60 分钟", reply)
-                self.assertGreater(st.current.deadline - time.monotonic(), 3500.0)
+                st.current.deadline = time.monotonic() + 1200.0  # 20 min remaining
+                reply1 = gw.rooms319.handle_editor_chat(sess, "/ed 延时")
+                self.assertIn("+60 分钟", reply1)
+                self.assertGreater(st.current.deadline - time.monotonic(), 4700.0)  # ~80 min
+                reply2 = gw.rooms319.handle_editor_chat(sess, "/ed 延时")
+                self.assertIn("+60 分钟", reply2)
+                self.assertGreater(st.current.deadline - time.monotonic(), 8300.0)  # ~140 min
             finally:
                 for cli in clients:
                     try:

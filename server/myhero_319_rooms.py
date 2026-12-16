@@ -979,8 +979,16 @@ class Rooms319:
                 and parts[1].lower() in ("extend", "延时", "加时")
                 and self.map_editor.is_admin(account)
             ):
-                settings.current.deadline = max(settings.current.deadline, time.monotonic() + 3600.0)
-                reply = "[地图编辑器] 本房编辑时间已延长 60 分钟（不会被超时踢回准备房）。"
+                now_m = time.monotonic()
+                base_dl = max(settings.current.deadline, now_m)
+                new_dl = min(now_m + 14400.0, base_dl + 3600.0)
+                added_min = max(0, int(round((new_dl - base_dl) / 60.0)))
+                settings.current.deadline = new_dl
+                rem_min = max(1, int(round((new_dl - now_m) / 60.0)))
+                if added_min > 0:
+                    reply = f"[地图编辑器] 本房编辑时间已延长 +{added_min} 分钟（当前剩余 {rem_min} 分钟，上限 240 分钟）。"
+                else:
+                    reply = f"[地图编辑器] 本房编辑时间已达上限（当前剩余 {rem_min} 分钟）。"
             if room is not None and bc:
                 self._broadcast_battle(room, bc, {})
             return reply

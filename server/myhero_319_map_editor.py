@@ -488,68 +488,74 @@ class MapLayoutStore319:
         *,
         author: str = "admin",
         create_backup: bool = True,
-    ) -> list[str]:
+    ) -> dict[str, list[str]]:
         """Sync only the building layer (`weapon_building`/`tower`/`bunker`) to sibling maps sharing `osm_file`.
 
         Preserves each sibling map's own mode-specific entities (`princess`/`monster`/`portal`/`spring`/`tree`/`ore`/`gold`/`box`),
-        assigns non-colliding IDs, backs up each sibling file, and skips any sibling that would exceed `MAX_EDITOR_NPCS`.
+        assigns non-colliding IDs, backs up each sibling file, and returns `{"updated": [...], "skipped": [...], "failed": [...]}`
+        so partial I/O errors never abort or hide already-completed publications.
         """
         stem = Path(osm_file).stem.lower()
         src_name = f"{stem}_id{source_map_id}.json"
-        updated_files: list[str] = []
+        result: dict[str, list[str]] = {"updated": [], "skipped": [], "failed": []}
         for p in sorted(self.directory.glob(f"{stem}_id*.json")):
             if p.name == src_name:
                 continue
-            with self._map_file_lock(p):
-                try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if str(data.get("osm_file", "")).lower() != osm_file.lower():
-                    continue
-                kept = [
-                    e for e in data.get("entities", [])
-                    if isinstance(e, dict) and str(e.get("kind", "")) not in BUILDING_KINDS
-                ]
-                if len(kept) + len(building_specs) > MAX_EDITOR_NPCS:
-                    continue
-                used_ids = {int(e["id"]) for e in kept if isinstance(e.get("id"), int)}
-                next_id = max(used_ids, default=9000) + 1
-                if next_id > 0xFFFFFFFF:
-                    next_id = 9500
-                merged_buildings: list[dict[str, Any]] = []
-                for spec in building_specs:
-                    d = spec.to_dict()
-                    cand = int(d["id"])
-                    if cand in used_ids or not (1 <= cand <= 0xFFFFFFFF):
-                        while next_id in used_ids:
-                            next_id = (next_id + 1) if next_id < 0xFFFFFFFF else 1
-                        cand = next_id
-                        next_id = (next_id + 1) if next_id < 0xFFFFFFFF else 9500
-                    used_ids.add(cand)
-                    d["id"] = cand
-                    merged_buildings.append(d)
-                disk_rev = int(data.get("revision", 0))
-                if create_backup:
-                    bak_dir = self.directory / ".backups"
-                    bak_dir.mkdir(parents=True, exist_ok=True)
-                    bak_path = bak_dir / f"{p.stem}_r{disk_rev}_{int(time.time())}_{uuid.uuid4().hex[:8]}.json.bak"
-                    bak_path.write_bytes(p.read_bytes())
-                data["schema_version"] = 2
-                data["revision"] = disk_rev + 1
-                data["author"] = str(author)
-                data["scope"] = "public"
-                prov = data.get("provenance")
-                if not isinstance(prov, dict):
-                    prov = {}
-                    data["provenance"] = prov
-                prov["dynamic_entities"] = (
-                    f"[重构版自定] 管理员 {author} 从 {src_name} 同步发布同地形建筑层 (/ed 发布 同图)"
-                )
-                data["entities"] = kept + merged_buildings
-                self._atomic_write_json(p, data)
-                updated_files.append(p.name)
-        return updated_files
+            try:
+                with self._map_file_lock(p):
+                    try:
+                        data = json.loads(p.read_text(encoding="utf-8"))
+                    except Exception as exc:
+                        result["failed"].append(f"{p.name}({exc})")
+                        continue
+                    if str(data.get("osm_file", "")).lower() != osm_file.lower():
+                        continue
+                    kept = [
+                        e for e in data.get("entities", [])
+                        if isinstance(e, dict) and str(e.get("kind", "")) not in BUILDING_KINDS
+                    ]
+                    if len(kept) + len(building_specs) > MAX_EDITOR_NPCS:
+                        result["skipped"].append(f"{p.name}(超上限)")
+                        continue
+                    used_ids = {int(e["id"]) for e in kept if isinstance(e.get("id"), int)}
+                    next_id = max(used_ids, default=9000) + 1
+                    if next_id > 0xFFFFFFFF:
+                        next_id = 9500
+                    merged_buildings: list[dict[str, Any]] = []
+                    for spec in building_specs:
+                        d = spec.to_dict()
+                        cand = int(d["id"])
+                        if cand in used_ids or not (1 <= cand <= 0xFFFFFFFF):
+                            while next_id in used_ids:
+                                next_id = (next_id + 1) if next_id < 0xFFFFFFFF else 1
+                            cand = next_id
+                            next_id = (next_id + 1) if next_id < 0xFFFFFFFF else 9500
+                        used_ids.add(cand)
+                        d["id"] = cand
+                        merged_buildings.append(d)
+                    disk_rev = int(data.get("revision", 0))
+                    if create_backup:
+                        bak_dir = self.directory / ".backups"
+                        bak_dir.mkdir(parents=True, exist_ok=True)
+                        bak_path = bak_dir / f"{p.stem}_r{disk_rev}_{int(time.time())}_{uuid.uuid4().hex[:8]}.json.bak"
+                        bak_path.write_bytes(p.read_bytes())
+                    data["schema_version"] = 2
+                    data["revision"] = disk_rev + 1
+                    data["author"] = str(author)
+                    data["scope"] = "public"
+                    prov = data.get("provenance")
+                    if not isinstance(prov, dict):
+                        prov = {}
+                        data["provenance"] = prov
+                    prov["dynamic_entities"] = (
+                        f"[重构版自定] 管理员 {author} 从 {src_name} 同步发布同地形建筑层 (/ed 发布 同图)"
+                    )
+                    data["entities"] = kept + merged_buildings
+                    self._atomic_write_json(p, data)
+                    result["updated"].append(p.name)
+            except OSError as exc:
+                result["failed"].append(f"{p.name}({exc})")
+        return result
 
 
 class AdminMapEditor319:
@@ -852,25 +858,31 @@ class AdminMapEditor319:
 
         if sub == "autosave":
             cur = self._autosave_enabled(world)
-            arg = parts[2].lower() if len(parts) >= 3 else ""
-            if arg in ("on", "1", "开", "true"):
-                nxt = True
-            elif arg in ("off", "0", "关", "false"):
-                nxt = False
-            else:
+            if len(parts) < 3:
                 nxt = not cur
+            else:
+                arg = parts[2].lower()
+                if arg in ("on", "1", "开", "true"):
+                    nxt = True
+                elif arg in ("off", "0", "关", "false"):
+                    nxt = False
+                else:
+                    return f"[地图编辑器] 自动保存参数无效：{parts[2]}（请使用 开/关 或省略参数切换）", []
             self._room_autosave[wkey] = nxt
             return f"[地图编辑器] 本房个人草稿自动保存已{'开启' if nxt else '关闭'}（不影响公共地图）。", []
 
         if sub == "mirrormode":
             cur = self._mirror_enabled(world)
-            arg = parts[2].lower() if len(parts) >= 3 else ""
-            if arg in ("on", "1", "开", "true"):
-                nxt = True
-            elif arg in ("off", "0", "关", "false"):
-                nxt = False
-            else:
+            if len(parts) < 3:
                 nxt = not cur
+            else:
+                arg = parts[2].lower()
+                if arg in ("on", "1", "开", "true"):
+                    nxt = True
+                elif arg in ("off", "0", "关", "false"):
+                    nxt = False
+                else:
+                    return f"[地图编辑器] 镜像模式参数无效：{parts[2]}（请使用 开/关 或省略参数切换）", []
             self._room_mirror[wkey] = nxt
             return (
                 f"[地图编辑器] 双边镜像模式已{'开启（/ed 放 将自动在对面 -X 对称生成敌方建筑，/ed 撤销 成对撤销）' if nxt else '关闭'}。",
@@ -1098,8 +1110,10 @@ class AdminMapEditor319:
             if old_npc is None:
                 return f"[地图编辑器] 未找到实体 #{nid}", []
             old_camp = int(old_npc.camp)
+            old_bp = world.editor_get_blueprint_spec(nid) if hasattr(world, "editor_get_blueprint_spec") else None
+            old_bp_camp = int(old_bp["camp"]) if old_bp is not None else None
             frames = world.editor_set_camp(nid, new_camp)
-            self._push_undo(world, {"op": "set_camp", "npc_id": nid, "camp": old_camp})
+            self._push_undo(world, {"op": "set_camp", "npc_id": nid, "rt_camp": old_camp, "bp_camp": old_bp_camp})
             saved_tip = ""
             if self._autosave_enabled(world):
                 try:
@@ -1197,10 +1211,10 @@ class AdminMapEditor319:
             return f"[地图编辑器] 已删除实体 #{nid}{saved_tip}", frames
 
         if sub == "clearb":
-            prev_specs = [s.to_dict() for s in self._blueprint_specs(world)]
+            prev_building_specs = [s.to_dict() for s in self._blueprint_specs(world) if s.kind in BUILDING_KINDS]
             count, frames = world.editor_clear_buildings()
-            if count > 0:
-                self._push_undo(world, {"op": "restore_clear", "specs": prev_specs})
+            if count > 0 and prev_building_specs:
+                self._push_undo(world, {"op": "restore_buildings", "specs": prev_building_specs})
             saved_tip = ""
             if self._autosave_enabled(world):
                 try:
@@ -1241,8 +1255,11 @@ class AdminMapEditor319:
                 if op == "delete":
                     frames = world.editor_delete_npc(int(action["npc_id"]))
                 elif op == "delete_many":
-                    for nid in action.get("npc_ids", []):
-                        frames.extend(world.editor_delete_npc(int(nid)))
+                    if hasattr(world, "editor_delete_npcs"):
+                        frames = world.editor_delete_npcs([int(nid) for nid in action.get("npc_ids", [])])
+                    else:
+                        for nid in action.get("npc_ids", []):
+                            frames.extend(world.editor_delete_npc(int(nid)))
                 elif op == "move":
                     rx, ry, rz = action["rt_pos"]
                     bp_pos = action.get("bp_pos")
@@ -1252,12 +1269,21 @@ class AdminMapEditor319:
                         update_blueprint=(bp_pos is not None),
                     )
                 elif op == "set_camp":
-                    frames = world.editor_set_camp(int(action["npc_id"]), int(action["camp"]))
+                    rt_camp = int(action.get("rt_camp", action.get("camp", 0)))
+                    bp_camp = action.get("bp_camp")
+                    frames = world.editor_set_camp(
+                        int(action["npc_id"]),
+                        rt_camp,
+                        blueprint_camp=int(bp_camp) if bp_camp is not None else None,
+                        update_blueprint=(bp_camp is not None),
+                    )
                 elif op == "restore_one":
                     if hasattr(world, "editor_restore_one"):
                         frames = world.editor_restore_one(action["spec"], add_to_blueprint=bool(action.get("in_blueprint", True)))
                     else:
                         frames = world.editor_restore_snapshot([action["spec"]])
+                elif op == "restore_buildings":
+                    frames = world.editor_restore_buildings(action["specs"])
                 elif op == "restore_clear":
                     frames = world.editor_restore_snapshot(action["specs"])
             except Exception as exc:
@@ -1308,10 +1334,18 @@ class AdminMapEditor319:
             sync_note = ""
             if sync_same:
                 b_specs = [s for s in self._blueprint_specs(world) if s.kind in BUILDING_KINDS]
-                synced = self.store.sync_buildings_same_osm(
+                sync_res = self.store.sync_buildings_same_osm(
                     world.map_id, world.osm_file, b_specs, author=account, create_backup=True,
                 )
-                sync_note = f"，并已同步建筑层到 {len(synced)} 张同地形图 ({', '.join(synced) or '无'})"
+                upd = sync_res.get("updated", [])
+                skp = sync_res.get("skipped", [])
+                fld = sync_res.get("failed", [])
+                parts_note = [f"同步成功 {len(upd)} 张({', '.join(upd) or '无'})"]
+                if skp:
+                    parts_note.append(f"跳过 {len(skp)} 张({', '.join(skp)})")
+                if fld:
+                    parts_note.append(f"失败 {len(fld)} 张({', '.join(fld)})")
+                sync_note = "；同地形建筑层：" + "，".join(parts_note)
             return (
                 f"[地图编辑器] 已发布 {len(self._blueprint_specs(world))} 个静态布局实体至公共地图 {saved.name} "
                 f"(r{getattr(world, 'layout_revision', 1)}，旧版已自动备份){sync_note}",
@@ -1343,6 +1377,9 @@ class AdminMapEditor319:
 
         if sub == "reload":
             frames = world.reload_from_layout(self.store)
-            return f"[地图编辑器] 已从公共地图磁盘重载布局 (r{getattr(world, 'layout_revision', 0)})，当前实体数={len(world.npcs)}", frames
+            # Clear stale pre-reload undo history & last_placed so old undo entries cannot collide or exceed 128!
+            self._undo_stacks.pop(wkey, None)
+            self._last_placed.pop(wkey, None)
+            return f"[地图编辑器] 已从公共地图磁盘重载布局 (r{getattr(world, 'layout_revision', 0)})，当前实体数={len(world.npcs)}（已重置撤销栈）", frames
 
         return f"[地图编辑器] 未知子命令 {sub}，请输入 /ed 帮助 查看用法。", []

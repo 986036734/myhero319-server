@@ -30,7 +30,7 @@ from typing import Any
 from server import myhero_postauth_codec as post
 from server import myhero_319_scene as scene319
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
-from server.myhero_319_map_editor import BUILDING_KINDS, MapLayoutStore319, validate_entity_specs
+from server.myhero_319_map_editor import BUILDING_KINDS, MAX_EDITOR_NPCS, MapLayoutStore319, validate_entity_specs
 from server.myhero_319_map_geometry import MapGeometry319, default_map_geometry319
 from server.myhero_319_p4_combat import (
     BOMB_SKILLS,
@@ -1414,12 +1414,21 @@ class BattleWorld319:
         return npc, frames
 
     def editor_restore_one(self, ent: dict[str, Any], *, add_to_blueprint: bool = True) -> list[bytes]:
-        """Targeted single-entity restore (used by undo of `/ed del` without touching other live combat state)."""
+        """Targeted single-entity restore (used by undo of `/ed del` without touching other live combat state).
+
+        Validates capacity (`MAX_EDITOR_NPCS`) and ID uniqueness BEFORE mutating scene state.
+        """
         nid = int(ent["id"])
         kind = str(ent["kind"])
         base_id = int(ent["base_id"])
         clamped_hp = min(0xFFFFFFFF, max(1, int(ent.get("hp", 500))))
         tpl_id = int(ent.get("_template_id", 0) or nid)
+        if not (1 <= nid <= 0xFFFFFFFF):
+            raise ValueError(f"invalid npc id: {nid}")
+        if nid in self.npcs or (add_to_blueprint and nid in self._editor_blueprint):
+            raise ValueError(f"npc id {nid} already exists in current scene/blueprint")
+        if len(self.npcs) >= MAX_EDITOR_NPCS or (add_to_blueprint and len(self._editor_blueprint) >= MAX_EDITOR_NPCS):
+            raise ValueError(f"entity count reached limit ({MAX_EDITOR_NPCS})")
         # Never resurrect an already-killed Expedition boss (or a Wave 1/2 held boss) via `/ed del` + `/ed undo`
         if self.mode_type in EXPEDITION_MODES and kind == "monster" and base_id in BOSS_PVE_MONSTERS:
             held_early = (self.pve_total_waves == 3 and self.pve_wave < self.pve_total_waves)
@@ -1610,65 +1619,190 @@ class BattleWorld319:
             self._editor_blueprint[npc_id]["z"] = round(float(bz), 3)
         return [self.encode_npc_pos(npc_id, x, z)]
 
-    def editor_delete_npc(self, npc_id: int) -> list[bytes]:
-        npc = self.npcs.pop(npc_id, None)
-        self._editor_blueprint.pop(npc_id, None)
-        if npc is None:
-            return []
-        frames: list[bytes] = []
-        # Release any player currently carrying this NPC (restores carry_speed_factor & emits 04/20)
-        if npc.carrier_id and npc.carrier_id in self.carrying:
-            frames.extend(self._release_carry_state(npc.carrier_id))
-        frames.append(self.encode_remove_npc(npc_id, 0))
-        if npc.spawned_item_id and npc.spawned_item_id in self.items:
-            self.items.pop(npc.spawned_item_id, None)
-            frames.append(self.encode_remove_item(npc.spawned_item_id, 0))
-        return frames
-
-    def editor_set_camp(self, npc_id: int, camp: int) -> list[bytes]:
-        """Change an existing entity's camp live and sync both client model and static blueprint."""
+    def editor_set_camp(
+        self,
+        npc_id: int,
+        camp: int,
+        *,
+        blueprint_camp: int | None = None,
+        update_blueprint: bool = True,
+    ) -> list[bytes]:
+        """Change an existing entity's camp live (preserving separate runtime vs static blueprint camp on undo)."""
         npc = self.npcs.get(npc_id)
         if npc is None or camp not in (0, 1, 2):
             return []
-        npc.camp = int(camp)
-        if npc_id in self._editor_blueprint:
-            self._editor_blueprint[npc_id]["camp"] = int(camp)
-        frames = [self.encode_remove_npc(npc_id, 0), self.encode_add_npc(npc)]
+        if blueprint_camp is not None and blueprint_camp not in (0, 1, 2):
+            raise ValueError(f"invalid blueprint camp: {blueprint_camp}")
+        # Phase 1: Pre-encode frames with a probe copy BEFORE mutating live NPC or blueprint
+        probe = dataclasses.replace(npc, camp=int(camp))
+        frames = [self.encode_remove_npc(npc_id, 0), self.encode_add_npc(probe)]
         if npc.kind == "weapon_building":
             frames.append(struct.pack("<BBI", 4, 0x40, npc_id))
             frames.append(self.encode_prof_building(npc_id, npc.need_wood, npc.need_ore))
         elif npc.kind == "tower":
-            frames.append(self.encode_tower_occupy(npc))
+            frames.append(self.encode_tower_occupy(probe))
+        # Phase 2: Commit state
+        npc.camp = int(camp)
+        if update_blueprint and npc_id in self._editor_blueprint:
+            self._editor_blueprint[npc_id]["camp"] = int(blueprint_camp if blueprint_camp is not None else camp)
         return frames
 
+    def editor_delete_npcs(self, npc_ids: list[int]) -> list[bytes]:
+        """Atomically delete one or more NPCs: pre-encodes ALL frames BEFORE mutating scene/carry/items."""
+        ordered_ids = list(dict.fromkeys(int(nid) for nid in npc_ids))
+        live_npcs = [self.npcs[nid] for nid in ordered_ids if nid in self.npcs]
+        if not live_npcs and not any(nid in self._editor_blueprint for nid in ordered_ids):
+            return []
+        # Phase 1: Pre-encode ALL carry-clear, remove-npc, and remove-item frames BEFORE mutating any state!
+        carriers_to_release = [
+            n.carrier_id for n in live_npcs if n.carrier_id and n.carrier_id in self.carrying
+        ]
+        carriers_to_release = list(dict.fromkeys(carriers_to_release))
+        item_ids_to_remove = [
+            n.spawned_item_id for n in live_npcs if n.spawned_item_id and n.spawned_item_id in self.items
+        ]
+        item_ids_to_remove = list(dict.fromkeys(item_ids_to_remove))
+        carry_frames = [self.encode_clear_carry(cid) for cid in carriers_to_release]
+        npc_frames = [self.encode_remove_npc(n.npc_id, 0) for n in live_npcs]
+        item_frames = [self.encode_remove_item(iid, 0) for iid in item_ids_to_remove]
+        # Phase 2: Commit state mutations (zero wire encoding left that can fail)
+        for cid in carriers_to_release:
+            entry = self.carrying.pop(cid, None)
+            if entry is not None:
+                obj_type, obj_id, _bid, _camp = entry
+                if obj_type == CARRY_OBJ_NPC and obj_id in self.npcs:
+                    cn = self.npcs[obj_id]
+                    cn.carrier_id = 0
+                    if cn.princess_state == 1:
+                        cn.princess_state = 2
+                elif obj_id in self.items:
+                    self.items[obj_id].carried_by = 0
+            comb = self.combat.combatants.get(cid)
+            if comb is not None:
+                comb.carry_speed_factor = 1.0
+                comb.recompute_move_speed()
+        for nid in ordered_ids:
+            self.npcs.pop(nid, None)
+            self._editor_blueprint.pop(nid, None)
+        for iid in item_ids_to_remove:
+            self.items.pop(iid, None)
+        return carry_frames + npc_frames + item_frames
+
+    def editor_delete_npc(self, npc_id: int) -> list[bytes]:
+        return self.editor_delete_npcs([npc_id])
+
     def editor_clear_buildings(self) -> tuple[int, list[bytes]]:
-        """Clear ONLY building entities (`weapon_building`/`tower`/`bunker`) while preserving portals/springs/princesses/monsters/resources."""
+        """Clear ONLY building entities (`weapon_building`/`tower`/`bunker`) atomically without touching non-buildings or carry state."""
         target_ids = [nid for nid, n in list(self.npcs.items()) if n.kind in BUILDING_KINDS]
         bp_target_ids = [nid for nid, sp in list(self._editor_blueprint.items()) if str(sp.get("kind", "")) in BUILDING_KINDS]
-        frames: list[bytes] = []
-        for nid in target_ids:
-            frames.extend(self.editor_delete_npc(nid))
-        for nid in bp_target_ids:
-            self._editor_blueprint.pop(nid, None)
-        return max(len(target_ids), len(bp_target_ids)), frames
+        all_ids = list(dict.fromkeys([*target_ids, *bp_target_ids]))
+        if not all_ids:
+            return 0, []
+        frames = self.editor_delete_npcs(all_ids)
+        return len(all_ids), frames
+
+    def editor_restore_buildings(self, specs: list[dict[str, Any]]) -> list[bytes]:
+        """Atomically restore ONLY a building layer without touching existing non-building entities, carrying, or pending_pickups."""
+        validated = validate_entity_specs(specs)
+        for ent in validated:
+            if ent["kind"] not in BUILDING_KINDS:
+                raise ValueError(f"restore_buildings only accepts building kinds, got {ent['kind']!r}")
+        if len(self.npcs) + len(validated) > MAX_EDITOR_NPCS or len(self._editor_blueprint) + len(validated) > MAX_EDITOR_NPCS:
+            raise ValueError(f"restoring {len(validated)} buildings would exceed MAX_EDITOR_NPCS ({MAX_EDITOR_NPCS})")
+        for ent in validated:
+            nid = int(ent["id"])
+            if nid in self.npcs or nid in self._editor_blueprint:
+                raise ValueError(f"building id {nid} collides with existing entity")
+        # Phase 1: Pure pre-build & pre-encode with real planned item IDs
+        new_npcs: dict[int, WorldNpc319] = {}
+        new_items: dict[int, SceneItem319] = {}
+        new_blueprint: dict[int, dict[str, Any]] = {}
+        spawn_frames: list[bytes] = []
+        planned_next_npc_id = self._next_npc_id
+        planned_next_item_id = self._next_item_id
+        used_item_ids = set(self.items.keys()) | {p.item_id for p in self.pending_pickups.values()}
+        for ent in validated:
+            nid = int(ent["id"])
+            kind = str(ent["kind"])
+            base_id = int(ent["base_id"])
+            camp = int(ent["camp"])
+            ex, ey, ez = float(ent["x"]), float(ent["y"]), float(ent["z"])
+            hp = int(ent["hp"])
+            wid = int(ent["weapon_item_id"])
+            pid = int(ent["pair_id"])
+            if 1 <= nid < 0xFFFFFFFF:
+                planned_next_npc_id = max(planned_next_npc_id, nid + 1)
+                if planned_next_npc_id > 0xFFFFFFFF:
+                    planned_next_npc_id = 9500
+            elif nid >= 0xFFFFFFFF:
+                planned_next_npc_id = 9500
+            npc = WorldNpc319(
+                npc_id=nid, kind=kind, base_id=base_id, camp=camp,
+                x=ex, y=ey, z=ez, cur_hp=hp, max_hp=hp, weapon_item_id=wid, pair_id=pid,
+                template_id=nid,
+            )
+            spawn_frames.append(self.encode_add_npc(npc))
+            if kind == "weapon_building":
+                spawn_frames.append(struct.pack("<BBI", 4, 0x40, nid))
+                spawn_frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
+                if wid:
+                    iid, planned_next_item_id = self._peek_alloc_item_id(planned_next_item_id, used_item_ids)
+                    used_item_ids.add(iid)
+                    it = SceneItem319(
+                        item_id=iid,
+                        base_id=wid,
+                        x=npc.x + (2.0 if npc.camp == 1 else -2.0),
+                        y=npc.y,
+                        z=npc.z,
+                        owner_type=0,
+                        camp=0,
+                        source_npc_id=nid,
+                    )
+                    npc.spawned_item_id = iid
+                    new_items[iid] = it
+                    spawn_frames.append(self.encode_add_item(it))
+            elif kind == "tower":
+                spawn_frames.append(self.encode_tower_occupy(npc))
+            new_npcs[nid] = npc
+            new_blueprint[nid] = self._entity_spec_dict(nid, kind, base_id, camp, ex, ey, ez, hp, weapon_item_id=wid, pair_id=pid)
+        # Phase 2: Atomic insert (zero touches to existing non-buildings / carrying / pending_pickups)
+        self.npcs.update(new_npcs)
+        self.items.update(new_items)
+        self._editor_blueprint.update(new_blueprint)
+        self._next_npc_id = planned_next_npc_id
+        self._next_item_id = planned_next_item_id
+        return spawn_frames
 
     def editor_clear_all(self) -> tuple[int, list[bytes]]:
         count = len(self.npcs)
-        # Phase 1: Pre-encode ALL removal frames BEFORE mutating carry state, speed, npcs, or items!
+        # Phase 1: Pre-encode ALL carry-clear (04/20), remove-npc (04/06), and remove-item (04/0a) frames
+        # BEFORE mutating carrying, carrier_id, move_speed, npcs, or items!
+        carried_cids = list(self.carrying)
+        carry_clear_frames = [self.encode_clear_carry(cid) for cid in carried_cids]
         remove_npc_frames = [self.encode_remove_npc(nid, 0) for nid in list(self.npcs)]
         remove_item_frames = [self.encode_remove_item(iid, 0) for iid in list(self.items)]
         # Phase 2: Commit state release & clear (cannot fail mid-way)
-        frames: list[bytes] = []
-        for cid in list(self.carrying):
-            frames.extend(self._release_carry_state(cid))
-        frames.extend(remove_npc_frames)
-        frames.extend(remove_item_frames)
+        for cid in carried_cids:
+            entry = self.carrying.pop(cid, None)
+            if entry is not None:
+                obj_type, obj_id, _bid, _camp = entry
+                if obj_type == CARRY_OBJ_NPC and obj_id in self.npcs:
+                    cn = self.npcs[obj_id]
+                    cn.carrier_id = 0
+                    if cn.princess_state == 1:
+                        cn.princess_state = 2
+                elif obj_id in self.items:
+                    self.items[obj_id].carried_by = 0
+            comb = self.combat.combatants.get(cid)
+            if comb is not None:
+                comb.carry_speed_factor = 1.0
+                comb.recompute_move_speed()
         self.npcs.clear()
         self._editor_blueprint.clear()
         self.items.clear()
         self.carrying.clear()
         self.pending_pickups.clear()
-        return count, frames
+        return count, carry_clear_frames + remove_npc_frames + remove_item_frames
 
     def reload_from_layout(self, store: MapLayoutStore319) -> list[bytes]:
         _, frames = self.editor_clear_all()
