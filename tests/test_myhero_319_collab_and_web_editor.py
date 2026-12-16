@@ -540,17 +540,45 @@ class CollabAndWebEditor319Test(unittest.IsolatedAsyncioTestCase):
         _, st_m1 = sb.request("GET", "/api/editor/state?map_id=1")
         self.assertEqual(len(st_m1["entities"]), len(pub_m1["entities"]))
 
-        # P1-6c: Legacy shared collab at `drafts/_collab/haizeilaixi_id2000.json` (scope='collab') auto-migrates cleanly!
+        # P1-6c: Dual legacy collab directories (`_collab` r2 vs `collab` r8) MUST migrate the NEWEST (r8) and archive r2!
         legacy_collab_dir = store.drafts_directory / "_collab"
         legacy_collab_dir.mkdir(parents=True, exist_ok=True)
         (legacy_collab_dir / "haizeilaixi_id2000.json").write_text(
-            json.dumps({"schema_version": 2, "scope": "collab", "revision": 4, "author": "old_vet", "map_id": 2000, "entities": []}),
+            json.dumps({"schema_version": 2, "scope": "collab", "revision": 2, "updated_at": 1797415531, "author": "old_vet", "map_id": 2000, "entities": [{"id": 9500, "kind": "tower", "base_id": 12000, "camp": 1, "x": -30.0, "y": 10.0, "z": 0.0, "hp": 500}]}),
+            encoding="utf-8",
+        )
+        legacy_collab2_dir = store.drafts_directory / "collab"
+        legacy_collab2_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_collab2_dir / "haizeilaixi_id2000.json").write_text(
+            json.dumps({"schema_version": 2, "scope": "collab", "revision": 8, "updated_at": 1797415532, "author": "new_vet", "map_id": 2000, "entities": [{"id": 9501, "kind": "tower", "base_id": 12000, "camp": 2, "x": 30.0, "y": 10.0, "z": 0.0, "hp": 500}]}),
             encoding="utf-8",
         )
         mig = store.load_collab(2000, "haizeilaixi.osm")
         self.assertIsNotNone(mig)
-        self.assertEqual(mig["revision"], 4)
+        self.assertEqual(mig["revision"], 8)
+        self.assertAlmostEqual(mig["entities"][0]["x"], 30.0)
         self.assertTrue(store.collab_path_for(2000, "haizeilaixi.osm").is_file())
+        self.assertTrue(any(p.name.startswith("haizeilaixi_id2000_legacy__collab_r2_") for p in (store.collab_path_for(2000, "haizeilaixi.osm").parent / ".backups").glob("*.bak")))
+
+        # P1-6d (P2): Legacy personal draft for account literally named `users` MUST appear in `list_drafts()`!
+        users_legacy_dir = store.drafts_directory / "users"
+        users_legacy_dir.mkdir(parents=True, exist_ok=True)
+        (users_legacy_dir / "miwusenlin_id1.json").write_text(
+            json.dumps({"schema_version": 2, "scope": "draft", "revision": 1, "author": "users", "map_id": 1, "entities": []}),
+            encoding="utf-8",
+        )
+        listed_m1 = store.list_drafts(1, "miwusenlin.osm")
+        self.assertTrue(any(r["account"] == "users" for r in listed_m1))
+
+        # P1-6e (P2): Malformed `updated_at: null` in collab metadata MUST NOT crash `collab_summary` or hide map from `list_maps()`!
+        p2000 = store.collab_path_for(2000, "haizeilaixi.osm")
+        d2000 = json.loads(p2000.read_text(encoding="utf-8"))
+        d2000["updated_at"] = None
+        p2000.write_text(json.dumps(d2000), encoding="utf-8")
+        csum2000 = store.collab_summary(2000, "haizeilaixi.osm")
+        self.assertIsNotNone(csum2000)
+        self.assertIsInstance(csum2000["updated_at"], int)
+        self.assertTrue(any(m["map_id"] == 2000 for m in self.web_editor.list_maps()))
 
         # P2-1: Peace Mode freezes active burn DoT!
         self.gw.rooms319.handle_editor_chat(sess_a, "/ed 和平 开")

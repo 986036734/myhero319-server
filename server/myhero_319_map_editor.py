@@ -470,11 +470,16 @@ class MapLayoutStore319:
         return cdir / f"{stem}_id{map_id}.json"
 
     def _maybe_migrate_legacy_collab(self, target: Path, map_id: int, osm_file: str) -> None:
-        """One-time safe migration from legacy `drafts/_collab` or `drafts/collab` ONLY when `scope == 'collab'`."""
+        """One-time safe migration from legacy `drafts/_collab` or `drafts/collab` ONLY when `scope == 'collab'`.
+
+        Collects ALL valid legacy candidates and picks the newest by `(revision, updated_at, mtime)` so
+        coexisting legacy directories can never regress to an older revision, while archiving any runner-up.
+        """
         if target.is_file():
             return
         stem = Path(osm_file).stem or f"map{map_id}"
         fname = f"{stem}_id{map_id}.json"
+        candidates: list[tuple[tuple[int, int, float], Path, dict[str, Any]]] = []
         for legacy_dir in ("_collab", "collab"):
             cand = self.drafts_directory / legacy_dir / fname
             if not cand.is_file():
@@ -483,9 +488,31 @@ class MapLayoutStore319:
                 data = json.loads(cand.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if isinstance(data, dict) and data.get("scope") == "collab" and isinstance(data.get("entities"), list):
-                self._atomic_write_json(target, data)
-                return
+            if not isinstance(data, dict) or data.get("scope") != "collab" or not isinstance(data.get("entities"), list):
+                continue
+            raw_rev = data.get("revision", 0)
+            rev = raw_rev if (isinstance(raw_rev, int) and not isinstance(raw_rev, bool)) else 0
+            raw_upd = data.get("updated_at", 0)
+            upd = raw_upd if (isinstance(raw_upd, int) and not isinstance(raw_upd, bool)) else 0
+            try:
+                mtime = float(cand.stat().st_mtime)
+            except OSError:
+                mtime = 0.0
+            candidates.append(((rev, upd, mtime), cand, data))
+        if not candidates:
+            return
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _best_key, _best_path, best_data = candidates[0]
+        if len(candidates) > 1:
+            bak_dir = target.parent / ".backups"
+            bak_dir.mkdir(parents=True, exist_ok=True)
+            for (rev_o, _u, _m), other_path, _other_data in candidates[1:]:
+                try:
+                    bak_path = bak_dir / f"{target.stem}_legacy_{other_path.parent.name}_r{rev_o}_{uuid.uuid4().hex[:8]}.json.bak"
+                    bak_path.write_bytes(other_path.read_bytes())
+                except OSError:
+                    pass
+        self._atomic_write_json(target, best_data)
 
     def load_collab(self, map_id: int, osm_file: str) -> dict[str, Any] | None:
         p = self.collab_path_for(map_id, osm_file)
@@ -565,22 +592,26 @@ class MapLayoutStore319:
     def collab_summary(self, map_id: int, osm_file: str) -> dict[str, Any] | None:
         try:
             data = self.load_collab(map_id, osm_file)
+            if not isinstance(data, dict) or data.get("scope") != "collab" or not isinstance(data.get("entities"), list):
+                return None
+            p = self.collab_path_for(map_id, osm_file)
+            ents = data["entities"]
+            b_cnt = sum(1 for e in ents if isinstance(e, dict) and str(e.get("kind", "")) in BUILDING_KINDS)
+            mtime = int(p.stat().st_mtime) if p.is_file() else 0
+            raw_rev = data.get("revision", 0)
+            rev = raw_rev if (isinstance(raw_rev, int) and not isinstance(raw_rev, bool)) else 0
+            raw_upd = data.get("updated_at")
+            upd = raw_upd if (isinstance(raw_upd, int) and not isinstance(raw_upd, bool)) else mtime
+            return {
+                "revision": rev,
+                "author": str(data.get("author", "")),
+                "contributors": [str(c) for c in data.get("contributors", []) if isinstance(c, str)][:16],
+                "total": len(ents),
+                "buildings": b_cnt,
+                "updated_at": upd,
+            }
         except Exception:
             return None
-        if not isinstance(data, dict) or data.get("scope") != "collab" or not isinstance(data.get("entities"), list):
-            return None
-        p = self.collab_path_for(map_id, osm_file)
-        ents = data["entities"]
-        b_cnt = sum(1 for e in ents if isinstance(e, dict) and str(e.get("kind", "")) in BUILDING_KINDS)
-        mtime = int(p.stat().st_mtime) if p.is_file() else 0
-        return {
-            "revision": int(data.get("revision", 0)) if isinstance(data.get("revision"), int) and not isinstance(data.get("revision"), bool) else 0,
-            "author": str(data.get("author", "")),
-            "contributors": [str(c) for c in data.get("contributors", []) if isinstance(c, str)][:16],
-            "total": len(ents),
-            "buildings": b_cnt,
-            "updated_at": int(data.get("updated_at", mtime)),
-        }
 
     def list_drafts(self, map_id: int, osm_file: str) -> list[dict[str, Any]]:
         """List all saved personal player drafts for `(map_id, osm_file)` under `drafts/users/` (+ legacy `scope=='draft'`)."""
@@ -592,6 +623,8 @@ class MapLayoutStore319:
         users_dir = self.drafts_directory / "users"
         if users_dir.is_dir():
             scan_dirs.extend(sorted(d for d in users_dir.iterdir() if d.is_dir() and not d.name.startswith(".")))
+            # Also include a legacy personal draft for an account literally named `users` at `drafts/users/<map>.json`
+            scan_dirs.append(users_dir)
         if self.drafts_directory.is_dir():
             scan_dirs.extend(
                 sorted(
