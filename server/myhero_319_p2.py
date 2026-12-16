@@ -1023,6 +1023,33 @@ class P2Service319:
         equipped_ids = [it.base_id for it in self.store.list_items(char_id) if it.pkg_id == PKG_EQUIP]
         return self.catalog.active_suites(equipped_ids)
 
+    def equip_combat_bonuses(self, char_id: int) -> tuple[set[int], dict[int, int]]:
+        """[原版已验证] Aggregate active Suite.tbl32 `buffIDList`, EquipBase.tbl32 `buffID`,
+        and EquipBase.tbl32 `addHPValue` (keyed by professionID, 0=all professions) for battle start.
+        """
+        buffs: set[int] = set()
+        hp_by_prof: dict[int, int] = {}
+        equipped = [it for it in self.store.list_items(char_id) if it.pkg_id == PKG_EQUIP]
+        for s in self.catalog.active_suites(it.base_id for it in equipped):
+            for bid in s.buff_ids:
+                if bid > 0:
+                    buffs.add(bid)
+        for it in equipped:
+            row = self.catalog.equips.get(it.base_id)
+            if not row:
+                continue
+            for chunk in str(row.get("buffID", "")).replace(",", ";").split(";"):
+                if chunk.strip().isdigit() and int(chunk.strip()) > 0:
+                    buffs.add(int(chunk.strip()))
+            try:
+                add_hp = int(float(row.get("addHPValue", 0) or 0))
+            except (ValueError, TypeError):
+                add_hp = 0
+            if add_hp > 0:
+                pid = int(row.get("professionID", 0) or 0)
+                hp_by_prof[pid] = hp_by_prof.get(pid, 0) + add_hp
+        return buffs, hp_by_prof
+
     # ---- Main C2S dispatcher ----
 
     def handles(self, key: bytes) -> bool:

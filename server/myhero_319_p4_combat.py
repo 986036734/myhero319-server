@@ -158,6 +158,7 @@ class Combatant319:
     in_water: bool = False
     water_immune: bool = False
     suite_buffs: set[int] = field(default_factory=set)
+    equip_hp_by_prof: dict[int, int] = field(default_factory=dict)
     dead_until: float = 0.0
     offline_until: float = 0.0
     kills: int = 0
@@ -176,6 +177,14 @@ class Combatant319:
         old_max = max(1, self.max_hp)
         ratio = self.cur_hp / old_max
         hp, atk, dfn, spd = PROFESSION_STATS.get((prof_id, prof_level), (100, 15, 5, 1.0))
+        # [原版已验证] Apply equipped EquipBase.tbl32 `addHPValue` (global prof 0 + active profession bonus)
+        bonus_hp = int(self.equip_hp_by_prof.get(0, 0)) + int(self.equip_hp_by_prof.get(prof_id, 0))
+        hp = hp + max(0, bonus_hp)
+        # [原版已验证] Suite 3030 (S.W.A.T/美国队长/铁头): attack boost; Suite 3050 (佣兵邪眼): speed boost
+        if STATUS_SUITE_REVIVE_BOOST in self.suite_buffs:
+            atk = int(round(atk * 1.15))
+        if STATUS_SUITE_FAST_RESPAWN in self.suite_buffs:
+            spd = round(spd * 1.08, 3)
         self.prof_id = prof_id
         self.prof_level = prof_level
         self.max_hp = hp
@@ -202,6 +211,7 @@ class BattleCombat319:
         map_geometry: MapGeometry319 | None = None,
         water_immune_chars: set[int] | None = None,
         suite_buffs_by_char: dict[int, set[int]] | None = None,
+        equip_hp_bonus_by_char: dict[int, dict[int, int]] | None = None,
         camp_lives: dict[int, int] | None = None,
         rng: random.Random | None = None,
     ):
@@ -221,10 +231,14 @@ class BattleCombat319:
         self.first_blood_awarded: bool = False
         immune = set(water_immune_chars or ())
         sb_map = suite_buffs_by_char or {}
+        ehp_map = equip_hp_bonus_by_char or {}
         for cid, camp in camps.items():
             sb = set(sb_map.get(cid, ()))
             is_water_imm = (cid in immune) or (STATUS_SUITE_WATER_IMMUNE in sb)
-            c = Combatant319(char_id=cid, camp=camp, water_immune=is_water_imm, suite_buffs=sb)
+            c = Combatant319(
+                char_id=cid, camp=camp, water_immune=is_water_imm,
+                suite_buffs=sb, equip_hp_by_prof=dict(ehp_map.get(cid, {})),
+            )
             c.apply_profession(1, 1, keep_ratio=False)
             self.combatants[cid] = c
         self.camp_lives: dict[int, int] = dict(camp_lives) if camp_lives else {1: 50, 2: 50}

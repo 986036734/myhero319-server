@@ -197,6 +197,18 @@ async def run_server(args) -> None:
             gateway.account_store.enable_native(acc, pwd)
             logging.info("Verified existing test account: %s", acc)
 
+    # Authorize all currently registered accounts (and future registered players) for live `/ed` map building placement
+    gateway.rooms319.map_editor.allow_all_registered = True
+    gateway.rooms319.map_editor.auto_save = True
+    try:
+        import sqlite3
+        with sqlite3.connect(db_path) as _db:
+            reg_accts = [r[0] for r in _db.execute("SELECT account FROM accounts").fetchall()]
+        gateway.rooms319.map_editor.authorize_accounts(reg_accts)
+        logging.info("Authorized %d registered accounts for /ed map editor (auto_save=True): %s", len(reg_accts), reg_accts)
+    except Exception as exc:
+        logging.warning("Could not enumerate registered accounts for map editor: %s", exc)
+
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

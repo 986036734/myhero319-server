@@ -57,6 +57,24 @@ WEAPON_ITEM_TO_PROF: dict[int, tuple[int, int]] = {
     19: (6, 2),  # 黑暗法仗 -> 黑暗祭司
 }
 
+# [原版已验证] Lv1 -> Lv2 profession weapon upgrade mapping (when building reaches Lv2 via wood/ore)
+LV1_TO_LV2_WEAPON: dict[int, int] = {
+    10: 15,  # 斧头(2,1) -> 小炸弹(2,2)
+    11: 16,  # 长刀(3,1) -> 长枪(3,2)
+    12: 17,  # 单手弩(4,1) -> 火枪(4,2)
+    13: 18,  # 火法杖(5,1) -> 冰法杖(5,2)
+    14: 19,  # 治疗权杖(6,1) -> 黑暗法杖(6,2)
+}
+
+# [原版已验证] Ranged expedition monster NPC base IDs (NpcBase.tbl32)
+RANGED_PVE_MONSTERS = frozenset({
+    40107, 40108, 40109, 40110,  # 海贼弓手/法师/术士/爆破兵
+    40119, 40120, 40121, 40122,
+    40128, 40129, 40130, 40131,
+    40137, 40138, 40139, 40141,  # 火/水/风领主 & 元素暴君
+})
+BOSS_PVE_MONSTERS = frozenset({40114, 40126, 40135, 40137, 40138, 40139, 40140, 40141})
+
 ITEM_WOOD = 7
 ITEM_ORE = 8
 
@@ -103,8 +121,14 @@ class WorldNpc319:
     # Princess state: 0=in prison, 1=carried, 2=dropped, 3=rescued
     princess_state: int = 0
     carrier_id: int = 0
-    # Weapon building spawn tracking
+    # Weapon building spawn & upgrade tracking
     spawned_item_id: int = 0
+    building_level: int = 1
+    need_wood: int = 2
+    need_ore: int = 2
+    # Expedition PVE monster AI timers
+    last_ai_move_at: float = 0.0
+    last_ai_attack_at: float = 0.0
     # Cake rest room degree
     cake_degree: int = 0
     # Kick-off physics velocity & trigger dedup (SceneObject.cpp:4086-4302, CollisionEventManager.cpp:2087-2113)
@@ -492,7 +516,8 @@ class BattleWorld319:
         for npc in self.npcs.values():
             frames.append(self.encode_add_npc(npc))
             if npc.kind == "weapon_building":
-                frames.append(self.encode_prof_building(npc.npc_id, 0, 0))
+                frames.append(struct.pack("<BBI", 4, 0x40, npc.npc_id))
+                frames.append(self.encode_prof_building(npc.npc_id, npc.need_wood, npc.need_ore))
             elif npc.kind == "tower":
                 frames.append(self.encode_tower_occupy(npc))
         for it in self.items.values():
@@ -562,15 +587,16 @@ class BattleWorld319:
                 frames.append(self.encode_add_npc(npc, 0))
             return frames, False
 
-        # PVE Monsters & Bosses (Pirate Invasion 40106..40135 & Elemental Tyrant 40141)
+        # PVE Monsters & Bosses (Pirate Invasion 40106..40135 & Elemental Throne 40137..40143)
         if npc.kind == "monster":
             npc.cur_hp = max(0, npc.cur_hp - max(20, damage))
             if npc.cur_hp == 0:
+                frames.append(struct.pack("<BBI", 4, 0x30, npc.npc_id))  # S2C_NotifyNpcDieCommand
                 frames.append(self.encode_remove_npc(npc.npc_id, 0))
                 if attacker is not None:
                     attacker.kills += 1
-                    attacker.score += 50 if npc.base_id == 40141 else 15
-                if npc.base_id == 40141:
+                    attacker.score += 50 if npc.base_id in BOSS_PVE_MONSTERS else 15
+                if npc.base_id in BOSS_PVE_MONSTERS:
                     self.pve_killed_bosses += 1
                 if self.mode_type in (15, 16):
                     frames.append(self.encode_haizei_fresh(int(time.time())))
@@ -740,28 +766,55 @@ class BattleWorld319:
     def handle_into_tower(
         self, char_id: int, npc_id: int, positions: dict[int, tuple[float, float, float]]
     ) -> list[bytes]:
-        """Handle C2S 04/1d (enter watchtower): heal HP + teleport to allied watchtower or start capture."""
-        npc = self.npcs.get(npc_id)
+        """Handle C2S 04/1d (enter watchtower): heal HP + launch onto tower roof / cycle allied tower, or start 15s capture."""
         c = self.combat.combatants.get(char_id)
-        if npc is None or c is None or not c.alive:
+        if c is None or not c.alive:
+            return []
+        npc = self.npcs.get(npc_id)
+        if npc is None:
+            # Fallback: nearest watchtower within 12m (handles client trigger collider ID variance)
+            pos = positions.get(char_id)
+            if pos is not None:
+                towers = [
+                    n for n in self.npcs.values()
+                    if n.kind == "tower" and math.hypot(n.x - pos[0], n.z - pos[2]) <= 12.0
+                ]
+                if towers:
+                    npc = min(towers, key=lambda n: math.hypot(n.x - pos[0], n.z - pos[2]))
+        if npc is None:
             return []
         frames: list[bytes] = []
         if npc.kind == "tower":
             if npc.camp == c.camp and c.camp in (1, 2):
-                # Friendly watchtower: heal + teleport to another allied tower (if any)
+                # Friendly watchtower: heal + climb onto roof or teleport to next allied tower
                 if c.cur_hp < c.max_hp:
                     c.cur_hp = min(c.max_hp, c.cur_hp + TOWER_HEAL_AMOUNT)
                     frames.append(self.combat.encode_hp(c))
                 allied = [n for n in self.npcs.values() if n.kind == "tower" and n.camp == c.camp and n.npc_id != npc.npc_id]
-                if allied:
+                cur_pos = positions.get(char_id, (npc.x, npc.y, npc.z))
+                already_on_top = cur_pos[1] >= (npc.y + 3.5) and math.hypot(cur_pos[0] - npc.x, cur_pos[2] - npc.z) <= 5.0
+                if allied and already_on_top:
                     dst = allied[0]
-                    positions[char_id] = (dst.x, dst.y, dst.z)
+                    positions[char_id] = (dst.x, dst.y + 6.0, dst.z)
+                    frames.append(struct.pack("<BBIfff", 4, 0x28, char_id, 10.0, dst.x, dst.z))
                     frames.append(self.encode_fresh_user_pos(char_id, dst.x, dst.z))
+                else:
+                    # Boost player cleanly up onto the watchtower platform
+                    positions[char_id] = (npc.x, npc.y + 6.0, npc.z)
+                    frames.append(struct.pack("<BBIfff", 4, 0x28, char_id, 12.0, npc.x, npc.z))
+                    frames.append(self.encode_fresh_user_pos(char_id, npc.x, npc.z))
             elif c.camp in (1, 2):
                 # Enemy/neutral watchtower: begin 15s capture!
                 npc.capturing_camp = c.camp
                 frames.append(self.encode_tower_occupy(npc, speed=1.0 / max(1.0, self.tower_capture_sec)))
+                frames.append(self.encode_camp_data(c.camp))
             return frames
+        if npc.kind == "weapon_building":
+            # Direct interact with friendly profession building -> auto-pickup its weapon if available
+            if npc.spawned_item_id and npc.spawned_item_id in self.items and char_id not in self.carrying:
+                bc_c, _priv_c = self.handle_carry_request(char_id, npc.spawned_item_id, CARRY_OBJ_ITEM)
+                return bc_c
+            return []
         if npc.kind == "portal":
             return self.handle_portal_trigger(char_id, npc_id, positions)
         return frames
@@ -941,6 +994,91 @@ class BattleWorld319:
                 for k, v in z_priv.items():
                     private.setdefault(k, []).extend(v)
 
+        # 5. Expedition PVE Monster AI (Mode 15 Pirate / Mode 16 Elemental / Arsenal trials):
+        #    Actively chase nearest alive player (04/07 + 04/a4) & attack in range (08/02 ENTITY_NPC + 07/02)
+        if not self.finished:
+            ai_bc, ai_priv = self._tick_pve_monsters(t, positions)
+            broadcast.extend(ai_bc)
+            for k, v in ai_priv.items():
+                private.setdefault(k, []).extend(v)
+
+        return broadcast, private
+
+    def _tick_pve_monsters(
+        self, now: float, positions: dict[int, tuple[float, float, float]]
+    ) -> tuple[list[bytes], dict[int, list[bytes]]]:
+        """[重构版自定] Expedition PVE AI: monsters actively chase and attack alive players."""
+        broadcast: list[bytes] = []
+        private: dict[int, list[bytes]] = {}
+        alive_targets = [
+            (cid, comb, positions[cid])
+            for cid, comb in self.combat.combatants.items()
+            if comb.alive and cid in positions and comb.camp != 2
+        ]
+        if not alive_targets:
+            return broadcast, private
+        now_ms = int(time.time() * 1000)
+        for npc in self.npcs.values():
+            if npc.kind != "monster" or npc.cur_hp <= 0:
+                continue
+            target_cid, target_c, tpos = min(
+                alive_targets,
+                key=lambda item: math.hypot(item[2][0] - npc.x, item[2][2] - npc.z),
+            )
+            dx = tpos[0] - npc.x
+            dz = tpos[2] - npc.z
+            dist = math.hypot(dx, dz)
+            is_ranged = npc.base_id in RANGED_PVE_MONSTERS
+            is_boss = npc.base_id in BOSS_PVE_MONSTERS
+            atk_range = 12.0 if is_ranged else 4.5
+            move_step = 4.5 if is_boss else 3.8
+
+            # Face target
+            yaw_rad = math.atan2(dx, dz) if dist > 0.05 else 0.0
+            yaw_byte = int(((yaw_rad + math.pi) / (2.0 * math.pi)) * 255.0) & 0xFF
+
+            if dist > atk_range and (now - npc.last_ai_move_at) >= 0.75:
+                npc.last_ai_move_at = now
+                step = min(move_step, max(0.5, dist - atk_range * 0.75))
+                nx = npc.x + (dx / max(0.01, dist)) * step
+                nz = npc.z + (dz / max(0.01, dist)) * step
+                ny = self._resolve_server_y(nx, nz, npc.y)
+                src_pos = (npc.x, npc.y, npc.z)
+                npc.x, npc.y, npc.z = nx, ny, nz
+                broadcast.append(struct.pack("<BBIB", 4, 0xA4, npc.npc_id, yaw_byte))
+                broadcast.append(self.encode_npc_move(npc.npc_id, src_pos, (nx, ny, nz), now_ms))
+            elif dist <= atk_range + 0.5 and (now - npc.last_ai_attack_at) >= (1.5 if is_boss else 2.0):
+                npc.last_ai_attack_at = now
+                if STATUS_REVIVE_INVINCIBLE in target_c.statuses:
+                    continue
+                base_dmg = 22 if is_boss else (14 if is_ranged else 16)
+                dmg = max(5, base_dmg - max(0, target_c.defence // 3))
+                if target_c.shielding:
+                    dmg = max(2, dmg // 3)
+                skill_id = 5 if is_ranged else 2
+                target_c.cur_hp = max(0, target_c.cur_hp - dmg)
+                # [原版已验证] 08/02 S2C_AttackSkillDownUserCommand with attackerType=ENTITY_NPC (2)
+                def_entry = struct.pack("<IBHB", target_cid, ENTITY_USER, dmg & 0xFFFF, 1 if target_c.shielding else 0)
+                atk_frame = struct.pack(
+                    "<BBIBHBffBB",
+                    8, 2,
+                    npc.npc_id, ENTITY_NPC,
+                    skill_id & 0xFFFF, 1,
+                    float(tpos[0]), float(tpos[2]),
+                    yaw_byte, 1,
+                ) + def_entry
+                broadcast.append(struct.pack("<BBIB", 4, 0xA4, npc.npc_id, yaw_byte))
+                broadcast.append(atk_frame)
+                broadcast.append(self.combat.encode_hp(target_c))
+                if target_c.cur_hp == 0 and target_c.alive:
+                    target_c.alive = False
+                    target_c.deaths += 1
+                    target_c.dead_until = now + 5.0
+                    target_c.statuses.clear()
+                    self.combat.recent_deaths.append((target_cid, 0))
+                    broadcast.append(self.combat.encode_die(target_cid, 5))
+                    broadcast.append(self.combat.encode_kill_notice(npc.npc_id, target_cid, skill_id))
+                    private.setdefault(target_cid, []).append(self.combat.encode_relive_options(5))
         return broadcast, private
 
     # ---- Admin Map Editor live mutations ----
@@ -956,13 +1094,46 @@ class BattleWorld319:
         )
         self.npcs[nid] = npc
         frames = [self.encode_add_npc(npc)]
-        if kind == "weapon_building" and weapon_item_id:
-            it = self._spawn_building_weapon(npc)
-            frames.append(self.encode_prof_building(nid, 0, 0))
-            frames.append(self.encode_add_item(it))
+        if kind == "weapon_building":
+            frames.append(struct.pack("<BBI", 4, 0x40, nid))
+            frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
+            if weapon_item_id:
+                it = self._spawn_building_weapon(npc)
+                frames.append(self.encode_add_item(it))
         elif kind == "tower":
             frames.append(self.encode_tower_occupy(npc))
         return npc, frames
+
+    def editor_restore_snapshot(self, specs: list[dict[str, Any]]) -> list[bytes]:
+        """Restore world NPCs from an undo snapshot and broadcast live remove+add frames."""
+        _, frames = self.editor_clear_all()
+        for ent in specs:
+            nid = int(ent["id"])
+            self._next_npc_id = max(self._next_npc_id, nid + 1)
+            npc = WorldNpc319(
+                npc_id=nid,
+                kind=str(ent["kind"]),
+                base_id=int(ent["base_id"]),
+                camp=int(ent.get("camp", 0)),
+                x=float(ent["x"]),
+                y=float(ent.get("y", 10.0)),
+                z=float(ent["z"]),
+                cur_hp=int(ent.get("hp", 500)),
+                max_hp=int(ent.get("hp", 500)),
+                weapon_item_id=int(ent.get("weapon_item_id", 0)),
+                pair_id=int(ent.get("pair_id", 0)),
+            )
+            self.npcs[nid] = npc
+            frames.append(self.encode_add_npc(npc))
+            if npc.kind == "weapon_building":
+                frames.append(struct.pack("<BBI", 4, 0x40, nid))
+                frames.append(self.encode_prof_building(nid, npc.need_wood, npc.need_ore))
+                if npc.weapon_item_id:
+                    it = self._spawn_building_weapon(npc)
+                    frames.append(self.encode_add_item(it))
+            elif npc.kind == "tower":
+                frames.append(self.encode_tower_occupy(npc))
+        return frames
 
     def editor_move_npc(self, npc_id: int, x: float, y: float, z: float) -> list[bytes]:
         npc = self.npcs.get(npc_id)
@@ -1092,16 +1263,37 @@ class BattleWorld319:
                     camp = npc.camp or (self.combat.combatants[char_id].camp if char_id in self.combat.combatants else 1)
                     if it.base_id == ITEM_WOOD:
                         self.camp_wood[camp] = self.camp_wood.get(camp, 0) + 1
+                        if npc.need_wood > 0:
+                            npc.need_wood -= 1
                     else:
                         self.camp_mineral[camp] = self.camp_mineral.get(camp, 0) + 1
+                        if npc.need_ore > 0:
+                            npc.need_ore -= 1
                     self.items.pop(obj_id, None)
-                    return [
+                    total_need = max(1, npc.need_wood + npc.need_ore)
+                    deg_pct = 100 if (npc.need_wood == 0 and npc.need_ore == 0) else min(90, (4 - total_need) * 25)
+                    out_frames = [
                         self.encode_remove_item(obj_id, 4),  # eRemoveSceneObjType_OnBeAccept = 4
                         struct.pack("<BBI", 4, 0x65, npc_id),
-                        self.encode_construct_degree(npc_id, min(100, (self.camp_wood[camp] + self.camp_mineral[camp]) * 10), 100),
-                        self.encode_assist_building(npc_id, 0, 0),
+                        self.encode_prof_building(npc_id, npc.need_wood, npc.need_ore),
+                        self.encode_construct_degree(npc_id, max(25, deg_pct), 100),
+                        self.encode_assist_building(npc_id, npc.need_wood, npc.need_ore),
                         self.encode_camp_data(camp),
                     ]
+                    if npc.kind == "weapon_building" and npc.need_wood == 0 and npc.need_ore == 0 and npc.building_level < 2:
+                        npc.building_level = 2
+                        out_frames.append(struct.pack("<BBI", 4, 0x40, npc_id))
+                        upgraded_weapon = LV1_TO_LV2_WEAPON.get(npc.weapon_item_id)
+                        if upgraded_weapon:
+                            npc.weapon_item_id = upgraded_weapon
+                            if npc.spawned_item_id and npc.spawned_item_id in self.items:
+                                old_iid = npc.spawned_item_id
+                                self.items.pop(old_iid, None)
+                                out_frames.append(self.encode_remove_item(old_iid, 0))
+                            new_w = self._spawn_building_weapon(npc)
+                            out_frames.append(self.encode_add_item(new_w))
+                            out_frames.append(encode_system_message("职业建筑已升级至 2 级，已刷新进阶武器！"))
+                    return out_frames
                 return [struct.pack("<BBI", 4, 0x65, npc_id)]
             if npc.kind in ("portal", "passage", "jingkou") and npc.pair_id in self.npcs:
                 dest = self.npcs[npc.pair_id]
@@ -1447,20 +1639,26 @@ class RestRoomService319:
     MAP_ID = 301
     CAKE_NPC_ID = 88001
     CAKE_NPC_BASE_ID = 11021  # [原版已验证] NpcBase.tbl32 ID=11021 可制作的蛋糕
-    CAKE_POS: tuple[float, float, float] = (0.0, 2.68, -28.0)  # Flat ground right in front of cj_dangaozhantai
+    # [原版已验证] Exact cj_dangaozhantai cake stage position in rest_cake.osm (-0.068, 2.900, -39.126)
+    CAKE_POS: tuple[float, float, float] = (-0.07, 2.90, -39.13)
+    CAKE_MASTERS: tuple[tuple[int, int, float, float], ...] = (
+        (88002, 11022, -7.5, -37.0),  # 蛋糕师傅A
+        (88003, 11023,  7.5, -37.0),  # 蛋糕师傅B
+        (88004, 11024,  0.0, -45.5),  # 蛋糕师傅C
+    )
     SPAWN_SLOTS: tuple[tuple[float, float, float], ...] = (
-        (0.0, 4.18, -18.0),
-        (-4.5, 4.18, -19.0),
-        (4.5, 4.18, -19.0),
-        (-8.0, 4.18, -16.0),
-        (8.0, 4.18, -16.0),
-        (-3.0, 4.18, -14.0),
-        (3.0, 4.18, -14.0),
-        (0.0, 4.18, -22.0),
+        (0.0, 4.18, -29.0),
+        (-4.5, 4.18, -30.0),
+        (4.5, 4.18, -30.0),
+        (-8.0, 4.18, -27.5),
+        (8.0, 4.18, -27.5),
+        (-3.0, 4.18, -26.0),
+        (3.0, 4.18, -26.0),
+        (0.0, 4.18, -32.0),
     )
     CHANNEL_COUNT = 8
     MAX_PLAYERS = 24
-    BAKE_REACH_SQ = 16.0 * 16.0  # [重构版自定] generous baking proximity radius around cake NPC
+    BAKE_REACH_SQ = 22.0 * 22.0  # [原版已验证] CakeRoomManager.cpp BuildDis = 20.0 + margin
 
     def __init__(self):
         self.channels: dict[int, _CakeChannel319] = {
@@ -1514,6 +1712,14 @@ class RestRoomService319:
             cx, cz, 0.0,                                  # posX, posZ, moveSpeed
             0, 100, 100,                                  # attackSpeed, curHP, maxHP
         )
+
+    @staticmethod
+    def _encode_cake_master_spawns() -> list[bytes]:
+        """[原版已验证] 34B 04/05 S2C_AddScenePKNpcCommand for Cake Masters 11022/11023/11024."""
+        return [
+            struct.pack("<BBBIHBfffIII", 4, 5, 1, nid, bid & 0xFFFF, 0, float(mx), float(mz), 0.0, 0, 100, 100)
+            for nid, bid, mx, mz in RestRoomService319.CAKE_MASTERS
+        ]
 
     @staticmethod
     def _encode_cake_data(ch: _CakeChannel319) -> bytes:
@@ -1594,8 +1800,12 @@ class RestRoomService319:
             if p2_service is not None else []
         )
 
+        # Reset scene_sync_acked so C2S 04/1a (after rest_cake.osm finishes loading!) triggers on_scene_ready
+        if getattr(session, "postauth_machine", None) is not None:
+            session.postauth_machine.scene_sync_acked = False
+
         # Native 3.19 Cake Room bootstrap: 04/14 -> 0e/48 (BEFORE 04/01!) -> 04/01 -> 04/24 -> 07/0c -> 08/03(11B)
-        # -> 04/05 (Cake NPC 11021) -> 04/7a (maxUser=24) -> 04/77 (cake level/degree) -> 04/78 (cream=10) -> peers -> 02/0d
+        # -> 04/05 (Cake NPC 11021 + Cake Masters 11022-11024) -> 04/7a -> 04/77 -> 04/78 -> peers -> 02/0d
         frames: list[bytes] = [
             struct.pack("<BBHBQB", 4, 0x14, self.MAP_ID, 0, now_ms, 4),
             self_0e48,
@@ -1604,6 +1814,7 @@ class RestRoomService319:
             struct.pack("<BBIBB", 7, 0x0C, cid, 1, 1),
             BattleCombat319.encode_skills([2]),
             self._encode_cake_npc_spawn(),
+            *self._encode_cake_master_spawns(),
             struct.pack("<BBI", 4, 0x7A, self.MAX_PLAYERS),
             self._encode_cake_data(ch),
             self._encode_player_stats(cid),
@@ -1625,6 +1836,43 @@ class RestRoomService319:
             peer_sess.pending_frames.extend(newcomer_broadcast)
 
         frames.append(b"\x02\x0d\x01")
+        return frames
+
+    def on_scene_ready(
+        self,
+        session: Any,
+        *,
+        p2_service: Any | None = None,
+        p3_service: Any | None = None,
+    ) -> list[bytes]:
+        """Called on C2S 04/1a after rest_cake.osm finishes loading on the client!
+        Re-emits 04/05 (Cake NPC 11021 + Cake Masters), 04/7a, 04/77, 04/78, 07/42 & active builders
+        so the 3D cake model renders reliably and `FindNpcByBaseID(11021)` enables baking.
+        """
+        cid = session.selected_character_id
+        ch = self.channel_of(cid)
+        if ch is None:
+            return []
+        frames: list[bytes] = [
+            self._encode_cake_npc_spawn(),
+            *self._encode_cake_master_spawns(),
+            struct.pack("<BBI", 4, 0x7A, self.MAX_PLAYERS),
+            self._encode_cake_data(ch),
+            self._encode_player_stats(cid),
+            self._encode_cream_num(cid),
+        ]
+        for peer_cid, peer_sess in list(ch.members.items()):
+            if peer_cid == cid:
+                continue
+            peer_role = getattr(peer_sess.postauth_machine, "character", None)
+            peer_lv = peer_role.level if peer_role is not None else 1
+            peer_pos = ch.positions.get(peer_cid, self.SPAWN_SLOTS[0])
+            frames.append(self._encode_rest_user_0e48(peer_sess, peer_cid, peer_lv, p3_service))
+            frames.append(self._encode_actor(peer_cid, peer_pos))
+            if p2_service is not None:
+                frames.append(p2_service.encode_scene_equips(peer_cid, p2_service.store.list_items(peer_cid)))
+            if peer_cid in ch.builders:
+                frames.append(struct.pack("<BBI", 4, 0x73, peer_cid))
         return frames
 
     def leave(self, char_id: int | None) -> None:
@@ -1682,14 +1930,21 @@ class RestRoomService319:
         ch.builders.add(char_id)
         if ch.last_tick_mono <= 0.0:
             ch.last_tick_mono = time.monotonic()
-        # Immediate progress nudge so progress bar animates right away on start
+        # Immediate progress nudge so baking animation & progress bar start right away
         ch.cake_degree = min(ch.need_degree - 1, ch.cake_degree + 10)
         in_build = struct.pack("<BBI", 4, 0x73, char_id)
         deg_frame = struct.pack("<BBII", 4, 0x76, self.CAKE_NPC_ID, ch.cake_degree)
         for peer_cid, peer_sess in ch.members.items():
             if peer_cid != char_id:
                 peer_sess.pending_frames.extend([in_build, deg_frame])
-        return [in_build, deg_frame, self._encode_cake_data(ch), self._encode_player_stats(char_id)]
+        return [
+            in_build,
+            deg_frame,
+            self._encode_cake_data(ch),
+            self._encode_player_stats(char_id),
+            self._encode_cream_num(char_id),
+            encode_system_message(f"开始制作蛋糕！消耗奶油可持续获得经验（剩余奶油：{st.cream_left}）"),
+        ]
 
     def construct_cake(self, char_id: int) -> list[bytes]:
         return self.start_construct_cake(char_id, self.CAKE_NPC_ID)
@@ -1731,7 +1986,7 @@ class RestRoomService319:
                 ch.cake_level = 2
             ch.cake_degree = 0
             cake_data_frame = self._encode_cake_data(ch)
-            exp_gain = max(20, int(round(50 * ch.exp_rate)))  # [重构版自定]
+            exp_gain = max(25, int(round(80 * ch.exp_rate)))  # [重构版自定]
 
             for peer_sess in ch.members.values():
                 peer_sess.pending_frames.extend([deg_frame, cake_data_frame])
@@ -1749,7 +2004,10 @@ class RestRoomService319:
                     bsess.pending_frames.append(self._encode_player_stats(bcid))
                     bsess.pending_frames.append(self._encode_cream_num(bcid))
                     bsess.pending_frames.append(struct.pack("<BBI", 4, 0x79, st.exp_sum))
-                    # Persist EXP & real level-up if threshold crossed
+                    bsess.pending_frames.append(
+                        encode_system_message(f"蛋糕制作完成！获得 {exp_gain} 点经验（累计 {st.exp_sum}，剩余奶油：{st.cream_left}）")
+                    )
+                    # Persist EXP & real level-up + 07/04 EXP bar sync
                     account = getattr(bsess, "authenticated_account", None)
                     if account and level_store is not None and level_table:
                         cur_lv = level_store.get_for_account(account).level
@@ -1762,13 +2020,14 @@ class RestRoomService319:
                             carry -= need
                             new_lv += 1
                         self._exp_carry[bcid] = carry
+                        next_need = int(level_table.get(new_lv, {}).get("expNeeded", 99999999))
+                        bsess.pending_frames.append(struct.pack("<BBII", 7, 0x0F, new_lv, carry))
                         if new_lv > cur_lv:
                             level_store.set_for_account(account, new_lv, max_level=199)
                             if getattr(bsess.postauth_machine, "character", None) is not None:
                                 bsess.postauth_machine.character = dataclasses.replace(
                                     bsess.postauth_machine.character, level=new_lv
                                 )
-                            next_need = int(level_table.get(new_lv, {}).get("expNeeded", 99999999))
                             bsess.pending_frames.extend([
                                 struct.pack("<BBIH", 7, 5, bcid, new_lv & 0xFFFF),
                                 struct.pack("<BBII", 7, 0x0F, new_lv, next_need),

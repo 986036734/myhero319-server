@@ -18,6 +18,7 @@ from pathlib import Path
 import sqlite3
 import struct
 import threading
+import time
 from typing import Any
 
 from server.myhero_319_catalog import TableCatalog319, default_catalog319
@@ -131,7 +132,7 @@ class P6Store319:
             ).fetchall()
             existing = {int(r[0]): r for r in rows}
             if not existing:
-                # Seed initial 2 daily quests from 3.19 DailyTaskConfig.tbl32
+                # Seed initial Grow + Daily Challenge quests from 3.19 DailyTaskConfig.tbl32 (leaving remaining for 16/11)
                 for qid, rid in daily_defs[:2]:
                     db.execute(
                         "INSERT OR IGNORE INTO quests_319(char_id,quest_id,state,completed_num,need_num,reward_id,day_key) "
@@ -347,6 +348,8 @@ class P6QuestActivityService319:
             )],
             needLevel=1,
             maxLevel=199,
+            subType=1,
+            hard=1,
         )
 
     def _build_quest_proto(self, q: dict[str, Any], *, quest_type: int | None = None):
@@ -380,15 +383,39 @@ class P6QuestActivityService319:
         ).SerializeToString()
         return struct.pack("<BBH", 0x16, 0x17, len(pb)) + pb
 
-    def encode_all_quests(self, quests: list[dict[str, Any]]) -> bytes:
+    def _all_quest_envelope(self, quest_protos: list[Any], completed_daily_ids: list[int] | None = None) -> bytes:
+        """[原版已验证] family_16_task.cpp:134,198 AllQuestData with required loop & fresh-time fields."""
         all_cls = self.protos.get_message_class("command.quest.AllQuestData")
+        now_sec = int(time.time())
+        next_day_sec = ((now_sec // 86400) + 1) * 86400
+        next_week_sec = now_sec + 7 * 86400
+        done_ids = completed_daily_ids or []
+        return all_cls(
+            questData=quest_protos,
+            freshDayChallengeQuestTimeInSec=next_day_sec,
+            freshWeekChallengePveQuestTimeInSec=next_week_sec,
+            freshWeekChallengePvpQuestTimeInSec=next_week_sec,
+            dayChallengeQuestLoop=1,
+            dayChallengeQuestNumInLoop=max(1, min(8, len(done_ids) + 1)),
+            dayChallengeQuestCompleteQuestIDVec=done_ids,
+            blueVipFreshHardTimes=3,
+        ).SerializeToString()
+
+    def encode_all_quests(self, quests: list[dict[str, Any]]) -> bytes:
         active_qs = [self._build_quest_proto(q) for q in quests if q["state"] != QUEST_STATE_TURNED_IN]
-        pb = all_cls(questData=active_qs).SerializeToString()
+        done_ids = [int(q["quest_id"]) for q in quests if q["state"] == QUEST_STATE_TURNED_IN]
+        pb = self._all_quest_envelope(active_qs, completed_daily_ids=done_ids)
         return struct.pack("<BBH", 0x16, 0x03, len(pb)) + pb
 
     def encode_add_quest(self, q: dict[str, Any]) -> bytes:
-        pb = self._build_quest_proto(q).SerializeToString()
+        # [原版已验证] family_16_task.cpp:134 parses 16/01 as AllQuestData
+        pb = self._all_quest_envelope([self._build_quest_proto(q)])
         return struct.pack("<BBH", 0x16, 0x01, len(pb)) + pb
+
+    @staticmethod
+    def encode_active_value(value: int, max_value: int = 100) -> bytes:
+        """[原版已验证] 10B 07/80 S2C_SendActiveValueCommand."""
+        return struct.pack("<BBII", 7, 0x80, max(0, int(value)), max(1, int(max_value)))
 
     @staticmethod
     def encode_active_boxes(opened: list[int]) -> bytes:
@@ -468,10 +495,14 @@ class P6QuestActivityService319:
     def login_bootstrap_frames(self, char_id: int) -> list[bytes]:
         with self._lock:
             quests = self.store.ensure_daily_quests(char_id, self.daily_defs)
-            _, opened, _ = self.store.get_active(char_id)
+            active_val, opened, _ = self.store.get_active(char_id)
+            if active_val == 0:
+                # Daily first-login active value (+10) so active-value bar visibly initializes
+                active_val = self.store.add_active(char_id, 10)
             frames = [
                 self.encode_all_quests(quests),
                 self.encode_week_quest_data(char_id),
+                self.encode_active_value(active_val, 100),
                 self.encode_active_boxes(opened),
                 self.encode_all_activities(),
             ]
@@ -485,12 +516,13 @@ class P6QuestActivityService319:
             for cid in world.combat.combatants:
                 self.store.ensure_daily_quests(cid, self.daily_defs)
                 updated = self.store.advance_accepted_quests(cid, delta=1)
-                self.store.add_active(cid, 25)
+                new_active = self.store.add_active(cid, 25)
                 sess = self.session_by_char(cid)
                 if sess is not None:
                     for q in updated:
                         sess.pending_frames.append(struct.pack("<BBHBI", 0x16, 0x04, q["quest_id"], 1, q["completed_num"]))
                         sess.pending_frames.append(struct.pack("<BBHB", 0x16, 0x05, q["quest_id"], q["state"]))
+                    sess.pending_frames.append(self.encode_active_value(new_active, 100))
 
     # ---- C2S Dispatcher ----
 
@@ -544,10 +576,11 @@ class P6QuestActivityService319:
                 operation_id=f"p6_quest_{cid}_{qid}",
                 reason=f"quest {qid} reward",
             )
-            self.store.add_active(cid, active_gain)
+            new_active = self.store.add_active(cid, active_gain)
             frames = [
                 struct.pack("<BBH", 0x16, 0x0B, qid),
                 struct.pack("<BBH", 0x16, 0x07, qid),
+                self.encode_active_value(new_active, 100),
                 *self.p2.encode_money_delta(account, star_delta=star_gain, source_type=2),
             ]
             items = _parse_reward_items(rew.get("itemList", "")) or [(9401, 1)]

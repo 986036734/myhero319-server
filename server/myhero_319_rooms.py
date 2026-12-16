@@ -399,12 +399,14 @@ class Rooms319:
         filename = map_row['strFileName']
         positions = scene319.start_positions(self.starts, filename, room, settings.camps)
         suite_buffs_by_char: dict[int, set[int]] = {}
+        equip_hp_bonus_by_char: dict[int, dict[int, int]] = {}
         if self.p2 is not None:
             for p in room.players:
-                suites = self.p2.active_suite_buffs(p.char_id)
-                bset = {bid for s in suites for bid in s.buff_ids}
+                bset, hp_map = self.p2.equip_combat_bonuses(p.char_id)
                 if bset:
                     suite_buffs_by_char[p.char_id] = bset
+                if hp_map:
+                    equip_hp_bonus_by_char[p.char_id] = hp_map
         _mid_opt, _sec_opt, _cap_opt, _mode_opt, _bouts_opt, opt_lives, _diff_opt = MAP.unpack(settings.raw)
         init_lives = opt_lives if opt_lives > 0 else 50
         combat = BattleCombat319(
@@ -412,6 +414,7 @@ class Rooms319:
             mode_type=room.game_mode,
             world_index=default_water_world_index319() if self.full_p5_world else None,
             suite_buffs_by_char=suite_buffs_by_char,
+            equip_hp_bonus_by_char=equip_hp_bonus_by_char,
             camp_lives={1: init_lives, 2: init_lives},
         )
         world = None
@@ -562,6 +565,7 @@ class Rooms319:
                         return
                     w_bc, w_priv = w.tick(dt, settings.current.positions, now)
                     self._broadcast_battle(room, w_bc, w_priv)
+                    self._process_recent_deaths(room, settings)
                 # Expire overdue offline-protected seats
                 for ocid, exp in list(settings.current.offline_protected.items()):
                     if now >= exp:
@@ -709,13 +713,16 @@ class Rooms319:
             return []
 
     def acknowledge_scene(self, session):
-        """Emit once per player after scene sync, matching the 2024 load sequence."""
+        """Emit once per player after scene sync (battle OR cake rest room!)."""
         with self.lock:
             machine = session.postauth_machine
             if machine.scene_sync_acked:
                 return []
             machine.scene_sync_acked = True
             cid = session.selected_character_id
+            # Cake Rest Room (Map 301 rest_cake.osm): spawn Cake NPC 11021 + Masters + 04/77/78 AFTER client loads OSM!
+            if self.rest_room.contains(cid):
+                return self.rest_room.on_scene_ready(session, p2_service=self.p2, p3_service=self.p3)
             if machine.phase != PHASE.BATTLE or self.members.get(cid) is not session:
                 return []
             room = self.registry.room_for_character(cid)
